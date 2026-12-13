@@ -5,6 +5,11 @@ import {
 } from "../lib/transport/createBackendClient";
 import { HttpBackendClient } from "../lib/transport/HttpBackendClient";
 import type {
+  ClaudeConfigSummary,
+  FileContentResult,
+  FileTreeResult,
+  GitDiffResult,
+  GitStatusResult,
   JsonObject,
   ListModelsResult,
   PermissionDecision,
@@ -18,6 +23,7 @@ import type {
   UiEvent,
   UiSession,
   UpdateRouterAliasesInput,
+  WorkspaceFolder,
 } from "../lib/transport/types";
 
 /* ------------------------------------------------------------------ */
@@ -318,10 +324,17 @@ export interface NewSessionOptions {
   model?: string;
   effort?: SessionEffort;
   permissionMode?: SessionPermissionMode;
+  worktree?: boolean;
+  worktreeName?: string;
 }
 
+const IS_MOCK_BOOT = resolveBackendMode() === "mock";
+
 const DEFAULT_NEW_SESSION: NewSessionOptions = {
-  cwd: "/home/dkaary/my-app",
+  cwd: IS_MOCK_BOOT ? "/home/dkaary/my-app" : "",
+  permissionMode: "manual",
+  effort: "high",
+  worktree: false,
 };
 
 interface StoreState {
@@ -337,6 +350,8 @@ interface StoreState {
   inspectorTab: InspectorTab;
   settingsOpen: boolean;
   sideChatOpen: boolean;
+  commandPaletteOpen: boolean;
+  actionError: string | null;
 
   /* Fase 2A: status & model 9Router (tanpa token 9Router di FE). */
   routerStatus: RouterStatus | null;
@@ -346,10 +361,36 @@ interface StoreState {
   routerError: string | null;
   newSessionOptions: NewSessionOptions;
 
+  /* Data workspace nyata (workspaces, git diff, files, claude config). */
+  workspaces: WorkspaceFolder[];
+  allowedRoots: string[];
+  gitStatus: GitStatusResult | null;
+  gitDiffs: Record<string, GitDiffResult>;
+  gitLoading: boolean;
+  fileTree: FileTreeResult | null;
+  selectedFile: FileContentResult | null;
+  filesLoading: boolean;
+  showHiddenFiles: boolean;
+  claudeConfig: ClaudeConfigSummary | null;
+
   setActiveSession(id: string): void;
-  newSession(): Promise<void>;
+  newSession(cwdOverride?: string): Promise<string | null>;
+  deleteSession(sessionId: string): Promise<void>;
+  renameSession(sessionId: string, title: string): Promise<void>;
   setNewSessionOptions(patch: Partial<NewSessionOptions>): void;
   initializeFromBackend(): Promise<void>;
+  refreshWorkspaces(): Promise<void>;
+  openFolderDialog(): Promise<string | null>;
+  attachFilesDialog(): Promise<void>;
+  refreshGitStatus(cwdOverride?: string): Promise<void>;
+  loadGitDiff(path: string, cwdOverride?: string): Promise<GitDiffResult | null>;
+  stageGitFile(path?: string): Promise<void>;
+  unstageGitFile(path?: string): Promise<void>;
+  revertGitFile(path?: string): Promise<void>;
+  initGitRepo(): Promise<void>;
+  refreshFileTree(cwdOverride?: string, showHidden?: boolean): Promise<void>;
+  openWorkspaceFile(path: string, cwdOverride?: string): Promise<void>;
+  refreshClaudeConfig(cwdOverride?: string): Promise<void>;
   refreshRouterStatus(): Promise<RouterStatus | null>;
   refreshModels(refresh?: boolean): Promise<void>;
   saveAliases(input: UpdateRouterAliasesInput): Promise<boolean>;
@@ -358,7 +399,7 @@ interface StoreState {
   setDraft(sessionId: string, text: string): void;
   addAttachment(sessionId: string, name: string): void;
   removeAttachment(sessionId: string, index: number): void;
-  sendMessage(text: string): void;
+  sendMessage(text: string): Promise<void>;
   stopStreaming(): void;
   respondPermission(
     sessionId: string,
@@ -366,6 +407,7 @@ interface StoreState {
     decision: PermissionDecision,
   ): Promise<boolean>;
   addUserMessage(text: string): void;
+  clearActionError(): void;
   setTheme(theme: Theme): void;
   cycleDensity(): void;
   toggleSidebar(): void;
@@ -374,6 +416,7 @@ interface StoreState {
   setInspectorTab(tab: InspectorTab): void;
   setSettingsOpen(open: boolean): void;
   setSideChatOpen(open: boolean): void;
+  setCommandPaletteOpen(open: boolean): void;
 }
 
 /**
@@ -456,19 +499,26 @@ function closeMobileDrawers(): Partial<StoreState> {
   return {};
 }
 
+function activeCwdOf(state: StoreState): string {
+  const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+  return active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path || "";
+}
+
 export const useStore = create<StoreState>()((set, get) => ({
-  sessions: seedSessions(),
-  activeSessionId: "s-auth",
-  timelines: seedTimelines(),
+  sessions: IS_MOCK_BOOT ? seedSessions() : [],
+  activeSessionId: IS_MOCK_BOOT ? "s-auth" : "",
+  timelines: IS_MOCK_BOOT ? seedTimelines() : {},
   drafts: {},
   attachments: {},
   theme: initialTheme(),
   density: "normal",
   sidebarOpen: true,
-  inspectorOpen: true,
+  inspectorOpen: IS_MOCK_BOOT,
   inspectorTab: "diff",
   settingsOpen: false,
   sideChatOpen: false,
+  commandPaletteOpen: false,
+  actionError: null,
 
   routerStatus: null,
   routerModels: null,
@@ -476,85 +526,170 @@ export const useStore = create<StoreState>()((set, get) => ({
   routerError: null,
   newSessionOptions: { ...DEFAULT_NEW_SESSION },
 
+  workspaces: [],
+  allowedRoots: [],
+  gitStatus: null,
+  gitDiffs: {},
+  gitLoading: false,
+  fileTree: null,
+  selectedFile: null,
+  filesLoading: false,
+  showHiddenFiles: false,
+  claudeConfig: null,
+
   setActiveSession(id) {
     set({ activeSessionId: id, ...closeMobileDrawers() });
+    if (resolveBackendMode() !== "mock") {
+      const target = get().sessions.find((s) => s.sessionId === id);
+      if (target?.cwd) {
+        void get().refreshGitStatus(target.cwd);
+        void get().refreshFileTree(target.cwd);
+      }
+    }
   },
 
   setNewSessionOptions(patch) {
     set((state) => {
       const next = { ...state.newSessionOptions, ...patch };
-      // cwd kosong tidak valid: pertahankan nilai lama.
+      // cwd kosong tidak valid: pertahankan nilai lama jika sudah ada.
       if (typeof next.cwd !== "string" || next.cwd.trim() === "") {
         next.cwd = state.newSessionOptions.cwd;
       }
       return { newSessionOptions: next };
     });
+    if (patch.cwd && resolveBackendMode() !== "mock") {
+      void get().refreshGitStatus(patch.cwd);
+      void get().refreshFileTree(patch.cwd);
+    }
   },
 
-  async newSession() {
-    const options = get().newSessionOptions;
-    const cwd = options.cwd.trim();
-    if (cwd === "") return;
+  async newSession(cwdOverride) {
+    const state = get();
+    const options = state.newSessionOptions;
+    const cwd = (cwdOverride ?? options.cwd ?? state.workspaces[0]?.path ?? "").trim();
+    if (cwd === "") {
+      set({ actionError: "Pilih folder proyek terlebih dahulu (klik Open Folder atau pilih dari daftar)." });
+      return null;
+    }
     const input: {
       cwd: string;
       model?: string;
       effort?: SessionEffort;
       permissionMode?: SessionPermissionMode;
+      worktree?: string;
     } = { cwd };
     if (options.model) input.model = options.model;
     if (options.effort) input.effort = options.effort;
     if (options.permissionMode) input.permissionMode = options.permissionMode;
-    const result = await client.startSession(input);
-    ensureSubscribed(result.sessionId);
-    set((state) => ({
-      sessions: [
-        {
-          sessionId: result.sessionId,
-          cwd: result.cwd,
-          title: "New session",
-          status: "idle",
-          updatedLabel: "now",
-          ...(input.model !== undefined ? { model: input.model } : {}),
-          ...(input.permissionMode !== undefined
-            ? { permissionMode: input.permissionMode }
-            : {}),
-        },
-        ...state.sessions,
-      ],
-      timelines: { ...state.timelines, [result.sessionId]: [] },
-      activeSessionId: result.sessionId,
-      ...closeMobileDrawers(),
+    if (options.worktree) {
+      input.worktree = options.worktreeName?.trim() || `wt-${Date.now().toString(36)}`;
+    }
+    try {
+      set({ actionError: null });
+      const result = await client.startSession(input);
+      ensureSubscribed(result.sessionId);
+      set((s) => ({
+        sessions: [
+          {
+            sessionId: result.sessionId,
+            cwd: result.cwd,
+            title: "New session",
+            status: "idle",
+            updatedLabel: "now",
+            ...(input.model !== undefined ? { model: input.model } : {}),
+            ...(input.permissionMode !== undefined
+              ? { permissionMode: input.permissionMode }
+              : {}),
+          },
+          ...s.sessions,
+        ],
+        timelines: { ...s.timelines, [result.sessionId]: [] },
+        activeSessionId: result.sessionId,
+        newSessionOptions: { ...s.newSessionOptions, cwd: result.cwd },
+        ...closeMobileDrawers(),
+      }));
+      if (resolveBackendMode() !== "mock") {
+        void get().refreshGitStatus(result.cwd);
+        void get().refreshFileTree(result.cwd);
+      }
+      return result.sessionId;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Gagal membuat sesi baru";
+      set({ actionError: msg });
+      return null;
+    }
+  },
+
+  async deleteSession(sessionId) {
+    try {
+      if (typeof client.deleteSession === "function") {
+        await client.deleteSession({ sessionId });
+      } else {
+        await client.stopSession({ sessionId });
+      }
+    } catch {
+      // tetap hapus dari UI lokal bila sesi sudah hilang di server
+    }
+    unsubscribeSession(sessionId);
+    set((s) => {
+      const remaining = s.sessions.filter((x) => x.sessionId !== sessionId);
+      const timelines = { ...s.timelines };
+      delete timelines[sessionId];
+      const activeSessionId =
+        s.activeSessionId === sessionId ? (remaining[0]?.sessionId ?? "") : s.activeSessionId;
+      return { sessions: remaining, timelines, activeSessionId };
+    });
+  },
+
+  async renameSession(sessionId, title) {
+    const clean = title.trim();
+    if (!clean) return;
+    set((s) => ({
+      sessions: s.sessions.map((x) => (x.sessionId === sessionId ? { ...x, title: clean } : x)),
     }));
+    if (typeof client.renameSession === "function") {
+      try {
+        await client.renameSession({ sessionId, title: clean });
+      } catch {
+        // abaikan jika sesi belum tersinkron
+      }
+    }
   },
 
   async initializeFromBackend() {
-    // Init eksplisit (dipanggil App hanya mode http/desktop): polling
-    // status router dimulai untuk mode remote. Import/pembuatan store
-    // tidak memicu jaringan; mode mock tidak pernah polling.
-    if (resolveBackendMode() !== "mock") {
+    const mode = resolveBackendMode();
+    if (mode !== "mock") {
       get().startRouterPolling();
       void get().refreshModels();
+      await get().refreshWorkspaces();
     }
-    // Ambil listSessions lalu merge. Server kosong/gagal -> seed
-    // dipertahankan persis, tanpa crash.
+
     let summaries: SessionSummary[];
     try {
       summaries = (await client.listSessions()).sessions;
-    } catch {
+    } catch (err) {
+      if (mode !== "mock") {
+        set({ actionError: err instanceof Error ? err.message : "Gagal terhubung ke server lokal." });
+      }
       return;
     }
-    if (!summaries || summaries.length === 0) return;
 
-    // History terhubung bila tersedia, gagal ditoleransi. Entries mentah
-    // TIDAK dirender agresif — mapping history ke timeline belum ada pada
-    // fase ini; event subscribe/replay yang membangun timeline.
+    if (!summaries || summaries.length === 0) {
+      if (mode !== "mock") {
+        // Mode nyata + 0 sesi di server: bersihkan seed mock agar langsung
+        // menampilkan layar Welcome nyata (tidak mengirim ke s-auth palsu!).
+        set({ sessions: [], timelines: {}, activeSessionId: "" });
+      }
+      return;
+    }
+
     if (typeof client.getSessionHistory === "function") {
       await Promise.all(
         summaries.map(async (summary) => {
           try {
             await client.getSessionHistory?.({ sessionId: summary.sessionId });
           } catch {
-            // ditoleransi: sesi tetap bisa live lewat subscribeEvents.
+            // ditoleransi
           }
         }),
       );
@@ -587,11 +722,194 @@ export const useStore = create<StoreState>()((set, get) => ({
       });
       const activeSessionId = sessions.some((s) => s.sessionId === state.activeSessionId)
         ? state.activeSessionId
-        : (sessions[0]?.sessionId ?? state.activeSessionId);
+        : (sessions[0]?.sessionId ?? "");
       return { sessions, timelines, activeSessionId };
     });
     for (const summary of summaries) {
       ensureSubscribed(summary.sessionId);
+    }
+    const active = get().sessions.find((s) => s.sessionId === get().activeSessionId);
+    if (active?.cwd && mode !== "mock") {
+      void get().refreshGitStatus(active.cwd);
+      void get().refreshFileTree(active.cwd);
+    }
+  },
+
+  async refreshWorkspaces() {
+    if (typeof client.listWorkspaces !== "function") return;
+    try {
+      const res = await client.listWorkspaces();
+      const firstPath = res.workspaces[0]?.path ?? res.allowedRoots[0] ?? "";
+      set((s) => ({
+        workspaces: res.workspaces,
+        allowedRoots: res.allowedRoots,
+        newSessionOptions:
+          s.newSessionOptions.cwd.trim() === "" && firstPath !== ""
+            ? { ...s.newSessionOptions, cwd: firstPath }
+            : s.newSessionOptions,
+      }));
+      const cwd = activeCwdOf(get());
+      if (cwd) {
+        void get().refreshGitStatus(cwd);
+        void get().refreshFileTree(cwd);
+        void get().refreshClaudeConfig(cwd);
+      }
+    } catch {
+      // abaikan jika endpoint tidak tersedia pada mock lama
+    }
+  },
+
+  async openFolderDialog() {
+    let picked: string | null = null;
+    if (typeof window !== "undefined" && typeof window.claudeGuiDesktop?.pickFolder === "function") {
+      picked = await window.claudeGuiDesktop.pickFolder(activeCwdOf(get()) || undefined);
+    } else if (typeof window !== "undefined" && typeof window.prompt === "function") {
+      picked = window.prompt("Masukkan path absolut folder proyek:", activeCwdOf(get()) || "/home/dkaary/Documents/Code");
+    }
+    if (!picked || !picked.trim()) return null;
+    try {
+      set({ actionError: null });
+      let folderPath = picked.trim();
+      if (typeof client.allowWorkspace === "function") {
+        const folder = await client.allowWorkspace(folderPath);
+        folderPath = folder.path;
+        await get().refreshWorkspaces();
+      }
+      get().setNewSessionOptions({ cwd: folderPath });
+      return folderPath;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal membuka folder" });
+      return null;
+    }
+  },
+
+  async attachFilesDialog() {
+    const state = get();
+    const cwd = activeCwdOf(state);
+    const key = state.activeSessionId || "__welcome__";
+    if (typeof window !== "undefined" && typeof window.claudeGuiDesktop?.pickFiles === "function") {
+      const files = await window.claudeGuiDesktop.pickFiles(cwd || undefined);
+      for (const f of files) {
+        const display = cwd && f.startsWith(`${cwd}/`) ? f.slice(cwd.length + 1) : f;
+        get().addAttachment(key, display);
+      }
+      return;
+    }
+    // Fallback browser: buka panel Files agar user bisa klik @ Attach
+    set({ inspectorOpen: true, inspectorTab: "files" });
+  },
+
+  async refreshGitStatus(cwdOverride) {
+    if (typeof client.getGitStatus !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    set({ gitLoading: true });
+    try {
+      const status = await client.getGitStatus(cwd);
+      set({ gitStatus: status, gitLoading: false });
+    } catch {
+      set({ gitLoading: false });
+    }
+  },
+
+  async loadGitDiff(path, cwdOverride) {
+    if (typeof client.getGitDiff !== "function") return null;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return null;
+    try {
+      const diff = await client.getGitDiff(cwd, path);
+      set((s) => ({ gitDiffs: { ...s.gitDiffs, [`${cwd}::${path}`]: diff } }));
+      return diff;
+    } catch {
+      return null;
+    }
+  },
+
+  async stageGitFile(path) {
+    if (typeof client.stageGitFile !== "function") return;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return;
+    try {
+      await client.stageGitFile(cwd, path);
+      await get().refreshGitStatus(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Stage git gagal" });
+    }
+  },
+
+  async unstageGitFile(path) {
+    if (typeof client.unstageGitFile !== "function") return;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return;
+    try {
+      await client.unstageGitFile(cwd, path);
+      await get().refreshGitStatus(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Unstage git gagal" });
+    }
+  },
+
+  async revertGitFile(path) {
+    if (typeof client.revertGitFile !== "function") return;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return;
+    try {
+      await client.revertGitFile(cwd, path);
+      set({ gitDiffs: {} });
+      await get().refreshGitStatus(cwd);
+      await get().refreshFileTree(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Revert file gagal" });
+    }
+  },
+
+  async initGitRepo() {
+    if (typeof client.initGitRepo !== "function") return;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return;
+    try {
+      await client.initGitRepo(cwd);
+      await get().refreshGitStatus(cwd);
+      await get().refreshWorkspaces();
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Git init gagal" });
+    }
+  },
+
+  async refreshFileTree(cwdOverride, showHidden) {
+    if (typeof client.listWorkspaceFiles !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    const hidden = showHidden ?? get().showHiddenFiles;
+    set({ filesLoading: true, showHiddenFiles: hidden });
+    try {
+      const tree = await client.listWorkspaceFiles(cwd, hidden);
+      set({ fileTree: tree, filesLoading: false });
+    } catch {
+      set({ filesLoading: false });
+    }
+  },
+
+  async openWorkspaceFile(path, cwdOverride) {
+    if (typeof client.readWorkspaceFile !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const content = await client.readWorkspaceFile(cwd, path);
+      set({ selectedFile: content });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal membaca file" });
+    }
+  },
+
+  async refreshClaudeConfig(cwdOverride) {
+    if (typeof client.getClaudeConfig !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    try {
+      const cfg = await client.getClaudeConfig(cwd || undefined);
+      set({ claudeConfig: cfg });
+    } catch {
+      // abaikan
     }
   },
 
@@ -676,13 +994,28 @@ export const useStore = create<StoreState>()((set, get) => ({
     }));
   },
 
-  sendMessage(text) {
+  async sendMessage(text) {
     const trimmed = text.trim();
     if (!trimmed) return;
-    const state = get();
-    const sessionId = state.activeSessionId;
-    const attachments = [...(state.attachments[sessionId] ?? [])];
+    let state = get();
+    let sessionId = state.activeSessionId;
+    const draftKey = sessionId || "__welcome__";
+    const attachments = [...(state.attachments[draftKey] ?? [])];
+
+    // Jika belum ada sesi aktif (mis. dari layar Welcome), buat sesi baru dulu!
+    if (!sessionId || !state.sessions.some((x) => x.sessionId === sessionId)) {
+      const createdId = await get().newSession();
+      if (!createdId) return;
+      sessionId = createdId;
+      state = get();
+    }
+
+    const activeSess = state.sessions.find((x) => x.sessionId === sessionId);
+    const shouldAutoTitle = !activeSess?.title || activeSess.title === "New session";
+    const autoTitle = trimmed.replace(/\s+/g, " ").slice(0, 52);
+
     set((s) => ({
+      actionError: null,
       timelines: {
         ...s.timelines,
         [sessionId]: [
@@ -691,13 +1024,37 @@ export const useStore = create<StoreState>()((set, get) => ({
         ],
       },
       sessions: s.sessions.map((x) =>
-        x.sessionId === sessionId ? { ...x, status: "running" as const, updatedLabel: "now" } : x,
+        x.sessionId === sessionId
+          ? {
+              ...x,
+              status: "running" as const,
+              updatedLabel: "now",
+              ...(shouldAutoTitle ? { title: autoTitle } : {}),
+            }
+          : x,
       ),
-      drafts: { ...s.drafts, [sessionId]: "" },
-      attachments: { ...s.attachments, [sessionId]: [] },
+      drafts: { ...s.drafts, [draftKey]: "", [sessionId]: "" },
+      attachments: { ...s.attachments, [draftKey]: [], [sessionId]: [] },
     }));
     ensureSubscribed(sessionId);
-    void client.sendMessage({ sessionId, text: trimmed, attachments });
+    try {
+      await client.sendMessage({ sessionId, text: trimmed, attachments });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Gagal mengirim pesan ke backend";
+      set((s) => ({
+        actionError: message,
+        sessions: s.sessions.map((x) =>
+          x.sessionId === sessionId ? { ...x, status: "error" as const } : x,
+        ),
+        timelines: {
+          ...s.timelines,
+          [sessionId]: [
+            ...(s.timelines[sessionId] ?? []),
+            { kind: "error", id: uid("e"), message },
+          ],
+        },
+      }));
+    }
   },
 
   stopStreaming() {
@@ -794,6 +1151,10 @@ export const useStore = create<StoreState>()((set, get) => ({
     }));
   },
 
+  clearActionError() {
+    set({ actionError: null });
+  },
+
   setTheme(theme) {
     set({ theme });
   },
@@ -815,12 +1176,22 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
   setInspectorTab(tab) {
     set({ inspectorTab: tab, inspectorOpen: true });
+    if (resolveBackendMode() !== "mock") {
+      if (tab === "diff") void get().refreshGitStatus();
+      else if (tab === "files") void get().refreshFileTree();
+    }
   },
   setSettingsOpen(open) {
     set({ settingsOpen: open });
+    if (open && resolveBackendMode() !== "mock") {
+      void get().refreshClaudeConfig();
+    }
   },
   setSideChatOpen(open) {
     set({ sideChatOpen: open });
+  },
+  setCommandPaletteOpen(open) {
+    set({ commandPaletteOpen: open });
   },
 }));
 
@@ -1002,13 +1373,19 @@ function applyEvent(event: UiEvent): void {
 /* ------------------------------------------------------------------ */
 
 const lastSeqBySession = new Map<string, number>();
-const subscribedSessions = new Set<string>();
+const subscribedSessions = new Map<string, () => void>();
 const thinkingSegmentByBlock = new Map<string, string>();
 const lastThinkingSegmentBySession = new Map<string, string>();
+const turnCounterBySession = new Map<string, number>();
+const streamedMsgIds = new Set<string>();
+const streamedTextInTurn = new Set<string>();
 
 function mapSessionStatus(raw: string): UiSession["status"] {
   switch (raw) {
     case "running":
+    case "requesting":
+    case "compacting":
+      return "running";
     case "waiting_approval":
     case "idle":
     case "stopped":
@@ -1017,6 +1394,12 @@ function mapSessionStatus(raw: string): UiSession["status"] {
     default:
       return "idle";
   }
+}
+
+function segmentPrefix(sessionId: string, apiMessageId?: string): string {
+  if (apiMessageId) return apiMessageId;
+  const turn = turnCounterBySession.get(sessionId) ?? 0;
+  return `t${String(turn)}`;
 }
 
 function toolResultText(content: unknown): string {
@@ -1072,17 +1455,23 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
     }
     case "stream_event": {
       const raw = event.event;
+      const apiMsgId = typeof (event as { api_message_id?: unknown }).api_message_id === "string"
+        ? (event as { api_message_id?: string }).api_message_id
+        : undefined;
+      const prefix = segmentPrefix(sessionId, apiMsgId);
       if (raw.type === "content_block_start") {
         if (raw.content_block.type === "thinking") {
-          const segmentId = `idx-${raw.index}`;
+          const segmentId = `${prefix}-idx-${raw.index}`;
           thinkingSegmentByBlock.set(`${sessionId}:${raw.index}`, segmentId);
           lastThinkingSegmentBySession.set(sessionId, segmentId);
         }
         return [];
       }
       if (raw.type === "content_block_delta") {
-        const segmentId = `idx-${raw.index}`;
+        const segmentId = `${prefix}-idx-${raw.index}`;
         if (raw.delta.type === "text_delta") {
+          if (apiMsgId) streamedMsgIds.add(apiMsgId);
+          streamedTextInTurn.add(sessionId);
           return [{ type: "text_delta", sessionId, segmentId, text: raw.delta.text }];
         }
         if (raw.delta.type === "thinking_delta") {
@@ -1103,6 +1492,11 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
           durationMs: event.thinking_duration_ms,
         });
       }
+      const msgId = typeof event.message.id === "string" ? event.message.id : undefined;
+      const alreadyStreamed =
+        streamedTextInTurn.has(sessionId) || (msgId !== undefined && streamedMsgIds.has(msgId));
+      streamedTextInTurn.delete(sessionId);
+      let blockIdx = 0;
       for (const block of event.message.content) {
         if (block.type === "tool_use") {
           out.push({
@@ -1113,9 +1507,15 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
             input: block.input,
             parentToolUseId: event.parent_tool_use_id ?? null,
           });
+        } else if (block.type === "text" && !alreadyStreamed && block.text.trim() !== "") {
+          out.push({
+            type: "text_delta",
+            sessionId,
+            segmentId: `${segmentPrefix(sessionId, msgId)}-fallback-${String(blockIdx)}`,
+            text: block.text,
+          });
         }
-        // Blok text/thinking pada pesan final sudah mengalir lewat
-        // stream_event; tidak di-emit ulang agar tidak dobel.
+        blockIdx += 1;
       }
       return out;
     }
@@ -1135,6 +1535,11 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
       return out;
     }
     case "result": {
+      streamedTextInTurn.delete(sessionId);
+      turnCounterBySession.set(sessionId, (turnCounterBySession.get(sessionId) ?? 0) + 1);
+      if (resolveBackendMode() !== "mock") {
+        void useStore.getState().refreshGitStatus();
+      }
       return [
         {
           type: "result",
@@ -1175,10 +1580,24 @@ export function handleEnvelope(envelope: SessionEventEnvelope): void {
 
 function ensureSubscribed(sessionId: string): void {
   if (subscribedSessions.has(sessionId)) return;
-  subscribedSessions.add(sessionId);
-  client.subscribeEvents(sessionId, handleEnvelope, {
+  const unsub = client.subscribeEvents(sessionId, handleEnvelope, {
     afterSeq: lastSeqBySession.get(sessionId) ?? 0,
   });
+  subscribedSessions.set(sessionId, unsub);
+}
+
+function unsubscribeSession(sessionId: string): void {
+  const unsub = subscribedSessions.get(sessionId);
+  if (unsub) {
+    try {
+      unsub();
+    } catch {
+      // abaikan
+    }
+    subscribedSessions.delete(sessionId);
+  }
+  lastSeqBySession.delete(sessionId);
+  turnCounterBySession.delete(sessionId);
 }
 
 // Mode mock: subscribe sesi seed (tanpa jaringan). Mode http: sesi seed

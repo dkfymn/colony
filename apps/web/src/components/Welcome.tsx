@@ -1,29 +1,48 @@
-import { useState } from "react";
-import { Folder, Plus } from "lucide-react";
+import { Folder, GitBranch, Plus } from "lucide-react";
 import { useStore } from "../store/useStore";
+import { projectLabel } from "../lib/transport/types";
 import { Composer } from "./Composer";
 import { Starburst } from "./Starburst";
 
-const PROJECTS = ["my-app", "ai-short"];
-
-const STARTERS: Array<{ label: string; prompt: string }> = [
-  { label: "Inspect codebase", prompt: "Inspect codebase my-app — ringkas struktur modul dan titik masuk utamanya." },
-  { label: "Fix a failing test", prompt: "Fix a failing test — jalankan test suite lalu perbaiki yang gagal." },
-  { label: "Review git diff", prompt: "Review git diff saat ini dan beri komentar per file." },
-  { label: "Plan a new feature", prompt: "Plan a new feature — susun rencana implementasi fitur baru secara bertahap." },
-];
-
 export function Welcome() {
   const activeSessionId = useStore((s) => s.activeSessionId);
+  const workspaces = useStore((s) => s.workspaces);
+  const newSessionOptions = useStore((s) => s.newSessionOptions);
+  const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
+  const openFolderDialog = useStore((s) => s.openFolderDialog);
   const setDraft = useStore((s) => s.setDraft);
-  const [project, setProject] = useState("my-app");
+
+  const selectedCwd = newSessionOptions.cwd;
+  const currentProjectName = selectedCwd ? projectLabel(selectedCwd) : "proyek ini";
+  const draftKey = activeSessionId || "__welcome__";
+
+  const starters: Array<{ label: string; prompt: string }> = [
+    {
+      label: "Inspect codebase",
+      prompt: `Inspect codebase ${currentProjectName} — ringkas struktur modul dan titik masuk utamanya.`,
+    },
+    {
+      label: "Fix a failing test",
+      prompt: "Jalankan test suite proyek ini lalu bantu perbaiki test yang gagal.",
+    },
+    {
+      label: "Review git diff",
+      prompt: "Review git diff saat ini di workspace dan beri catatan perubahan per file.",
+    },
+    {
+      label: "Plan a new feature",
+      prompt: "Susun rencana implementasi fitur baru secara bertahap sebelum menulis kode.",
+    },
+  ];
 
   const fillStarter = (prompt: string) => {
-    setDraft(activeSessionId, prompt);
+    setDraft(draftKey, prompt);
     requestAnimationFrame(() => {
       document.getElementById("composer-textarea")?.focus();
     });
   };
+
+  const visibleWorkspaces = workspaces.slice(0, 6);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -34,14 +53,15 @@ export function Welcome() {
         </h1>
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-          {PROJECTS.map((p) => {
-            const selected = project === p;
+          {visibleWorkspaces.map((ws) => {
+            const selected = selectedCwd === ws.path;
             return (
               <button
-                key={p}
+                key={ws.path}
                 type="button"
-                onClick={() => setProject(p)}
+                onClick={() => setNewSessionOptions({ cwd: ws.path })}
                 aria-pressed={selected}
+                title={ws.path}
                 className={`inline-flex h-8 items-center gap-1.5 rounded-[10px] border px-3 text-[12px] transition-colors ${
                   selected
                     ? "border-primary-border bg-primary-subtle text-primary"
@@ -49,14 +69,21 @@ export function Welcome() {
                 }`}
               >
                 <Folder size={13} strokeWidth={1.5} />
-                {p}
+                <span>{ws.name}</span>
+                {ws.branch && (
+                  <span className="inline-flex items-center gap-0.5 font-mono text-[10px] opacity-75">
+                    <GitBranch size={10} strokeWidth={1.5} />
+                    {ws.branch}
+                  </span>
+                )}
               </button>
             );
           })}
           <button
             type="button"
-            title="Open Folder — Fase 2"
-            className="inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-dashed border-line2 px-3 text-[12px] text-ink3 transition-colors hover:text-ink2"
+            onClick={() => void openFolderDialog()}
+            title="Pilih folder proyek dari komputer Anda"
+            className="inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-dashed border-line2 px-3 text-[12px] text-ink2 transition-colors hover:border-primary-border hover:text-primary"
           >
             <Plus size={13} strokeWidth={1.5} />
             Open Folder…
@@ -68,7 +95,7 @@ export function Welcome() {
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-          {STARTERS.map((s) => (
+          {starters.map((s) => (
             <button
               key={s.label}
               type="button"

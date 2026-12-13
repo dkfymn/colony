@@ -443,4 +443,114 @@ describe("store router Fase 2A", () => {
     await useStore.getState().newSession();
     expect(spy).not.toHaveBeenCalled();
   });
+
+  it("sendMessage dari layar Welcome (tanpa sesi aktif) otomatis membuat sesi dan mengirim pesan", async () => {
+    const startSpy = vi
+      .spyOn(client, "startSession")
+      .mockResolvedValue({ sessionId: "s-auto", cwd: "/tmp/proj" });
+    const sendSpy = vi
+      .spyOn(client, "sendMessage")
+      .mockResolvedValue({ accepted: true });
+    vi.spyOn(client, "subscribeEvents").mockReturnValue(() => undefined);
+
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      timelines: {},
+      attachments: { __welcome__: ["@README.md"] },
+      newSessionOptions: { cwd: "/tmp/proj" },
+    });
+
+    await useStore.getState().sendMessage("Halo Claude");
+
+    expect(startSpy).toHaveBeenCalledWith({ cwd: "/tmp/proj" });
+    expect(sendSpy).toHaveBeenCalledWith({
+      sessionId: "s-auto",
+      text: "Halo Claude",
+      attachments: ["@README.md"],
+    });
+    expect(useStore.getState().activeSessionId).toBe("s-auto");
+    expect(useStore.getState().sessions[0]?.title).toBe("Halo Claude");
+    expect(useStore.getState().attachments.__welcome__).toEqual([]);
+  });
+
+  it("multi-turn text_delta + assistant event tidak menimpa atau menduplikasi balasan", async () => {
+    let handler: ((env: import("@claude-gui/shared").SessionEventEnvelope) => void) | null = null;
+    vi.spyOn(client, "startSession").mockResolvedValue({ sessionId: "s-mt", cwd: "/tmp/proj" });
+    vi.spyOn(client, "sendMessage").mockResolvedValue({ accepted: true });
+    vi.spyOn(client, "subscribeEvents").mockImplementation((_id, cb) => {
+      handler = cb;
+      return () => undefined;
+    });
+
+    useStore.setState({ sessions: [], activeSessionId: "", timelines: {}, newSessionOptions: { cwd: "/tmp/proj" } });
+    await useStore.getState().sendMessage("Turn 1");
+    expect(handler).not.toBeNull();
+
+    // Status requesting harus tetap running
+    handler!({
+      sessionId: "s-mt",
+      seq: 1,
+      event: { type: "system", subtype: "status", status: "requesting" },
+    });
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-mt")?.status).toBe("running");
+
+    // Turn 1: stream_event lalu assistant dengan teks sama -> jangan duplikat!
+    handler!({
+      sessionId: "s-mt",
+      seq: 2,
+      event: {
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "Balasan satu" },
+        },
+      },
+    });
+    handler!({
+      sessionId: "s-mt",
+      seq: 3,
+      event: {
+        type: "assistant",
+        message: {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          model: "mock-opus",
+          content: [{ type: "text", text: "Balasan satu" }],
+        },
+      },
+    });
+    handler!({
+      sessionId: "s-mt",
+      seq: 4,
+      event: { type: "result", subtype: "success", is_error: false, duration_ms: 100 },
+    });
+
+    // Turn 2: index 0 lagi -> harus membuat TextItem terpisah, bukan menimpa Turn 1!
+    await useStore.getState().sendMessage("Turn 2");
+    handler!({
+      sessionId: "s-mt",
+      seq: 5,
+      event: {
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "Balasan dua" },
+        },
+      },
+    });
+    handler!({
+      sessionId: "s-mt",
+      seq: 6,
+      event: { type: "result", subtype: "success", is_error: false, duration_ms: 120 },
+    });
+
+    const texts = (useStore.getState().timelines["s-mt"] ?? [])
+      .filter((x) => x.kind === "text")
+      .map((x) => x.text);
+    expect(texts).toEqual(["Balasan satu", "Balasan dua"]);
+  });
 });

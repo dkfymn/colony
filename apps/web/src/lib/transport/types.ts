@@ -18,8 +18,16 @@ import type {
 
 export type {
   BackendClient,
+  ClaudeConfigSummary,
   CliEvent,
+  FileContentResult,
+  FileTreeNode,
+  FileTreeResult,
+  GitChangedFile,
+  GitDiffResult,
+  GitStatusResult,
   JsonObject,
+  ListWorkspacesResult,
   PermissionDecision,
   PermissionDenial,
   PermissionRequestPayload,
@@ -40,8 +48,11 @@ export type {
   SessionPermissionMode,
   StartSessionInput,
   StartSessionResult,
+  TerminalCreateResult,
+  TerminalEvent,
   UpdateRouterAliasesInput,
   UpdateRouterAliasesResult,
+  WorkspaceFolder,
 } from "@claude-gui/shared";
 
 /* ------------------------------------------------------------------ */

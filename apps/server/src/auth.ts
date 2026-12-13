@@ -21,11 +21,10 @@ export const TOKEN_HEADER = "x-claude-gui-token";
  */
 export function createAuthMiddleware(config: ServerConfig): MiddlewareHandler {
   const expected = Buffer.from(config.token, "utf8");
-  const allowed = new Set(config.allowedOrigins);
 
   return async (c, next) => {
     const origin = c.req.header("origin");
-    if (origin !== undefined && origin !== "" && !allowed.has(origin)) {
+    if (origin !== undefined && origin !== "" && !config.allowedOrigins.includes(origin)) {
       throw forbiddenOriginError(`Origin ${origin} tidak diizinkan`);
     }
 

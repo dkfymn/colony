@@ -8,9 +8,8 @@ import {
   Settings,
 } from "lucide-react";
 import { useStore, type InspectorTab } from "../store/useStore";
+import { projectLabel } from "../lib/transport/types";
 import { Starburst } from "./Starburst";
-
-const CHANGED_FILE_COUNT = 4;
 
 const DENSITY_LABEL: Record<string, string> = {
   summary: "Summary",
@@ -31,9 +30,29 @@ export function TopBar() {
   const inspectorTab = useStore((s) => s.inspectorTab);
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const setInspectorTab = useStore((s) => s.setInspectorTab);
+  const setInspectorOpen = useStore((s) => s.setInspectorOpen);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
   const sideChatOpen = useStore((s) => s.sideChatOpen);
   const setSideChatOpen = useStore((s) => s.setSideChatOpen);
+  const activeSession = useStore((s) =>
+    s.sessions.find((x) => x.sessionId === s.activeSessionId),
+  );
+  const newSessionOptions = useStore((s) => s.newSessionOptions);
+  const gitStatus = useStore((s) => s.gitStatus);
+
+  const activeCwd = activeSession?.cwd || newSessionOptions.cwd || "";
+  const workspaceName = activeCwd ? projectLabel(activeCwd) : "";
+  const branch = gitStatus?.isGit ? gitStatus.branch : activeSession?.gitBranch;
+  const changedCount = gitStatus?.isGit ? gitStatus.files.length : 0;
+  const showWorktree = Boolean(newSessionOptions.worktree && !activeSession);
+
+  const handleTabClick = (tab: InspectorTab) => {
+    if (inspectorOpen && inspectorTab === tab) {
+      setInspectorOpen(false);
+    } else {
+      setInspectorTab(tab);
+    }
+  };
 
   return (
     <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-side px-3">
@@ -51,18 +70,28 @@ export function TopBar() {
         <Starburst size={18} className="text-primary" />
         <span className="text-[13px] font-semibold text-ink">Claude Code</span>
       </span>
-      <span className="hidden items-center gap-1.5 sm:flex" aria-label="Workspace my-app">
-        <span className="text-ink3">/</span>
-        <span className="text-[13px] text-ink2">my-app</span>
-        <span className="inline-flex items-center gap-1 rounded-full border border-line bg-elev px-2 py-0.5 font-mono text-[11px] text-info">
-          <GitBranch size={11} strokeWidth={1.5} />
-          main
+      {workspaceName && (
+        <span
+          className="hidden items-center gap-1.5 sm:flex"
+          aria-label={`Workspace ${workspaceName}`}
+          title={activeCwd}
+        >
+          <span className="text-ink3">/</span>
+          <span className="max-w-[180px] truncate text-[13px] text-ink2">{workspaceName}</span>
+          {branch && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-line bg-elev px-2 py-0.5 font-mono text-[11px] text-info">
+              <GitBranch size={11} strokeWidth={1.5} />
+              {branch}
+            </span>
+          )}
+          {showWorktree && (
+            <span className="hidden items-center gap-1 rounded-full border border-primary-border bg-primary-subtle px-2 py-0.5 font-mono text-[11px] text-primary lg:inline-flex">
+              <FolderGit2 size={11} strokeWidth={1.5} />
+              Worktree
+            </span>
+          )}
         </span>
-        <span className="hidden items-center gap-1 rounded-full border border-primary-border bg-primary-subtle px-2 py-0.5 font-mono text-[11px] text-primary lg:inline-flex">
-          <FolderGit2 size={11} strokeWidth={1.5} />
-          WT: fix-auth
-        </span>
-      </span>
+      )}
 
       <div className="flex-1" />
 
@@ -104,16 +133,20 @@ export function TopBar() {
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setInspectorTab(tab.id)}
-              title={tab.id === "terminal" ? "Terminal (Ctrl+J)" : undefined}
+              onClick={() => handleTabClick(tab.id)}
+              title={
+                tab.id === "terminal"
+                  ? "Terminal (Ctrl+J) — klik lagi untuk sembunyikan"
+                  : "Klik lagi untuk sembunyikan panel"
+              }
               className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 text-[12px] transition-colors ${
                 active ? "bg-surface font-semibold text-ink shadow-sm" : "text-ink3 hover:text-ink2"
               }`}
             >
               {tab.label}
-              {tab.id === "diff" && CHANGED_FILE_COUNT > 0 && (
+              {tab.id === "diff" && changedCount > 0 && (
                 <span className="rounded-full bg-primary px-1.5 py-px font-mono text-[10px] font-semibold leading-4 text-on-primary">
-                  {CHANGED_FILE_COUNT}
+                  {changedCount}
                 </span>
               )}
             </button>

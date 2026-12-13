@@ -2,29 +2,52 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
+  FileText,
   Loader2,
   Moon,
   Plug,
   RefreshCw,
   Router,
+  Search,
   Shield,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   X,
 } from "lucide-react";
 import { useStore } from "../store/useStore";
-import type { RouterAliases } from "../lib/transport/types";
+import { resolveBackendMode } from "../lib/transport/createBackendClient";
+import type { RouterAliases, SessionEffort, SessionPermissionMode } from "../lib/transport/types";
 
 type Rail = "general" | "router" | "permissions" | "mcp";
 
-const RAILS: Array<{ id: Rail; label: string; icon: typeof Router }> = [
-  { id: "general", label: "General & Appearance", icon: SlidersHorizontal },
-  { id: "router", label: "9Router & Models", icon: Router },
-  { id: "permissions", label: "Permissions & Safety", icon: Shield },
-  { id: "mcp", label: "MCP & Skills", icon: Plug },
+const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Router }> = [
+  {
+    id: "general",
+    label: "General & Appearance",
+    subtitle: "Tema, kepadatan timeline, dan default untuk sesi baru.",
+    icon: SlidersHorizontal,
+  },
+  {
+    id: "router",
+    label: "9Router & Models",
+    subtitle: "Status, alias model, dan katalog langsung dari 9Router lokal (token aman di server).",
+    icon: Router,
+  },
+  {
+    id: "permissions",
+    label: "Permissions & Safety",
+    subtitle: "Mode izin default sesi dan aturan izin aktif dari ~/.claude/settings.json.",
+    icon: Shield,
+  },
+  {
+    id: "mcp",
+    label: "MCP & Skills",
+    subtitle: "Server MCP, skills lokal, dan file instruksi CLAUDE.md yang terdeteksi backend.",
+    icon: Plug,
+  },
 ];
 
-/** Urutan field alias; label tampilan bebas, key mengikuti schema shared. */
 const ALIAS_FIELDS: Array<{ key: keyof RouterAliases; label: string }> = [
   { key: "opus", label: "OPUS" },
   { key: "sonnet", label: "SONNET" },
@@ -32,7 +55,25 @@ const ALIAS_FIELDS: Array<{ key: keyof RouterAliases; label: string }> = [
   { key: "fable", label: "FABLE" },
 ];
 
-const MODEL_PREVIEW_COUNT = 10;
+const PERM_OPTIONS: Array<{ value: SessionPermissionMode; label: string; desc: string }> = [
+  {
+    value: "manual",
+    label: "Ask (Default)",
+    desc: "Tampilkan kartu persetujuan sebelum tool berisiko dijalankan.",
+  },
+  {
+    value: "acceptEdits",
+    label: "Accept Edits",
+    desc: "Izinkan edit file otomatis; tetap minta izin untuk perintah shell.",
+  },
+  {
+    value: "plan",
+    label: "Plan (Read-only)",
+    desc: "Hanya membaca & merencanakan tanpa mengubah file atau menjalankan perintah.",
+  },
+];
+
+const EFFORT_OPTIONS: SessionEffort[] = ["low", "medium", "high", "max"];
 
 type AliasDraft = Record<keyof RouterAliases, string>;
 
@@ -55,6 +96,10 @@ export function SettingsModal() {
   const routerModels = useStore((s) => s.routerModels);
   const routerLoading = useStore((s) => s.routerLoading);
   const routerError = useStore((s) => s.routerError);
+  const newSessionOptions = useStore((s) => s.newSessionOptions);
+  const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
+  const claudeConfig = useStore((s) => s.claudeConfig);
+  const refreshClaudeConfig = useStore((s) => s.refreshClaudeConfig);
   const refreshRouterStatus = useStore((s) => s.refreshRouterStatus);
   const refreshModels = useStore((s) => s.refreshModels);
   const saveAliases = useStore((s) => s.saveAliases);
@@ -63,6 +108,14 @@ export function SettingsModal() {
   const [draft, setDraft] = useState<AliasDraft>(draftFrom(routerStatus?.aliases));
   const [testState, setTestState] = useState<"idle" | "testing" | "done">("idle");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [modelFilter, setModelFilter] = useState("");
+  const [configRefreshing, setConfigRefreshing] = useState(false);
+
+  // Muat konfigurasi Claude lokal saat modal dibuka (mode nyata).
+  useEffect(() => {
+    if (resolveBackendMode() === "mock") return;
+    void refreshClaudeConfig();
+  }, [refreshClaudeConfig]);
 
   // Sinkronkan field yang belum diedit lokal dari alias server; field
   // kotor (sedang diketik user) tidak tertimpa hasil polling.
@@ -115,9 +168,27 @@ export function SettingsModal() {
     setSaveState(ok ? "saved" : "error");
   };
 
+  const reloadClaudeConfig = async () => {
+    setConfigRefreshing(true);
+    try {
+      await refreshClaudeConfig();
+    } finally {
+      setConfigRefreshing(false);
+    }
+  };
+
   const models = routerModels?.models ?? [];
-  const preview = models.slice(0, MODEL_PREVIEW_COUNT);
-  const hiddenCount = models.length - preview.length;
+  const filteredModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) => m.id.toLowerCase().includes(q) || (m.ownedBy ?? "").toLowerCase().includes(q),
+    );
+  }, [models, modelFilter]);
+
+  const visibleModels = filteredModels.slice(0, 80);
+  const hiddenCount = filteredModels.length - visibleModels.length;
+  const activeRailMeta = RAILS.find((r) => r.id === rail) ?? RAILS[1];
 
   return (
     <div
@@ -129,11 +200,11 @@ export function SettingsModal() {
         if (e.target === e.currentTarget) close();
       }}
     >
-      <div className="flex max-h-[92vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[16px] border border-line2 bg-surface shadow-2xl sm:flex-row">
+      <div className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-[16px] border border-line2 bg-surface shadow-2xl sm:flex-row">
         {/* Rail kiri */}
         <nav
           aria-label="Settings sections"
-          className="flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-side p-3 sm:w-[190px] sm:flex-col sm:border-b-0 sm:border-r"
+          className="flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-side p-3 sm:w-[205px] sm:flex-col sm:border-b-0 sm:border-r"
         >
           {RAILS.map((r) => {
             const active = rail === r.id;
@@ -160,14 +231,8 @@ export function SettingsModal() {
         <div className="min-w-0 flex-1 overflow-y-auto p-5">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 className="text-[15px] font-semibold text-ink">
-                {rail === "router" ? "9Router & Models" : (RAILS.find((r) => r.id === rail)?.label ?? "Settings")}
-              </h2>
-              <p className="mt-0.5 text-[12px] text-ink3">
-                {rail === "router"
-                  ? "Status dan model dari server; token dikelola server, bukan di sini."
-                  : "Bagian ini mock pada Fase 1."}
-              </p>
+              <h2 className="text-[15px] font-semibold text-ink">{activeRailMeta.label}</h2>
+              <p className="mt-0.5 text-[12px] text-ink3">{activeRailMeta.subtitle}</p>
             </div>
             <button
               type="button"
@@ -181,6 +246,12 @@ export function SettingsModal() {
 
           {rail === "router" && (
             <>
+              <datalist id="router-model-datalist">
+                {models.map((m) => (
+                  <option key={m.id} value={m.id} />
+                ))}
+              </datalist>
+
               <div className="mt-4 space-y-4 rounded-xl border border-line bg-well p-4">
                 <div>
                   <span className="mb-1.5 block text-[12px] font-medium text-ink2">Base URL (dari server)</span>
@@ -241,7 +312,7 @@ export function SettingsModal() {
                         : "Token belum terkonfigurasi"}
                     </span>
                     <span className="ml-auto truncate text-[11px] text-ink3">
-                      Tidak ada input token di FE.
+                      Disimpan aman di ~/.claude/settings.json
                     </span>
                   </div>
                 </div>
@@ -264,6 +335,7 @@ export function SettingsModal() {
                       <ArrowRight size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
                       <input
                         aria-label={`Model untuk alias ${field.label}`}
+                        list="router-model-datalist"
                         value={draft[field.key]}
                         onChange={(e) => {
                           const value = e.target.value;
@@ -271,7 +343,7 @@ export function SettingsModal() {
                           setDraft((d) => ({ ...d, [field.key]: value }));
                           setSaveState("idle");
                         }}
-                        placeholder="Belum dikonfigurasi"
+                        placeholder="Pilih atau ketik ID model 9Router…"
                         spellCheck={false}
                         className="h-8 min-w-0 flex-1 rounded-md border border-line bg-elev px-2 font-mono text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
                       />
@@ -292,7 +364,7 @@ export function SettingsModal() {
                     )}
                     Simpan Alias
                   </button>
-                  {saveState === "saved" && <span className="text-[11px] text-success">Tersimpan.</span>}
+                  {saveState === "saved" && <span className="text-[11px] text-success">Tersimpan ke ~/.claude/settings.json.</span>}
                   {saveState === "error" && (
                     <span className="text-[11px] text-danger">Gagal menyimpan. Coba lagi.</span>
                   )}
@@ -307,7 +379,8 @@ export function SettingsModal() {
                   <h3 className="text-[12px] font-medium text-ink2">
                     Models{" "}
                     <span className="font-normal text-ink3">
-                      ({models.length}
+                      ({filteredModels.length}
+                      {modelFilter.trim() ? ` / ${models.length}` : ""}
                       {routerModels ? ` · ${new Date(routerModels.fetchedAt).toLocaleTimeString()}` : ""})
                     </span>
                   </h3>
@@ -320,20 +393,48 @@ export function SettingsModal() {
                     Refresh
                   </button>
                 </div>
-                <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
-                  {preview.length === 0 && (
-                    <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">Belum ada model dimuat.</p>
+                <div className="relative mb-2">
+                  <Search size={13} strokeWidth={1.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
+                  <input
+                    value={modelFilter}
+                    onChange={(e) => setModelFilter(e.target.value)}
+                    placeholder="Cari model 9Router (mis. claude, gemini, gpt, qwen)…"
+                    aria-label="Cari model 9Router"
+                    className="h-8 w-full rounded-lg border border-line bg-well pl-8 pr-2.5 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+                  />
+                </div>
+                <div className="max-h-[220px] divide-y divide-line overflow-y-auto rounded-xl border border-line">
+                  {visibleModels.length === 0 && (
+                    <p className="bg-surface px-3 py-3 text-[12px] text-ink3">
+                      {models.length === 0 ? "Belum ada model dimuat." : "Tidak ada model cocok dengan pencarian."}
+                    </p>
                   )}
-                  {preview.map((model) => (
-                    <div key={model.id} className="flex items-center gap-2 bg-surface px-3 py-1.5">
-                      <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink2">{model.id}</span>
-                      {model.ownedBy && (
-                        <span className="shrink-0 text-[10px] text-ink3">{model.ownedBy}</span>
-                      )}
-                    </div>
-                  ))}
+                  {visibleModels.map((model) => {
+                    const isSelected = newSessionOptions.model === model.id;
+                    return (
+                      <div key={model.id} className="flex items-center gap-2 bg-surface px-3 py-1.5">
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink2">{model.id}</span>
+                        {model.ownedBy && (
+                          <span className="hidden shrink-0 text-[10px] text-ink3 sm:inline">{model.ownedBy}</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setNewSessionOptions({ model: model.id })}
+                          className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                            isSelected
+                              ? "bg-primary-subtle text-primary"
+                              : "border border-line bg-elev text-ink2 hover:border-primary-border hover:text-primary"
+                          }`}
+                        >
+                          {isSelected ? "Aktif" : "Pakai"}
+                        </button>
+                      </div>
+                    );
+                  })}
                   {hiddenCount > 0 && (
-                    <p className="bg-surface px-3 py-1.5 text-[11px] text-ink3">+{hiddenCount} lainnya</p>
+                    <p className="bg-surface px-3 py-1.5 text-[11px] text-ink3">
+                      +{hiddenCount} lainnya — ketik di kotak pencarian untuk memfilter.
+                    </p>
                   )}
                 </div>
               </div>
@@ -341,7 +442,7 @@ export function SettingsModal() {
           )}
 
           {rail === "general" && (
-            <div className="mt-4 space-y-4">
+            <div className="mt-4 space-y-5">
               <div>
                 <span className="mb-1.5 block text-[12px] font-medium text-ink2">Appearance</span>
                 <div className="flex gap-2">
@@ -371,6 +472,7 @@ export function SettingsModal() {
                   </button>
                 </div>
               </div>
+
               <div>
                 <span className="mb-1.5 block text-[12px] font-medium text-ink2">View Density default</span>
                 <button
@@ -381,33 +483,216 @@ export function SettingsModal() {
                   {density} — klik untuk cycle (Ctrl+O)
                 </button>
               </div>
+
+              <div>
+                <span className="mb-1.5 block text-[12px] font-medium text-ink2">Default Reasoning Effort</span>
+                <div className="flex flex-wrap gap-2">
+                  {EFFORT_OPTIONS.map((level) => {
+                    const active = (newSessionOptions.effort ?? "medium") === level;
+                    return (
+                      <button
+                        key={level}
+                        type="button"
+                        onClick={() => setNewSessionOptions({ effort: level })}
+                        aria-pressed={active}
+                        className={`h-8 rounded-lg border px-3 text-[12px] capitalize transition-colors ${
+                          active
+                            ? "border-primary-border bg-primary-subtle font-medium text-primary"
+                            : "border-line2 bg-elev text-ink2 hover:text-ink"
+                        }`}
+                      >
+                        {level}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           )}
 
           {rail === "permissions" && (
-            <div className="mt-4 rounded-xl border border-line bg-well p-4 text-[12px] leading-relaxed text-ink2">
-              <p>
-                Mode permission sesi dikelola backend (hasil spike: mode CLI tidak andal dibaca UI).
-                Default Fase 1 adalah <span className="font-mono text-ink">Ask</span> — setiap tool yang
-                butuh izin menampilkan PermissionCard dengan Allow Once / Allow for Session / Deny.
-              </p>
-              <p className="mt-2 text-ink3">Pengaturan allowlist permanen masuk Fase 2.</p>
+            <div className="mt-4 space-y-4">
+              <div>
+                <span className="mb-2 block text-[12px] font-medium text-ink2">Mode Izin untuk Sesi Baru</span>
+                <div className="space-y-2">
+                  {PERM_OPTIONS.map((opt) => {
+                    const current = newSessionOptions.permissionMode ?? "manual";
+                    const active = current === opt.value || (opt.value === "manual" && current === "default");
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setNewSessionOptions({ permissionMode: opt.value })}
+                        className={`flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
+                          active
+                            ? "border-primary-border bg-primary-subtle/60"
+                            : "border-line bg-well hover:border-line2"
+                        }`}
+                      >
+                        <span
+                          className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${
+                            active ? "border-primary bg-primary text-on-primary" : "border-line2"
+                          }`}
+                        >
+                          {active && <Check size={10} strokeWidth={2.5} />}
+                        </span>
+                        <div>
+                          <div className="text-[12px] font-semibold text-ink">{opt.label}</div>
+                          <div className="mt-0.5 text-[11px] text-ink3">{opt.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line bg-well p-4">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-medium text-ink2">
+                    Aturan dari ~/.claude/settings.json
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void reloadClaudeConfig()}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-line2 bg-elev px-2 text-[11px] text-ink2 hover:text-ink"
+                  >
+                    <RefreshCw size={11} strokeWidth={1.5} className={configRefreshing ? "animate-spin" : undefined} />
+                    Refresh
+                  </button>
+                </div>
+
+                {claudeConfig?.permissions.defaultMode && (
+                  <p className="mb-3 text-[11px] text-ink3">
+                    CLI defaultMode: <span className="font-mono text-ink">{claudeConfig.permissions.defaultMode}</span>
+                  </p>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-[11px] font-semibold text-success">
+                      Allow ({claudeConfig?.permissions.allow.length ?? 0})
+                    </div>
+                    {claudeConfig && claudeConfig.permissions.allow.length > 0 ? (
+                      <ul className="max-h-[150px] space-y-1 overflow-y-auto font-mono text-[11px] text-ink2">
+                        {claudeConfig.permissions.allow.map((rule, i) => (
+                          <li key={i} className="truncate rounded bg-surface px-2 py-1" title={rule}>
+                            {rule}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-[11px] text-ink3">Tidak ada aturan allow permanen.</p>
+                    )}
+                  </div>
+                  <div>
+                    <div className="mb-1 text-[11px] font-semibold text-danger">
+                      Deny ({claudeConfig?.permissions.deny.length ?? 0})
+                    </div>
+                    {claudeConfig && claudeConfig.permissions.deny.length > 0 ? (
+                      <ul className="max-h-[150px] space-y-1 overflow-y-auto font-mono text-[11px] text-ink2">
+                        {claudeConfig.permissions.deny.map((rule, i) => (
+                          <li key={i} className="truncate rounded bg-surface px-2 py-1" title={rule}>
+                            {rule}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-[11px] text-ink3">Tidak ada aturan deny permanen.</p>
+                    )}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
           {rail === "mcp" && (
-            <div className="mt-4 rounded-xl border border-line bg-well p-4 text-[12px] leading-relaxed text-ink2">
-              <p>
-                MCP server <span className="font-mono text-ink">9remote</span> terdeteksi{" "}
-                <span className="text-danger">failed</span> pada mesin spike — kegagalan satu server
-                tidak menggagalkan sesi.
-              </p>
-              <p className="mt-2 text-ink3">Daftar skills dan CLAUDE.md aktif dimuat backend pada Fase 2.</p>
+            <div className="mt-4 space-y-4">
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => void reloadClaudeConfig()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line2 bg-elev px-2.5 text-[12px] text-ink transition-colors hover:border-primary-border"
+                >
+                  <RefreshCw size={12} strokeWidth={1.5} className={configRefreshing ? "animate-spin" : undefined} />
+                  Muat ulang konfigurasi
+                </button>
+              </div>
+
+              {/* MCP Servers */}
+              <div>
+                <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
+                  <Plug size={13} strokeWidth={1.5} className="text-primary" />
+                  MCP Servers ({claudeConfig?.mcpServers.length ?? 0})
+                </h3>
+                <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
+                  {claudeConfig && claudeConfig.mcpServers.length > 0 ? (
+                    claudeConfig.mcpServers.map((srv) => (
+                      <div key={`${srv.scope}:${srv.name}`} className="flex items-center gap-2 bg-surface px-3 py-2">
+                        <span className="font-mono text-[12px] font-medium text-ink">{srv.name}</span>
+                        <span className="rounded bg-elev px-1.5 py-0.5 text-[10px] text-ink3">{srv.scope}</span>
+                        <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink3">
+                          {srv.url ?? srv.command ?? "configured"}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">
+                      Tidak ada MCP server terdeteksi di ~/.claude/settings.json atau ~/.claude.json.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Skills */}
+              <div>
+                <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
+                  <Sparkles size={13} strokeWidth={1.5} className="text-primary" />
+                  Skills ({claudeConfig?.skills.length ?? 0})
+                </h3>
+                <div className="max-h-[160px] divide-y divide-line overflow-y-auto rounded-xl border border-line">
+                  {claudeConfig && claudeConfig.skills.length > 0 ? (
+                    claudeConfig.skills.map((sk) => (
+                      <div key={sk.path} className="flex items-center gap-2 bg-surface px-3 py-2">
+                        <span className="font-mono text-[12px] font-medium text-ink">{sk.name}</span>
+                        <span className="rounded bg-elev px-1.5 py-0.5 text-[10px] text-ink3">{sk.scope}</span>
+                        <span className="min-w-0 flex-1 truncate text-right font-mono text-[10px] text-ink3">
+                          {sk.path}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">
+                      Belum ada skill ditemukan di ~/.claude/skills atau .claude/skills proyek.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* CLAUDE.md */}
+              <div>
+                <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
+                  <FileText size={13} strokeWidth={1.5} className="text-primary" />
+                  Instruksi CLAUDE.md ({claudeConfig?.claudeMdFiles.length ?? 0})
+                </h3>
+                <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
+                  {claudeConfig && claudeConfig.claudeMdFiles.length > 0 ? (
+                    claudeConfig.claudeMdFiles.map((file) => (
+                      <div key={file} className="bg-surface px-3 py-2 font-mono text-[11px] text-ink2">
+                        {file}
+                      </div>
+                    ))
+                  ) : (
+                    <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">
+                      Tidak ada CLAUDE.md aktif di proyek saat ini maupun ~/.claude/.
+                    </p>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
-          <div className="mt-6 flex items-center justify-between gap-3">
-            <p className="text-[11px] text-ink3">Token 9Router tidak pernah dikirim ke frontend.</p>
+          <div className="mt-6 flex items-center justify-between gap-3 border-t border-line pt-3">
+            <p className="text-[11px] text-ink3">Token 9Router hanya dibaca server lokal dan tidak pernah dikirim ke UI.</p>
           </div>
         </div>
       </div>

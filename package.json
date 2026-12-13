@@ -12,7 +12,7 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "build": "npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server",
+    "build": "npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server && npm run build --workspace=@claude-gui/web && npm run build --workspace=@claude-gui/desktop",
     "dist:desktop": "npm run dist --workspace=@claude-gui/desktop"
   }
 }

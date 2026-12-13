@@ -20,19 +20,34 @@
  * komentar heartbeat (`: ping`) dan frame kosong diabaikan.
  */
 import {
+  claudeConfigSummarySchema,
+  fileContentResultSchema,
+  fileTreeResultSchema,
   getSessionHistoryResultSchema,
+  gitDiffResultSchema,
+  gitStatusResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
+  listWorkspacesResultSchema,
   routerStatusSchema,
   sendMessageResultSchema,
   sessionEventEnvelopeSchema,
   startSessionResultSchema,
+  terminalCreateResultSchema,
+  terminalEventSchema,
   updateRouterAliasesResultSchema,
+  workspaceFolderSchema,
   type BackendClient,
+  type ClaudeConfigSummary,
+  type FileContentResult,
+  type FileTreeResult,
   type GetSessionHistoryInput,
   type GetSessionHistoryResult,
+  type GitDiffResult,
+  type GitStatusResult,
   type ListModelsResult,
   type ListSessionsResult,
+  type ListWorkspacesResult,
   type RespondPermissionInput,
   type RouterStatus,
   type SendMessageInput,
@@ -42,9 +57,12 @@ import {
   type StartSessionInput,
   type StartSessionResult,
   type SubscribeEventsOptions,
+  type TerminalCreateResult,
+  type TerminalEvent,
   type Unsubscribe,
   type UpdateRouterAliasesInput,
   type UpdateRouterAliasesResult,
+  type WorkspaceFolder,
 } from "@claude-gui/shared";
 
 export const DEFAULT_BACKEND_BASE_URL = "http://127.0.0.1:4317";
@@ -303,6 +321,203 @@ export class HttpBackendClient implements BackendClient {
       "/v1/router/aliases",
       { method: "PUT", body: input },
       (value) => updateRouterAliasesResultSchema.parse(value),
+    );
+  }
+
+  async deleteSession(input: { sessionId: string }): Promise<{ deleted: boolean }> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}`,
+      { method: "DELETE" },
+      (v) => ({ deleted: isRecord(v) && v.deleted === true }),
+    );
+  }
+
+  async renameSession(input: { sessionId: string; title: string }): Promise<{ sessionId: string; title: string }> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}`,
+      { method: "PATCH", body: { title: input.title } },
+      (v) => {
+        if (isRecord(v) && typeof v.sessionId === "string" && typeof v.title === "string") {
+          return { sessionId: v.sessionId, title: v.title };
+        }
+        throw new Error("bentuk respons renameSession tidak valid");
+      },
+    );
+  }
+
+  async listWorkspaces(): Promise<ListWorkspacesResult> {
+    return this.requestJson("/v1/workspaces", { method: "GET" }, (v) =>
+      listWorkspacesResultSchema.parse(v),
+    );
+  }
+
+  async allowWorkspace(path: string): Promise<WorkspaceFolder> {
+    return this.requestJson("/v1/workspaces/allow", { method: "POST", body: { path } }, (v) =>
+      workspaceFolderSchema.parse(v),
+    );
+  }
+
+  async getGitStatus(cwd: string): Promise<GitStatusResult> {
+    return this.requestJson(
+      `/v1/workspace/git/status?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => gitStatusResultSchema.parse(v),
+    );
+  }
+
+  async getGitDiff(cwd: string, path: string): Promise<GitDiffResult> {
+    return this.requestJson(
+      `/v1/workspace/git/diff?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+      { method: "GET" },
+      (v) => gitDiffResultSchema.parse(v),
+    );
+  }
+
+  async stageGitFile(cwd: string, path?: string): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      "/v1/workspace/git/stage",
+      { method: "POST", body: path !== undefined ? { cwd, path } : { cwd } },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async unstageGitFile(cwd: string, path?: string): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      "/v1/workspace/git/unstage",
+      { method: "POST", body: path !== undefined ? { cwd, path } : { cwd } },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async revertGitFile(cwd: string, path?: string): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      "/v1/workspace/git/revert",
+      { method: "POST", body: path !== undefined ? { cwd, path } : { cwd } },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async initGitRepo(cwd: string): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      "/v1/workspace/git/init",
+      { method: "POST", body: { cwd } },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async listWorkspaceFiles(cwd: string, showHidden = false): Promise<FileTreeResult> {
+    return this.requestJson(
+      `/v1/workspace/files?cwd=${encodeURIComponent(cwd)}&showHidden=${showHidden ? "1" : "0"}`,
+      { method: "GET" },
+      (v) => fileTreeResultSchema.parse(v),
+    );
+  }
+
+  async readWorkspaceFile(cwd: string, path: string): Promise<FileContentResult> {
+    return this.requestJson(
+      `/v1/workspace/file?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+      { method: "GET" },
+      (v) => fileContentResultSchema.parse(v),
+    );
+  }
+
+  async getClaudeConfig(cwd?: string): Promise<ClaudeConfigSummary> {
+    const suffix = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/claude/config${suffix}`, { method: "GET" }, (v) =>
+      claudeConfigSummarySchema.parse(v),
+    );
+  }
+
+  async createTerminal(input: { cwd: string; cols?: number; rows?: number }): Promise<TerminalCreateResult> {
+    return this.requestJson("/v1/terminals", { method: "POST", body: input }, (v) =>
+      terminalCreateResultSchema.parse(v),
+    );
+  }
+
+  subscribeTerminal(terminalId: string, onEvent: (ev: TerminalEvent) => void): Unsubscribe {
+    if (this.resolveToken() === undefined) return () => undefined;
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let cancelled = false;
+
+    const run = async () => {
+      let response: Response;
+      try {
+        response = await this.doFetch(
+          `${this.baseUrl}/v1/terminals/${encodeURIComponent(terminalId)}/stream`,
+          { method: "GET", headers: this.headers(false), signal: controller.signal },
+        );
+      } catch {
+        return;
+      }
+      if (!response.ok || response.body === null) return;
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const drain = () => {
+        buffer = buffer.replace(/\r\n/g, "\n");
+        let idx = buffer.indexOf("\n\n");
+        while (idx >= 0) {
+          const frame = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          const dataLines = frame
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).replace(/^ /, ""));
+          const raw = dataLines.join("\n").trim();
+          if (raw) {
+            try {
+              const parsed = terminalEventSchema.safeParse(JSON.parse(raw));
+              if (parsed.success) onEvent(parsed.data);
+            } catch {
+              // abaikan
+            }
+          }
+          idx = buffer.indexOf("\n\n");
+        }
+      };
+      try {
+        reader = response.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || cancelled) break;
+          if (value) {
+            buffer += decoder.decode(value, { stream: true });
+            drain();
+          }
+        }
+      } catch {
+        // abaikan
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (reader) void reader.cancel().catch(() => undefined);
+    };
+  }
+
+  async sendTerminalInput(terminalId: string, data: string): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      `/v1/terminals/${encodeURIComponent(terminalId)}/input`,
+      { method: "POST", body: { data } },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async resizeTerminal(terminalId: string, cols: number, rows: number): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      `/v1/terminals/${encodeURIComponent(terminalId)}/resize`,
+      { method: "POST", body: { cols, rows } },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async closeTerminal(terminalId: string): Promise<{ closed: boolean }> {
+    return this.requestJson(
+      `/v1/terminals/${encodeURIComponent(terminalId)}`,
+      { method: "DELETE" },
+      (v) => ({ closed: isRecord(v) && v.closed === true }),
     );
   }
 

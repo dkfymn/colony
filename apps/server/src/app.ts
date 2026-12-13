@@ -11,17 +11,40 @@ import type { SessionManager } from "./session-manager.js";
 import type { RouterClient } from "./router-client.js";
 import { createRouterClient } from "./router-client.js";
 import { createStaticWebMiddleware } from "./static-web.js";
+import { TerminalManager } from "./terminal-manager.js";
 import {
+  allowWorkspace,
+  getClaudeConfig,
+  getGitDiff,
+  getGitStatus,
+  initGitRepo,
+  listWorkspaceFiles,
+  listWorkspaces,
+  readWorkspaceFile,
+  revertGitFile,
+  stageGitFile,
+  unstageGitFile,
+} from "./workspace-service.js";
+import {
+  claudeConfigSummarySchema,
+  fileContentResultSchema,
+  fileTreeResultSchema,
+  gitDiffResultSchema,
+  gitStatusResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
+  listWorkspacesResultSchema,
   respondPermissionInputSchema,
   routerStatusSchema,
   sendMessageInputSchema,
   startSessionInputSchema,
   stopSessionInputSchema,
+  terminalCreateResultSchema,
   updateRouterAliasesInputSchema,
   updateRouterAliasesResultSchema,
+  workspaceFolderSchema,
   type SessionEventEnvelope,
+  type TerminalEvent,
 } from "@claude-gui/shared";
 import { z } from "zod";
 
@@ -53,10 +76,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function assertAttachmentsAllowed(
   attachments: string[] | undefined,
   allowedRoots: readonly string[],
+  baseCwd: string,
 ): void {
   if (attachments === undefined) return;
   for (const att of attachments) {
-    const absolute = att.startsWith("/") ? att : `${process.cwd()}/${att}`;
+    const cleaned = att.replace(/^@/, "").trim();
+    const absolute = cleaned.startsWith("/") ? cleaned : `${baseCwd}/${cleaned}`;
     const parts = absolute.split("/").reduce<string[]>((acc, seg) => {
       if (seg === "" || seg === ".") return acc;
       if (seg === "..") acc.pop();
@@ -79,12 +104,15 @@ export interface AppDeps {
   sessions: SessionManager;
   /** Injectable untuk test; default dibangun dari config.settingsFile. */
   router?: RouterClient;
+  /** Injectable untuk terminal PTY; default dibuat dari config. */
+  terminals?: TerminalManager;
 }
 
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
   const router: RouterClient =
     deps.router ?? createRouterClient({ settingsFile: deps.config.settingsFile });
+  const terminals: TerminalManager = deps.terminals ?? new TerminalManager(deps.config);
 
   // Auth HANYA untuk /v1/* (Fase 2A): file statis web tidak butuh token agar
   // halaman Electron dapat dimuat dari origin server yang sama.
@@ -159,9 +187,196 @@ export function createApp(deps: AppDeps): Hono {
     if (!parsed.success) {
       throw validationError("Body sendMessage tidak valid", formatZodIssues(parsed.error.issues));
     }
-    assertAttachmentsAllowed(parsed.data.attachments, deps.config.allowedRoots);
-    const result = deps.sessions.sendMessage(sessionId, parsed.data.text);
+    const baseCwd = deps.sessions.hasSession(sessionId)
+      ? deps.sessions.getSessionCwd(sessionId)
+      : process.cwd();
+    assertAttachmentsAllowed(parsed.data.attachments, deps.config.allowedRoots, baseCwd);
+    const result = deps.sessions.sendMessage(sessionId, parsed.data.text, parsed.data.attachments);
     return c.json(result);
+  });
+
+  app.patch("/v1/sessions/:id", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z.object({ title: z.string().min(1).max(200) }).safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body rename session tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    return c.json(deps.sessions.renameSession(sessionId, parsed.data.title));
+  });
+
+  app.delete("/v1/sessions/:id", (c) => {
+    const sessionId = c.req.param("id");
+    return c.json(deps.sessions.deleteSession(sessionId));
+  });
+
+  /* ---- Workspaces, Git Diff, Files, Claude Config ---- */
+
+  app.get("/v1/workspaces", async (c) => {
+    const result = await listWorkspaces(deps.config);
+    return c.json(listWorkspacesResultSchema.parse(result));
+  });
+
+  app.post("/v1/workspaces/allow", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z.object({ path: z.string().min(1) }).safeParse(body);
+    if (!parsed.success) throw validationError("Body allow workspace tidak valid");
+    const folder = await allowWorkspace(deps.config, parsed.data.path);
+    return c.json(workspaceFolderSchema.parse(folder));
+  });
+
+  app.get("/v1/workspace/git/status", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const result = await getGitStatus(deps.config, cwd);
+    return c.json(gitStatusResultSchema.parse(result));
+  });
+
+  app.get("/v1/workspace/git/diff", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    const filePath = c.req.query("path") ?? "";
+    if (!cwd.trim() || !filePath.trim()) throw validationError("Query cwd dan path wajib diisi");
+    const result = await getGitDiff(deps.config, cwd, filePath);
+    return c.json(gitDiffResultSchema.parse(result));
+  });
+
+  app.post("/v1/workspace/git/stage", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z.object({ cwd: z.string().min(1), path: z.string().optional() }).safeParse(body);
+    if (!parsed.success) throw validationError("Body git stage tidak valid");
+    return c.json(await stageGitFile(deps.config, parsed.data.cwd, parsed.data.path));
+  });
+
+  app.post("/v1/workspace/git/unstage", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z.object({ cwd: z.string().min(1), path: z.string().optional() }).safeParse(body);
+    if (!parsed.success) throw validationError("Body git unstage tidak valid");
+    return c.json(await unstageGitFile(deps.config, parsed.data.cwd, parsed.data.path));
+  });
+
+  app.post("/v1/workspace/git/revert", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z.object({ cwd: z.string().min(1), path: z.string().optional() }).safeParse(body);
+    if (!parsed.success) throw validationError("Body git revert tidak valid");
+    return c.json(await revertGitFile(deps.config, parsed.data.cwd, parsed.data.path));
+  });
+
+  app.post("/v1/workspace/git/init", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z.object({ cwd: z.string().min(1) }).safeParse(body);
+    if (!parsed.success) throw validationError("Body git init tidak valid");
+    return c.json(await initGitRepo(deps.config, parsed.data.cwd));
+  });
+
+  app.get("/v1/workspace/files", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const showHidden = c.req.query("showHidden") === "1" || c.req.query("showHidden") === "true";
+    const result = await listWorkspaceFiles(deps.config, cwd, showHidden);
+    return c.json(fileTreeResultSchema.parse(result));
+  });
+
+  app.get("/v1/workspace/file", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    const filePath = c.req.query("path") ?? "";
+    if (!cwd.trim() || !filePath.trim()) throw validationError("Query cwd dan path wajib diisi");
+    const result = await readWorkspaceFile(deps.config, cwd, filePath);
+    return c.json(fileContentResultSchema.parse(result));
+  });
+
+  app.get("/v1/claude/config", async (c) => {
+    const cwd = c.req.query("cwd");
+    const result = await getClaudeConfig(deps.config, cwd);
+    return c.json(claudeConfigSummarySchema.parse(result));
+  });
+
+  /* ---- Real Interactive PTY Terminals ---- */
+
+  app.post("/v1/terminals", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        cwd: z.string().min(1),
+        cols: z.number().int().optional(),
+        rows: z.number().int().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) throw validationError("Body createTerminal tidak valid");
+    const created = await terminals.createTerminal({
+      cwd: parsed.data.cwd,
+      ...(parsed.data.cols !== undefined ? { cols: parsed.data.cols } : {}),
+      ...(parsed.data.rows !== undefined ? { rows: parsed.data.rows } : {}),
+    });
+    return c.json(terminalCreateResultSchema.parse(created), 201);
+  });
+
+  app.get("/v1/terminals/:id/stream", (c) => {
+    const terminalId = c.req.param("id");
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+    // Pastikan terminal ada sebelum membuka SSE.
+    const testUnsub = terminals.subscribe(terminalId, () => undefined);
+    testUnsub();
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (ev: TerminalEvent) => {
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+          } catch {
+            // abaikan
+          }
+        };
+        unsubscribe = terminals.subscribe(terminalId, send);
+        try {
+          controller.enqueue(encoder.encode(`: connected\n\n`));
+        } catch {
+          // abaikan
+        }
+        heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(`: ping\n\n`));
+          } catch {
+            if (heartbeat !== undefined) clearInterval(heartbeat);
+          }
+        }, 15_000);
+      },
+      cancel() {
+        if (heartbeat !== undefined) clearInterval(heartbeat);
+        if (unsubscribe !== undefined) unsubscribe();
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      },
+    });
+  });
+
+  app.post("/v1/terminals/:id/input", async (c) => {
+    const terminalId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z.object({ data: z.string() }).safeParse(body);
+    if (!parsed.success) throw validationError("Body terminal input tidak valid");
+    return c.json(terminals.writeInput(terminalId, parsed.data.data));
+  });
+
+  app.post("/v1/terminals/:id/resize", async (c) => {
+    const terminalId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z.object({ cols: z.number().int(), rows: z.number().int() }).safeParse(body);
+    if (!parsed.success) throw validationError("Body terminal resize tidak valid");
+    return c.json(terminals.resize(terminalId, parsed.data.cols, parsed.data.rows));
+  });
+
+  app.delete("/v1/terminals/:id", (c) => {
+    const terminalId = c.req.param("id");
+    return c.json(terminals.closeTerminal(terminalId));
   });
 
   app.post("/v1/sessions/:id/permissions/:toolUseID/respond", async (c) => {

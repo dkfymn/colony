@@ -5,9 +5,11 @@ import {
   Circle,
   Loader2,
   Moon,
+  Pencil,
   Plus,
   Search,
   Sun,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -41,15 +43,20 @@ export function Sidebar() {
   const activeSessionId = useStore((s) => s.activeSessionId);
   const setActiveSession = useStore((s) => s.setActiveSession);
   const newSession = useStore((s) => s.newSession);
+  const deleteSession = useStore((s) => s.deleteSession);
+  const renameSession = useStore((s) => s.renameSession);
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
+  const setCommandPaletteOpen = useStore((s) => s.setCommandPaletteOpen);
   const routerStatus = useStore((s) => s.routerStatus);
 
   const [filter, setFilter] = useState<Filter>("all");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
 
   const waitingCount = sessions.filter((s) => s.status === "waiting_approval").length;
 
@@ -74,18 +81,31 @@ export function Sidebar() {
   };
 
   const projects = useMemo(() => {
-    const seen: string[] = [];
+    const map = new Map<string, string>();
     for (const s of sessions) {
-      if (!seen.includes(projectLabel(s.cwd))) seen.push(projectLabel(s.cwd));
+      const lbl = projectLabel(s.cwd);
+      if (!map.has(lbl)) map.set(lbl, s.cwd);
     }
-    return seen;
+    return [...map.entries()];
   }, [sessions]);
+
+  const commitRename = (sessionId: string) => {
+    if (editTitle.trim()) void renameSession(sessionId, editTitle);
+    setEditingId(null);
+  };
 
   const FILTERS: Array<{ id: Filter; label: string; count?: number }> = [
     { id: "all", label: "All" },
     { id: "waiting", label: "Waiting", count: waitingCount },
     { id: "running", label: "Running" },
   ];
+
+  const isOnline = routerStatus?.online === true;
+  const routerLabel = routerStatus
+    ? isOnline
+      ? `9Router Online${routerStatus.latencyMs != null ? ` · ${routerStatus.latencyMs}ms` : ""}`
+      : "9Router Offline"
+    : "9Router · Checking…";
 
   return (
     <div className="flex h-full w-[260px] shrink-0 flex-col bg-side">
@@ -103,7 +123,8 @@ export function Sidebar() {
         <button
           type="button"
           onClick={() => setSearchOpen((v) => !v)}
-          title="Cari sesi"
+          onDoubleClick={() => setCommandPaletteOpen(true)}
+          title="Cari sesi (Ctrl+K untuk Command Palette)"
           aria-label="Cari sesi"
           className={`grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border transition-colors ${
             searchOpen
@@ -169,6 +190,12 @@ export function Sidebar() {
 
       {/* Scrollable groups */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        {sessions.length === 0 && (
+          <div className="px-3 py-8 text-center text-[12px] text-ink3">
+            Belum ada sesi aktif. Pilih proyek dan kirim pesan untuk mulai.
+          </div>
+        )}
+
         {waitingSessions.length > 0 && (
           <section className="mb-3" aria-label="Waiting on you">
             <h3 className="px-2 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-primary">
@@ -199,7 +226,7 @@ export function Sidebar() {
           </section>
         )}
 
-        {projects.map((project) => {
+        {projects.map(([project, projectCwd]) => {
           const rows = sessions.filter(
             (s) =>
               projectLabel(s.cwd) === project &&
@@ -211,37 +238,95 @@ export function Sidebar() {
           const isCollapsed = collapsed[project] ?? false;
           return (
             <section key={project} className="mb-2" aria-label={project}>
-              <button
-                type="button"
-                onClick={() => setCollapsed((c) => ({ ...c, [project]: !c[project] }))}
-                aria-expanded={!isCollapsed}
-                className="flex w-full items-center gap-1 rounded-md px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-ink3 transition-colors hover:text-ink2"
-              >
-                {isCollapsed ? (
-                  <ChevronRight size={12} strokeWidth={1.5} />
-                ) : (
-                  <ChevronDown size={12} strokeWidth={1.5} />
-                )}
-                <span className="flex-1">{project}</span>
-                <span className="font-mono normal-case tracking-normal">{rows.length}</span>
-              </button>
+              <div className="group flex items-center gap-1 rounded-md px-2 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCollapsed((c) => ({ ...c, [project]: !c[project] }))}
+                  aria-expanded={!isCollapsed}
+                  className="flex flex-1 items-center gap-1 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-ink3 transition-colors hover:text-ink2"
+                >
+                  {isCollapsed ? (
+                    <ChevronRight size={12} strokeWidth={1.5} />
+                  ) : (
+                    <ChevronDown size={12} strokeWidth={1.5} />
+                  )}
+                  <span className="flex-1 truncate">{project}</span>
+                  <span className="font-mono normal-case tracking-normal">{rows.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void newSession(projectCwd)}
+                  title={`New session di ${project}`}
+                  aria-label={`New session di ${project}`}
+                  className="grid h-5 w-5 place-items-center rounded text-ink3 opacity-0 transition-opacity hover:bg-hov hover:text-ink group-hover:opacity-100"
+                >
+                  <Plus size={12} strokeWidth={1.5} />
+                </button>
+              </div>
               {!isCollapsed && (
                 <div className="space-y-0.5">
                   {rows.map((session) => {
                     const active = session.sessionId === activeSessionId;
+                    const isEditing = editingId === session.sessionId;
+                    if (isEditing) {
+                      return (
+                        <div key={session.sessionId} className="px-1 py-0.5">
+                          <input
+                            autoFocus
+                            value={editTitle}
+                            onChange={(e) => setEditTitle(e.target.value)}
+                            onBlur={() => commitRename(session.sessionId)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") commitRename(session.sessionId);
+                              if (e.key === "Escape") setEditingId(null);
+                            }}
+                            className="h-8 w-full rounded-lg border border-primary bg-well px-2 text-[12px] text-ink outline-none"
+                          />
+                        </div>
+                      );
+                    }
                     return (
-                      <button
+                      <div
                         key={session.sessionId}
-                        type="button"
-                        onClick={() => setActiveSession(session.sessionId)}
-                        className={`flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left transition-colors ${
+                        className={`group flex h-9 items-center gap-1 rounded-lg px-2 transition-colors ${
                           active ? "bg-elev text-ink" : "text-ink2 hover:bg-hov hover:text-ink"
                         }`}
                       >
-                        <StatusIcon session={session} />
-                        <span className="flex-1 truncate text-[13px]">{session.title}</span>
-                        <span className="shrink-0 font-mono text-[11px] text-ink3">{session.updatedLabel}</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveSession(session.sessionId)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        >
+                          <StatusIcon session={session} />
+                          <span className="flex-1 truncate text-[13px]">{session.title}</span>
+                        </button>
+                        <span className="shrink-0 font-mono text-[11px] text-ink3 group-hover:hidden">
+                          {session.updatedLabel}
+                        </span>
+                        <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingId(session.sessionId);
+                              setEditTitle(session.title);
+                            }}
+                            title="Rename sesi"
+                            aria-label="Rename sesi"
+                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-surface hover:text-ink"
+                          >
+                            <Pencil size={11} strokeWidth={1.5} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void deleteSession(session.sessionId)}
+                            title="Hapus sesi"
+                            aria-label="Hapus sesi"
+                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                          >
+                            <Trash2 size={11} strokeWidth={1.5} />
+                          </button>
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -249,45 +334,31 @@ export function Sidebar() {
             </section>
           );
         })}
-
-        {waitingSessions.length === 0 &&
-          sessions.every(
-            (s) => !matchesFilter(s, filter) || !s.title.toLowerCase().includes(query.trim().toLowerCase()),
-          ) && (
-            <p className="px-2 pt-6 text-center text-[12px] text-ink3">Tidak ada sesi untuk filter ini.</p>
-          )}
       </div>
 
-      {/* Footer */}
+      {/* Sticky Footer: 9Router Status + Theme Toggle */}
       <div className="flex h-[42px] shrink-0 items-center justify-between border-t border-line px-3">
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          title={
-            routerStatus?.baseUrl
-              ? `Buka pengaturan 9Router — ${routerStatus.baseUrl}`
-              : "Buka pengaturan 9Router"
-          }
-          className="flex items-center gap-2 text-[12px] text-ink2 transition-colors hover:text-ink"
+          title={routerStatus?.error ?? routerStatus?.baseUrl ?? "Buka pengaturan 9Router"}
+          className="flex min-w-0 items-center gap-2 text-left text-[12px] text-ink2 transition-colors hover:text-ink"
         >
           <span
-            className={`h-2 w-2 shrink-0 rounded-full ${routerStatus?.online ? "bg-success" : "bg-danger"}`}
-            aria-hidden="true"
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              routerStatus === null ? "bg-warning" : isOnline ? "bg-success" : "bg-danger"
+            }`}
           />
-          <span className="truncate font-mono text-[11px]">
-            {routerStatus?.online
-              ? `9Router online${routerStatus.latencyMs !== null && routerStatus.latencyMs !== undefined ? ` · ${routerStatus.latencyMs}ms` : ""}`
-              : "9Router offline"}
-          </span>
+          <span className="truncate">{routerLabel}</span>
         </button>
         <button
           type="button"
           onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          title={theme === "dark" ? "Ganti ke tema terang" : "Ganti ke tema gelap"}
+          title={theme === "dark" ? "Beralih ke Warm Light Mode" : "Beralih ke Warm Dark Mode"}
           aria-label="Toggle tema"
-          className="grid h-7 w-7 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
         >
-          {theme === "dark" ? <Sun size={15} strokeWidth={1.5} /> : <Moon size={15} strokeWidth={1.5} />}
+          {theme === "dark" ? <Sun size={14} strokeWidth={1.5} /> : <Moon size={14} strokeWidth={1.5} />}
         </button>
       </div>
     </div>

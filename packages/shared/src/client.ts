@@ -6,6 +6,17 @@ import type {
   UpdateRouterAliasesInput,
   UpdateRouterAliasesResult,
 } from "./router.js";
+import type {
+  ClaudeConfigSummary,
+  FileContentResult,
+  FileTreeResult,
+  GitDiffResult,
+  GitStatusResult,
+  ListWorkspacesResult,
+  TerminalCreateResult,
+  TerminalEvent,
+  WorkspaceFolder,
+} from "./workspace.js";
 import { jsonObjectSchema } from "./json.js";
 import {
   permissionDecisionSchema,
@@ -262,4 +273,32 @@ export interface BackendClient {
   listModels(refresh?: boolean): Promise<ListModelsResult>;
   /** Perbarui sebagian alias model di settings.json; hanya field yang diberikan berubah. */
   updateRouterAliases(input: UpdateRouterAliasesInput): Promise<UpdateRouterAliasesResult>;
+  /** Hapus sesi dari daftar aktif (menghentikan proses SDK jika masih berjalan). */
+  deleteSession?(input: { sessionId: string }): Promise<{ deleted: boolean }>;
+  /** Ubah judul tampilan sesi. */
+  renameSession?(input: { sessionId: string; title: string }): Promise<{ sessionId: string; title: string }>;
+  /** Daftar direktori proyek nyata dalam allowed roots. */
+  listWorkspaces?(): Promise<ListWorkspacesResult>;
+  /** Tambahkan direktori yang dipilih user via Open Folder ke allowed roots. */
+  allowWorkspace?(path: string): Promise<WorkspaceFolder>;
+  /** Status Git nyata untuk workspace (branch + daftar file berubah). */
+  getGitStatus?(cwd: string): Promise<GitStatusResult>;
+  /** Unified diff nyata untuk satu file (termasuk untracked). */
+  getGitDiff?(cwd: string, path: string): Promise<GitDiffResult>;
+  stageGitFile?(cwd: string, path?: string): Promise<{ ok: boolean }>;
+  unstageGitFile?(cwd: string, path?: string): Promise<{ ok: boolean }>;
+  revertGitFile?(cwd: string, path?: string): Promise<{ ok: boolean }>;
+  initGitRepo?(cwd: string): Promise<{ ok: boolean }>;
+  /** Tree file proyek nyata (menghormati direktori build/ignore umum). */
+  listWorkspaceFiles?(cwd: string, showHidden?: boolean): Promise<FileTreeResult>;
+  /** Isi file proyek read-only (dibatasi ukuran & allowed roots). */
+  readWorkspaceFile?(cwd: string, path: string): Promise<FileContentResult>;
+  /** Konfigurasi Claude lokal (permissions, MCP, skills, CLAUDE.md — tanpa secret). */
+  getClaudeConfig?(cwd?: string): Promise<ClaudeConfigSummary>;
+  /** Terminal PTY interaktif lokal di cwd proyek. */
+  createTerminal?(input: { cwd: string; cols?: number; rows?: number }): Promise<TerminalCreateResult>;
+  subscribeTerminal?(terminalId: string, onEvent: (ev: TerminalEvent) => void): Unsubscribe;
+  sendTerminalInput?(terminalId: string, data: string): Promise<{ ok: boolean }>;
+  resizeTerminal?(terminalId: string, cols: number, rows: number): Promise<{ ok: boolean }>;
+  closeTerminal?(terminalId: string): Promise<{ closed: boolean }>;
 }

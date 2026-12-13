@@ -30,6 +30,8 @@ interface ImportMeta {
 interface ClaudeGuiDesktopContext {
   readonly token?: string | (() => string | undefined);
   readonly apiBaseUrl?: string | (() => string | undefined);
+  readonly pickFolder?: (defaultPath?: string) => Promise<string | null>;
+  readonly pickFiles?: (defaultPath?: string) => Promise<string[]>;
 }
 
 interface Window {

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
@@ -26,6 +26,35 @@ import {
 
 const SERVER_INFO_CHANNEL = "claude-gui:server-info";
 const SERVER_INFO_SYNC_CHANNEL = "claude-gui:server-info-sync";
+const PICK_FOLDER_CHANNEL = "claude-gui:pick-folder";
+const PICK_FILES_CHANNEL = "claude-gui:pick-files";
+
+/**
+ * Pastikan PATH menyertakan ~/.local/bin dan binari Node (NVM) saat
+ * diluncurkan dari ikon taskbar GNOME (non-login shell).
+ */
+function augmentDesktopPath(): void {
+  const home = homedir();
+  const extra: string[] = [join(home, ".local", "bin"), "/usr/local/bin"];
+  const nvmDir = join(home, ".nvm", "versions", "node");
+  try {
+    if (existsSync(nvmDir)) {
+      const versions = readdirSync(nvmDir).sort().reverse();
+      for (const ver of versions) {
+        const binDir = join(nvmDir, ver, "bin");
+        if (existsSync(binDir)) {
+          extra.push(binDir);
+          break;
+        }
+      }
+    }
+  } catch {
+    // abaikan
+  }
+  const current = (process.env["PATH"] ?? "").split(":").filter(Boolean);
+  const merged = [...new Set([...extra.filter((d) => existsSync(d)), ...current])];
+  process.env["PATH"] = merged.join(":");
+}
 
 let started: StartedServer | undefined;
 let fallbackChild: ChildProcess | undefined;
@@ -131,11 +160,13 @@ function sendServerInfo(port: number, token: string): void {
 function createWindow(paths: DesktopPaths, port: number, token: string): BrowserWindow {
   const serverOrigin = `http://127.0.0.1:${String(port)}`;
   const win = new BrowserWindow({
-    width: 1400,
+    width: 1440,
     height: 900,
     minWidth: 900,
     minHeight: 600,
     title: "Claude GUI",
+    backgroundColor: "#141413",
+    autoHideMenuBar: true,
     icon: paths.iconPath,
     webPreferences: {
       preload: paths.preloadPath,
@@ -165,9 +196,37 @@ function createWindow(paths: DesktopPaths, port: number, token: string): Browser
   // Anti-race (perbaikan jendela hitam): preload mengambil nilai awal
   // secara sinkron lewat sendSync SAAT dieksekusi — sebelum script halaman
   // pertama jalan. Push did-finish-load di bawah hanya cadangan (reload).
-  ipcMain.removeHandler(SERVER_INFO_SYNC_CHANNEL);
+  ipcMain.removeAllListeners(SERVER_INFO_SYNC_CHANNEL);
   ipcMain.on(SERVER_INFO_SYNC_CHANNEL, (event) => {
     event.returnValue = serverInfoPayload(port, token);
+  });
+
+  ipcMain.removeHandler(PICK_FOLDER_CHANNEL);
+  ipcMain.handle(PICK_FOLDER_CHANNEL, async (_event, defaultPath?: string) => {
+    const res = await dialog.showOpenDialog(win, {
+      title: "Open Project Folder",
+      defaultPath:
+        typeof defaultPath === "string" && defaultPath.trim() !== ""
+          ? defaultPath
+          : resolve(homedir(), "Documents", "Code"),
+      properties: ["openDirectory"],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0] ?? null;
+  });
+
+  ipcMain.removeHandler(PICK_FILES_CHANNEL);
+  ipcMain.handle(PICK_FILES_CHANNEL, async (_event, defaultPath?: string) => {
+    const res = await dialog.showOpenDialog(win, {
+      title: "Attach Files",
+      defaultPath:
+        typeof defaultPath === "string" && defaultPath.trim() !== ""
+          ? defaultPath
+          : resolve(homedir(), "Documents", "Code"),
+      properties: ["openFile", "multiSelections"],
+    });
+    if (res.canceled) return [];
+    return res.filePaths;
   });
 
   win.webContents.once("did-finish-load", () => {
@@ -200,6 +259,7 @@ async function closeServer(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
+  augmentDesktopPath();
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
     app.quit();

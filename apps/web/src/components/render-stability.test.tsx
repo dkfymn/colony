@@ -11,6 +11,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { useStore } from "../store/useStore";
 import { Timeline } from "./Timeline";
 import { Composer } from "./Composer";
+import { TopBar } from "./TopBar";
+import { Sidebar } from "./Sidebar";
+import { Welcome } from "./Welcome";
+import { Inspector } from "./Inspector";
+import { SettingsModal } from "./SettingsModal";
 
 const EMPTY_ID = "session-belum-ada";
 
@@ -79,5 +84,17 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
     expect(container.contains(textarea)).toBe(true);
     // Kontrol utama Composer (kirim) ikut ter-render.
     expect(screen.getByLabelText("Send")).not.toBeNull();
+  });
+
+  it("TopBar, Sidebar, Welcome, Inspector, dan SettingsModal mount stabil tanpa loop", () => {
+    expect(() => render(<TopBar />)).not.toThrow();
+    cleanup();
+    expect(() => render(<Sidebar />)).not.toThrow();
+    cleanup();
+    expect(() => render(<Welcome />)).not.toThrow();
+    cleanup();
+    expect(() => render(<Inspector />)).not.toThrow();
+    cleanup();
+    expect(() => render(<SettingsModal />)).not.toThrow();
   });
 });

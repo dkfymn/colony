@@ -15,7 +15,9 @@ import {
   CheckCircle2,
   ChevronRight,
   Copy,
+  GitFork,
   Paperclip,
+  RotateCcw,
 } from "lucide-react";
 import { useStore, type TextItem, type ThinkingItem, type TimelineItem } from "../store/useStore";
 import { PermissionCard } from "./PermissionCard";
@@ -137,10 +139,17 @@ const EMPTY_TIMELINE: TimelineItem[] = [];
 
 export function Timeline() {
   const activeSessionId = useStore((s) => s.activeSessionId);
+  const activeSession = useStore((s) => s.sessions.find((x) => x.sessionId === s.activeSessionId));
+  const preferredModel = useStore((s) => s.newSessionOptions.model);
   const items = useStore((s) => s.timelines[s.activeSessionId] ?? EMPTY_TIMELINE);
   const density = useStore((s) => s.density);
+  const sendMessage = useStore((s) => s.sendMessage);
+  const newSession = useStore((s) => s.newSession);
+  const setDraft = useStore((s) => s.setDraft);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const isRunning = activeSession?.status === "running" || activeSession?.status === "waiting_approval";
+  const modelLabel = activeSession?.model || preferredModel || "9router";
 
   useEffect(() => {
     stickRef.current = true;
@@ -177,7 +186,7 @@ export function Timeline() {
                 <div className="flex items-center gap-2">
                   <Starburst size={18} className="shrink-0 text-primary" />
                   <span className="text-[13px] font-semibold text-ink">Claude</span>
-                  <span className="font-mono text-[11px] text-ink3">opus · 9router</span>
+                  <span className="max-w-[260px] truncate font-mono text-[11px] text-ink3">{modelLabel}</span>
                 </div>
               )}
 
@@ -268,13 +277,18 @@ export function Timeline() {
                   <span className="ml-auto flex items-center gap-1">
                     <button
                       type="button"
-                      title="Copy ringkasan turn"
+                      title="Copy balasan turn ini"
                       onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(
-                            `${item.permissionDenials.length > 0 ? `Turn selesai dengan ${item.permissionDenials.length} penolakan izin` : item.isError ? "Turn selesai dengan error" : "Selesai"} dalam ${(item.durationMs / 1000).toFixed(1)}s · ${fmtTokens(item.inputTokens)} in · ${fmtTokens(item.outputTokens)} out`,
-                          )
-                          .catch(() => undefined);
+                        let startIdx = i - 1;
+                        while (startIdx >= 0 && items[startIdx]?.kind !== "user") startIdx -= 1;
+                        const turnText = items
+                          .slice(startIdx + 1, i)
+                          .filter((x): x is TextItem => x.kind === "text")
+                          .map((x) => x.text)
+                          .join("\n\n")
+                          .trim();
+                        const fallbackSummary = `${item.permissionDenials.length > 0 ? `Turn selesai dengan ${item.permissionDenials.length} penolakan izin` : item.isError ? "Turn selesai dengan error" : "Selesai"} dalam ${(item.durationMs / 1000).toFixed(1)}s · ${fmtTokens(item.inputTokens)} in · ${fmtTokens(item.outputTokens)} out`;
+                        void navigator.clipboard?.writeText(turnText || fallbackSummary).catch(() => undefined);
                         setCopiedResult(item.id);
                         setTimeout(() => setCopiedResult(null), 1400);
                       }}
@@ -287,10 +301,46 @@ export function Timeline() {
                       )}
                       {copiedResult === item.id ? "Copied" : "Copy"}
                     </button>
-                    <span className="hidden gap-1 sm:flex" aria-hidden="true">
-                      <span className="cursor-not-allowed px-1.5 opacity-60">Retry</span>
-                      <span className="cursor-not-allowed px-1.5 opacity-60">Fork</span>
-                    </span>
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      title="Kirim ulang prompt terakhir pada turn ini"
+                      onClick={() => {
+                        for (let j = i - 1; j >= 0; j -= 1) {
+                          const candidate = items[j];
+                          if (candidate?.kind === "user") {
+                            void sendMessage(candidate.text);
+                            break;
+                          }
+                        }
+                      }}
+                      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-hov hover:text-ink2 disabled:opacity-40"
+                    >
+                      <RotateCcw size={11} strokeWidth={1.5} />
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      title="Fork ke sesi baru dengan prompt ini"
+                      onClick={async () => {
+                        let promptText = "";
+                        for (let j = i - 1; j >= 0; j -= 1) {
+                          const candidate = items[j];
+                          if (candidate?.kind === "user") {
+                            promptText = candidate.text;
+                            break;
+                          }
+                        }
+                        const createdId = await newSession(activeSession?.cwd);
+                        if (createdId && promptText) {
+                          setDraft(createdId, promptText);
+                        }
+                      }}
+                      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-hov hover:text-ink2"
+                    >
+                      <GitFork size={11} strokeWidth={1.5} />
+                      Fork
+                    </button>
                   </span>
                 </div>
               )}

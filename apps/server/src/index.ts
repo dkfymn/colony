@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { isTokenFromEnv, loadConfig, persistToken, type LoadConfigOverrides, type ServerConfig } from "./config.js";
 import { SessionManager } from "./session-manager.js";
+import { TerminalManager } from "./terminal-manager.js";
 
 /**
  * Entry server lokal. Bind eksklusif 127.0.0.1; token per-launch ditulis
@@ -37,7 +38,8 @@ export async function startServer(options?: StartServerOptions): Promise<Started
   }
 
   const sessions = new SessionManager({ config });
-  const app = createApp({ config, sessions });
+  const terminals = new TerminalManager(config);
+  const app = createApp({ config, sessions, terminals });
 
   const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port });
 
@@ -52,11 +54,24 @@ export async function startServer(options?: StartServerOptions): Promise<Started
   const actualPort =
     typeof address === "object" && address !== null ? address.port : config.port;
 
+  // CRITICAL: saat port: 0 dipakai (Electron desktop), loadConfig() hanya
+  // mendaftarkan http://127.0.0.1:0. Daftarkan origin port aktual sekarang
+  // agar semua request POST/PUT/DELETE dari BrowserWindow tidak kena 403!
+  for (const origin of [
+    `http://127.0.0.1:${String(actualPort)}`,
+    `http://localhost:${String(actualPort)}`,
+  ]) {
+    if (!config.allowedOrigins.includes(origin)) {
+      config.allowedOrigins.push(origin);
+    }
+  }
+
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
     sessions.stopAllSessions();
+    terminals.closeAll();
     await new Promise<void>((resolveClose) => {
       server.close(() => resolveClose());
     });

@@ -186,7 +186,7 @@ export class SessionManager {
       { ...input, cwd },
       {
         onMessage: (message) => this.handleSdkMessage(record, message),
-        onError: () => this.handleEngineError(record),
+        onError: (error) => this.handleEngineError(record, error),
         onDone: () => this.handleEngineDone(record),
         onPermissionRequest: (ctx, respond) => this.handlePermissionRequest(record, ctx, respond),
       },
@@ -198,16 +198,57 @@ export class SessionManager {
     return { sessionId, cwd };
   }
 
-  sendMessage(sessionId: string, text: string): { accepted: boolean; queued?: boolean } {
+  sendMessage(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+  ): { accepted: boolean; queued?: boolean } {
     const record = this.getRecord(sessionId);
     if (record.status === "stopped" || record.status === "error") {
       throw conflictError(`Sesi tidak aktif (status=${record.status})`);
     }
     const busy = record.status === "running" || record.status === "waiting_approval";
-    record.engine.pushUserText(text);
+    const cleanAttachments = (attachments ?? []).map((a) => a.trim()).filter(Boolean);
+    const promptText =
+      cleanAttachments.length > 0
+        ? `[Referenced files: ${cleanAttachments.join(", ")}]\n\n${text}`
+        : text;
+    if (record.title === undefined || record.title === "New session") {
+      const compact = text.replace(/\s+/g, " ").trim();
+      if (compact.length > 0) {
+        record.title = compact.length > 52 ? `${compact.slice(0, 51)}…` : compact;
+      }
+    }
+    record.engine.pushUserText(promptText);
     if (record.status === "idle") record.status = "running";
     record.lastActivityAt = this.now();
     return busy ? { accepted: true, queued: true } : { accepted: true };
+  }
+
+  renameSession(sessionId: string, title: string): { sessionId: string; title: string } {
+    const record = this.getRecord(sessionId);
+    const clean = title.trim();
+    if (clean === "") throw validationError("Judul sesi tidak boleh kosong");
+    record.title = clean;
+    record.lastActivityAt = this.now();
+    return { sessionId, title: clean };
+  }
+
+  deleteSession(sessionId: string): { deleted: boolean } {
+    const record = this.sessions.get(sessionId);
+    if (record === undefined) {
+      throw notFoundError(`Sesi tidak ditemukan: ${sessionId}`);
+    }
+    if (record.status !== "stopped") {
+      this.stopSession(sessionId);
+    }
+    record.listeners.clear();
+    this.sessions.delete(sessionId);
+    return { deleted: true };
+  }
+
+  getSessionCwd(sessionId: string): string {
+    return this.getRecord(sessionId).cwd;
   }
 
   respondPermission(sessionId: string, toolUseID: string, decision: PermissionDecision): { accepted: boolean } {
@@ -373,10 +414,16 @@ export class SessionManager {
     ) {
       record.sdkSessionId = event.session_id;
     }
-    if (record.status === "idle") record.status = "running";
+    if (event.type === "result") {
+      if (record.pending.size === 0 && record.status !== "stopped") {
+        record.status = "idle";
+      }
+    } else if (record.status === "idle") {
+      record.status = "running";
+    }
   }
 
-  private handleEngineError(record: SessionRecord): void {
+  private handleEngineError(record: SessionRecord, error?: unknown): void {
     if (record.status === "stopped") return;
     record.status = "error";
     record.lastActivityAt = this.now();
@@ -384,6 +431,16 @@ export class SessionManager {
     for (const toolUseID of [...record.pending.keys()]) {
       this.settlePermission(record, toolUseID, deny, true);
     }
+    const rawMsg = error instanceof Error ? error.message : typeof error === "string" ? error : "Proses Claude SDK berhenti dengan error";
+    // Jangan pernah bocorkan token rahasia dalam pesan error.
+    const safeMsg = rawMsg.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").slice(0, 400);
+    this.emit(record, {
+      type: "system",
+      subtype: "permission_denied",
+      tool_name: "claude-sdk",
+      tool_use_id: "engine-error",
+      message: safeMsg,
+    });
   }
 
   private handleEngineDone(record: SessionRecord): void {

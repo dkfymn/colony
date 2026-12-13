@@ -25,8 +25,8 @@ import { internalError, upstreamError } from "./errors.js";
 
 export const DEFAULT_ROUTER_BASE_URL = "http://127.0.0.1:20128/v1";
 const MODELS_CACHE_MS = 30_000;
-/** Status harus cepat (FE polling): 5s. Daftar model boleh lambat (router lokal ±2,7-4,9s): 15s. */
-const STATUS_TIMEOUT_MS = 5000;
+/** Status & daftar model ke router lokal (±2,7-7s saat dingin): 15s. */
+const STATUS_TIMEOUT_MS = 15000;
 const MODELS_TIMEOUT_MS = 15000;
 
 export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
