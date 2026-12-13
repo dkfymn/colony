@@ -585,4 +585,50 @@ describe("store router Fase 2A", () => {
     expect(useStore.getState().drafts["s-rw"]).toBe("Pesan kedua");
     delete (client as { rewindSession?: typeof rewindMock }).rewindSession;
   });
+
+  it("P1 F07: messageModelOverride diteruskan ke sendMessage dan model aktual dari assistant event tercatat di TextItem", async () => {
+    let handler: ((env: import("@claude-gui/shared").SessionEventEnvelope) => void) | null = null;
+    vi.spyOn(client, "startSession").mockResolvedValue({ sessionId: "s-p1", cwd: "/tmp/proj" });
+    const sendSpy = vi.spyOn(client, "sendMessage").mockResolvedValue({ accepted: true });
+    vi.spyOn(client, "subscribeEvents").mockImplementation((_id, cb) => {
+      handler = cb;
+      return () => undefined;
+    });
+
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      timelines: {},
+      newSessionOptions: { cwd: "/tmp/proj" },
+      messageModelOverride: "beta/backup:free",
+    });
+
+    await useStore.getState().sendMessage("Tes override model");
+    expect(sendSpy).toHaveBeenCalledWith({
+      sessionId: "s-p1",
+      text: "Tes override model",
+      attachments: [],
+      model: "beta/backup:free",
+    });
+
+    handler!({
+      sessionId: "s-p1",
+      seq: 1,
+      event: {
+        type: "assistant",
+        message: {
+          id: "msg-p1",
+          type: "message",
+          role: "assistant",
+          model: "beta/backup:free",
+          content: [{ type: "text", text: "Dijawab oleh beta" }],
+        },
+      },
+    });
+
+    const textItem = (useStore.getState().timelines["s-p1"] ?? []).find((x) => x.kind === "text");
+    expect(textItem?.kind === "text" ? textItem.model : undefined).toBe("beta/backup:free");
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-p1")?.model).toBe("beta/backup:free");
+    useStore.setState({ messageModelOverride: undefined });
+  });
 });

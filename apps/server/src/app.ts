@@ -27,6 +27,7 @@ import {
 } from "./workspace-service.js";
 import {
   claudeConfigSummarySchema,
+  compactSessionResultSchema,
   fileContentResultSchema,
   fileTreeResultSchema,
   gitDiffResultSchema,
@@ -41,13 +42,18 @@ import {
   rewindModeSchema,
   rewindSessionResultSchema,
   routerStatusSchema,
+  routingConfigSchema,
+  routingStateSchema,
   saveProjectRuleInputSchema,
   sendMessageInputSchema,
+  sessionContextStateSchema,
   startSessionInputSchema,
   stopSessionInputSchema,
   terminalCreateResultSchema,
   updateRouterAliasesInputSchema,
   updateRouterAliasesResultSchema,
+  usageLimitsSchema,
+  usageSummarySchema,
   workspaceFolderSchema,
   type SessionEventEnvelope,
   type TerminalEvent,
@@ -201,8 +207,90 @@ export function createApp(deps: AppDeps): Hono {
       sessionId,
       parsed.data.text,
       parsed.data.attachments,
+      parsed.data.model,
     );
     return c.json(result);
+  });
+
+  /* ---- P1 (F06–F10): Usage/Quota, Routing/Fallback, Compaction, Loop ---- */
+
+  app.get("/v1/usage", async (c) => {
+    const summary = await deps.sessions.usageTracker.getSummary();
+    return c.json(usageSummarySchema.parse(summary));
+  });
+
+  app.patch("/v1/usage/limits", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = usageLimitsSchema.partial().safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body usage limits tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const cleanPatch = {
+      ...(parsed.data.dailySoftTokenLimit !== undefined
+        ? { dailySoftTokenLimit: parsed.data.dailySoftTokenLimit }
+        : {}),
+      ...(parsed.data.dailyHardTokenLimit !== undefined
+        ? { dailyHardTokenLimit: parsed.data.dailyHardTokenLimit }
+        : {}),
+      ...(parsed.data.dailySoftRequestLimit !== undefined
+        ? { dailySoftRequestLimit: parsed.data.dailySoftRequestLimit }
+        : {}),
+      ...(parsed.data.dailyHardRequestLimit !== undefined
+        ? { dailyHardRequestLimit: parsed.data.dailyHardRequestLimit }
+        : {}),
+    };
+    const summary = await deps.sessions.usageTracker.updateLimits(cleanPatch);
+    return c.json(usageSummarySchema.parse(summary));
+  });
+
+  app.get("/v1/routing", async (c) => {
+    const state = await deps.sessions.modelRouter.getState();
+    return c.json(routingStateSchema.parse(state));
+  });
+
+  app.patch("/v1/routing", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = routingConfigSchema.partial().safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body routing config tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const d = parsed.data;
+    const cleanPatch = {
+      ...(d.comboOrder !== undefined ? { comboOrder: d.comboOrder } : {}),
+      ...(d.fastModelId !== undefined ? { fastModelId: d.fastModelId } : {}),
+      ...(d.strongModelId !== undefined ? { strongModelId: d.strongModelId } : {}),
+      ...(d.autoRouteByTask !== undefined ? { autoRouteByTask: d.autoRouteByTask } : {}),
+      ...(d.autoFallbackOnError !== undefined ? { autoFallbackOnError: d.autoFallbackOnError } : {}),
+      ...(d.cooldownSeconds !== undefined ? { cooldownSeconds: d.cooldownSeconds } : {}),
+      ...(d.autoCompactThresholdPct !== undefined
+        ? { autoCompactThresholdPct: d.autoCompactThresholdPct }
+        : {}),
+      ...(d.compactKeepLastTurns !== undefined ? { compactKeepLastTurns: d.compactKeepLastTurns } : {}),
+      ...(d.leanContextEnabled !== undefined ? { leanContextEnabled: d.leanContextEnabled } : {}),
+      ...(d.loopMaxRepeatErrors !== undefined ? { loopMaxRepeatErrors: d.loopMaxRepeatErrors } : {}),
+      ...(d.loopMaxNoProgressTurns !== undefined
+        ? { loopMaxNoProgressTurns: d.loopMaxNoProgressTurns }
+        : {}),
+    };
+    const state = await deps.sessions.modelRouter.updateConfig(cleanPatch);
+    return c.json(routingStateSchema.parse(state));
+  });
+
+  app.get("/v1/sessions/:id/context", async (c) => {
+    const sessionId = c.req.param("id");
+    const state = await deps.sessions.getSessionContextState(sessionId);
+    return c.json(sessionContextStateSchema.parse(state));
+  });
+
+  app.post("/v1/sessions/:id/compact", async (c) => {
+    const sessionId = c.req.param("id");
+    const res = await deps.sessions.compactSession(sessionId);
+    return c.json(compactSessionResultSchema.parse(res));
+  });
+
+  app.post("/v1/sessions/:id/loop/clear", (c) => {
+    const sessionId = c.req.param("id");
+    return c.json(deps.sessions.clearLoopAlert(sessionId));
   });
 
   /* ---- P0 (F01/F02): Checkpoints & Rewind ---- */

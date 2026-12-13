@@ -21,6 +21,9 @@ import type {
   ProjectSafetyPolicy,
   RewindMode,
   RouterStatus,
+  RoutingConfig,
+  RoutingState,
+  SessionContextState,
   SessionEffort,
   SessionEventEnvelope,
   SessionPermissionMode,
@@ -28,6 +31,8 @@ import type {
   UiEvent,
   UiSession,
   UpdateRouterAliasesInput,
+  UsageLimits,
+  UsageSummary,
   WorkspaceFolder,
 } from "../lib/transport/types";
 
@@ -55,6 +60,8 @@ export interface TextItem {
   id: string;
   text: string;
   streaming?: boolean;
+  /** F07: model aktual yang menjawab turn ini. */
+  model?: string;
 }
 
 export type ToolStatus = "running" | "waiting" | "done" | "error" | "cancelled";
@@ -384,6 +391,13 @@ interface StoreState {
   projectSafetyPolicy: ProjectSafetyPolicy | null;
   lastRestoreNotice: string | null;
 
+  /* P1 (F06–F10): Usage/Quota, Routing/Fallback, Context Compaction, Loop Detection. */
+  usageSummary: UsageSummary | null;
+  routingState: RoutingState | null;
+  sessionContext: SessionContextState | null;
+  compacting: boolean;
+  messageModelOverride?: string;
+
   setActiveSession(id: string): void;
   newSession(cwdOverride?: string): Promise<string | null>;
   deleteSession(sessionId: string): Promise<void>;
@@ -418,6 +432,14 @@ interface StoreState {
     cwdOverride?: string,
   ): Promise<void>;
   clearRestoreNotice(): void;
+  refreshUsageSummary(): Promise<void>;
+  updateUsageLimits(patch: Partial<UsageLimits>): Promise<void>;
+  refreshRoutingState(): Promise<void>;
+  updateRoutingConfig(patch: Partial<RoutingConfig>): Promise<void>;
+  refreshSessionContext(sessionIdOverride?: string): Promise<void>;
+  compactActiveSession(): Promise<boolean>;
+  clearLoopAlert(): Promise<void>;
+  setMessageModelOverride(model?: string): void;
   refreshRouterStatus(): Promise<RouterStatus | null>;
   refreshModels(refresh?: boolean): Promise<void>;
   saveAliases(input: UpdateRouterAliasesInput): Promise<boolean>;
@@ -569,6 +591,12 @@ export const useStore = create<StoreState>()((set, get) => ({
   projectSafetyPolicy: null,
   lastRestoreNotice: null,
 
+  usageSummary: null,
+  routingState: null,
+  sessionContext: null,
+  compacting: false,
+  messageModelOverride: undefined,
+
   setActiveSession(id) {
     set({ activeSessionId: id, ...closeMobileDrawers() });
     if (resolveBackendMode() !== "mock") {
@@ -578,7 +606,10 @@ export const useStore = create<StoreState>()((set, get) => ({
         void get().refreshFileTree(target.cwd);
         void get().refreshProjectSafetyPolicy(target.cwd);
       }
-      if (id) void get().refreshCheckpoints(id);
+      if (id) {
+        void get().refreshCheckpoints(id);
+        void get().refreshSessionContext(id);
+      }
     }
   },
 
@@ -696,6 +727,8 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (mode !== "mock") {
       get().startRouterPolling();
       void get().refreshModels();
+      void get().refreshUsageSummary();
+      void get().refreshRoutingState();
       await get().refreshWorkspaces();
     }
 
@@ -1101,6 +1134,102 @@ export const useStore = create<StoreState>()((set, get) => ({
     set({ lastRestoreNotice: null });
   },
 
+  async refreshUsageSummary() {
+    if (typeof client.getUsageSummary !== "function") return;
+    try {
+      const summary = await client.getUsageSummary();
+      set({ usageSummary: summary });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async updateUsageLimits(patch) {
+    if (typeof client.updateUsageLimits !== "function") return;
+    try {
+      const summary = await client.updateUsageLimits(patch);
+      set({ usageSummary: summary });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan batas kuota" });
+    }
+  },
+
+  async refreshRoutingState() {
+    if (typeof client.getRoutingState !== "function") return;
+    try {
+      const state = await client.getRoutingState();
+      set({ routingState: state });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async updateRoutingConfig(patch) {
+    if (typeof client.updateRoutingConfig !== "function") return;
+    try {
+      const state = await client.updateRoutingConfig(patch);
+      set({ routingState: state });
+      void get().refreshSessionContext();
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan konfigurasi routing" });
+    }
+  },
+
+  async refreshSessionContext(sessionIdOverride) {
+    if (typeof client.getSessionContextState !== "function") return;
+    const sid = (sessionIdOverride ?? get().activeSessionId).trim();
+    if (!sid) {
+      set({ sessionContext: null });
+      return;
+    }
+    try {
+      const ctx = await client.getSessionContextState(sid);
+      set({ sessionContext: ctx });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async compactActiveSession() {
+    if (typeof client.compactSession !== "function") return false;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return false;
+    set({ compacting: true });
+    try {
+      const res = await client.compactSession(sid);
+      set({
+        compacting: false,
+        lastRestoreNotice: `Konteks diringkas (${res.beforeTokens} → ${res.afterTokens} token, ${res.keptTurns} turn terakhir dipertahankan).`,
+      });
+      await get().refreshSessionContext(sid);
+      return true;
+    } catch (err) {
+      set({
+        compacting: false,
+        actionError: err instanceof Error ? err.message : "Compaction gagal",
+      });
+      return false;
+    }
+  },
+
+  async clearLoopAlert() {
+    const sid = get().activeSessionId.trim();
+    if (sid && typeof client.clearLoopAlert === "function") {
+      try {
+        await client.clearLoopAlert(sid);
+      } catch {
+        // abaikan
+      }
+    }
+    set((s) => ({
+      sessionContext: s.sessionContext ? { ...s.sessionContext, loopAlert: null } : null,
+    }));
+  },
+
+  setMessageModelOverride(model) {
+    set({ messageModelOverride: model && model.trim() !== "" ? model.trim() : undefined });
+  },
+
   async refreshRouterStatus() {
     set({ routerLoading: true });
     try {
@@ -1225,10 +1354,17 @@ export const useStore = create<StoreState>()((set, get) => ({
       attachments: { ...s.attachments, [draftKey]: [], [sessionId]: [] },
     }));
     ensureSubscribed(sessionId);
+    const modelOverride = get().messageModelOverride;
     try {
-      await client.sendMessage({ sessionId, text: trimmed, attachments });
+      await client.sendMessage({
+        sessionId,
+        text: trimmed,
+        attachments,
+        ...(modelOverride !== undefined ? { model: modelOverride } : {}),
+      });
       if (resolveBackendMode() !== "mock") {
         void get().refreshCheckpoints(sessionId);
+        void get().refreshSessionContext(sessionId);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Gagal mengirim pesan ke backend";
@@ -1378,6 +1514,8 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (open && resolveBackendMode() !== "mock") {
       void get().refreshClaudeConfig();
       void get().refreshProjectSafetyPolicy();
+      void get().refreshUsageSummary();
+      void get().refreshRoutingState();
     }
   },
   setSideChatOpen(open) {
@@ -1412,6 +1550,12 @@ function applyEvent(event: UiEvent): void {
       case "status":
         setStatus(event.status);
         break;
+      case "model_used": {
+        sessions = state.sessions.map((s) =>
+          s.sessionId === event.sessionId ? { ...s, model: event.model } : s,
+        );
+        break;
+      }
       case "thinking_delta": {
         const id = `th-${event.segmentId}`;
         const idx = items.findIndex((i) => i.id === id);
@@ -1437,11 +1581,26 @@ function applyEvent(event: UiEvent): void {
           items.map((i) => (i.id === id ? i : i)),
         ).map((i) => (i.kind === "text" && i.streaming && i.id !== id ? { ...i, streaming: false } : i));
         const idx = items.findIndex((i) => i.id === id);
+        const sessModel =
+          event.model ?? state.sessions.find((s) => s.sessionId === event.sessionId)?.model;
         if (idx >= 0) {
           const cur = items[idx];
-          if (cur.kind === "text") items[idx] = { ...cur, text: cur.text + event.text, streaming: true };
+          if (cur.kind === "text") {
+            items[idx] = {
+              ...cur,
+              text: cur.text + event.text,
+              streaming: true,
+              ...(sessModel ? { model: cur.model ?? sessModel } : {}),
+            };
+          }
         } else {
-          items.push({ kind: "text", id, text: event.text, streaming: true });
+          items.push({
+            kind: "text",
+            id,
+            text: event.text,
+            streaming: true,
+            ...(sessModel ? { model: sessModel } : {}),
+          });
         }
         break;
       }
@@ -1636,6 +1795,9 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
         return [{ type: "status", sessionId, status: mapSessionStatus(event.status) }];
       }
       if (event.subtype === "permission_denied") {
+        if (event.tool_name === "loop-detector" && resolveBackendMode() !== "mock") {
+          void useStore.getState().refreshSessionContext(sessionId);
+        }
         return [
           {
             type: "error",
@@ -1652,6 +1814,13 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
         ? (event as { api_message_id?: string }).api_message_id
         : undefined;
       const prefix = segmentPrefix(sessionId, apiMsgId);
+      if (raw.type === "message_start") {
+        const model = raw.message?.model;
+        if (typeof model === "string" && model.trim() !== "") {
+          return [{ type: "model_used", sessionId, model }];
+        }
+        return [];
+      }
       if (raw.type === "content_block_start") {
         if (raw.content_block.type === "thinking") {
           const segmentId = `${prefix}-idx-${raw.index}`;
@@ -1676,6 +1845,13 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
     }
     case "assistant": {
       const out: UiEvent[] = [];
+      const assistantModel =
+        typeof event.message.model === "string" && event.message.model.trim() !== ""
+          ? event.message.model
+          : undefined;
+      if (assistantModel) {
+        out.push({ type: "model_used", sessionId, model: assistantModel });
+      }
       const thinkingSegment = lastThinkingSegmentBySession.get(sessionId);
       if (event.thinking_duration_ms !== undefined && thinkingSegment) {
         out.push({
@@ -1733,6 +1909,8 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
       if (resolveBackendMode() !== "mock") {
         void useStore.getState().refreshGitStatus();
         void useStore.getState().refreshCheckpoints(sessionId);
+        void useStore.getState().refreshSessionContext(sessionId);
+        void useStore.getState().refreshUsageSummary();
       }
       return [
         {

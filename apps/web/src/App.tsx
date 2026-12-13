@@ -420,6 +420,14 @@ function CommandPalette() {
         run: () => s.setInspectorTab("checkpoints"),
       },
       {
+        id: "act-compact",
+        group: "Actions",
+        label: "Compact Session Context",
+        hint: "F08",
+        icon: SlidersHorizontal,
+        run: () => void s.compactActiveSession(),
+      },
+      {
         id: "act-sidechat",
         group: "Actions",
         label: "Toggle Side Chat",

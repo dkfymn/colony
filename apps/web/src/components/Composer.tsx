@@ -8,6 +8,7 @@ import {
   FolderOpen,
   Gauge,
   GitBranch,
+  Minimize2,
   Paperclip,
   Shield,
   Square,
@@ -106,6 +107,13 @@ export function Composer() {
   const refreshModels = useStore((s) => s.refreshModels);
   const actionError = useStore((s) => s.actionError);
   const clearActionError = useStore((s) => s.clearActionError);
+  const sessionContext = useStore((s) => s.sessionContext);
+  const usageSummary = useStore((s) => s.usageSummary);
+  const compacting = useStore((s) => s.compacting);
+  const compactActiveSession = useStore((s) => s.compactActiveSession);
+  const messageModelOverride = useStore((s) => s.messageModelOverride);
+  const setMessageModelOverride = useStore((s) => s.setMessageModelOverride);
+  const setSettingsOpen = useStore((s) => s.setSettingsOpen);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -152,12 +160,17 @@ export function Composer() {
 
   const choose = (patch: Partial<NewSessionOptions>) => {
     setNewSessionOptions(patch);
+    if (patch.model !== undefined && activeSessionId) {
+      setMessageModelOverride(patch.model);
+    }
     setOpenMenu(null);
   };
 
   const aliases: RouterAliases = routerStatus?.aliases ?? routerModels?.aliases ?? {};
   const modelLabel =
+    messageModelOverride ??
     newSessionOptions.model ??
+    sessionContext?.activeModel ??
     session?.model ??
     aliases.opus ??
     "Pilih model";
@@ -194,6 +207,64 @@ export function Composer() {
 
   return (
     <div className="w-full space-y-2">
+      {/* P1 (F06/F08/F09): Context usage bar, manual Compact, dan peringatan kuota */}
+      {!isMockMode && (sessionContext || usageSummary?.softLimitReached || usageSummary?.hardLimitReached) && (
+        <div className="flex flex-wrap items-center gap-2 rounded-[12px] border border-line bg-side px-3 py-1.5 text-[11px]">
+          {sessionContext && activeSessionId && (
+            <>
+              <span className="text-ink3">Context</span>
+              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-elev">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    sessionContext.usagePct >= 85
+                      ? "bg-danger"
+                      : sessionContext.usagePct >= 70
+                        ? "bg-warning"
+                        : "bg-primary"
+                  }`}
+                  style={{ width: `${Math.max(4, Math.min(100, sessionContext.usagePct))}%` }}
+                />
+              </div>
+              <span className="font-mono text-ink2">
+                {sessionContext.usagePct}% ({Math.round(sessionContext.estimatedTokens / 1000)}k/
+                {Math.round(sessionContext.contextBudget / 1000)}k)
+              </span>
+              <button
+                type="button"
+                disabled={compacting || isStreaming}
+                onClick={() => void compactActiveSession()}
+                title="Ringkas konteks sesi lama sekarang (F08)"
+                className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-0.5 text-[11px] text-ink2 transition-colors hover:border-primary-border hover:text-primary disabled:opacity-50"
+              >
+                <Minimize2 size={10} strokeWidth={1.6} />
+                {compacting ? "Compacting…" : "Compact"}
+              </button>
+            </>
+          )}
+          <div className="flex-1" />
+          {usageSummary && (
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="Lihat detail pemakaian kuota & token hari ini (F06)"
+              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                usageSummary.hardLimitReached
+                  ? "border border-danger bg-danger-bg font-semibold text-danger"
+                  : usageSummary.softLimitReached
+                    ? "border border-warning bg-warning-bg font-semibold text-warning"
+                    : "text-ink3 hover:bg-hov hover:text-ink2"
+              }`}
+            >
+              {usageSummary.hardLimitReached
+                ? "Hard limit tercapai"
+                : usageSummary.softLimitReached
+                  ? "Mendekati limit"
+                  : `Hari ini: ${usageSummary.today.requests} req · ${Math.round((usageSummary.today.inputTokens + usageSummary.today.outputTokens) / 1000)}k tok`}
+            </button>
+          )}
+        </div>
+      )}
+
       {actionError && (
         <div
           role="alert"

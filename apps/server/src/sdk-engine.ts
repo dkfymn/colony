@@ -14,6 +14,7 @@ import type {
   SessionPermissionMode,
 } from "@claude-gui/shared";
 import type { SafetyEvaluation } from "./safety-policy.js";
+import { validateAndRepairToolCall } from "./tool-reliability.js";
 
 /**
  * Mesin satu sesi di atas Agent SDK query().
@@ -257,13 +258,37 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
   };
 
   const preToolUseHook: HookCallback = async (hookInput) => {
-    if (!hooks.preToolUseGuard) return { continue: true };
     if (hookInput.hook_event_name !== "PreToolUse") return { continue: true };
-    const toolInput =
-      hookInput.tool_input && typeof hookInput.tool_input === "object"
-        ? (hookInput.tool_input as Record<string, unknown>)
-        : {};
-    const verdict = await hooks.preToolUseGuard(hookInput.tool_name, toolInput);
+    // F07b: validasi & auto-repair input tool rusak dari model gratis sebelum dieksekusi.
+    const validation = validateAndRepairToolCall(hookInput.tool_name, hookInput.tool_input);
+    if (!validation.ok) {
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason:
+            validation.repairHint ?? validation.error ?? "Input tool tidak valid",
+        },
+      };
+    }
+
+    const effectiveInput = validation.input;
+    const updatedPatch = validation.repaired ? { updatedInput: effectiveInput } : {};
+
+    if (!hooks.preToolUseGuard) {
+      return validation.repaired
+        ? {
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              ...updatedPatch,
+            },
+          }
+        : { continue: true };
+    }
+
+    const verdict = await hooks.preToolUseGuard(hookInput.tool_name, effectiveInput);
     if (verdict.decision === "deny") {
       return {
         continue: true,
@@ -281,6 +306,7 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
           hookEventName: "PreToolUse",
           permissionDecision: "ask",
           permissionDecisionReason: verdict.reason ?? "Explicit confirmation required",
+          ...updatedPatch,
         },
       };
     }
@@ -291,10 +317,19 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
           hookEventName: "PreToolUse",
           permissionDecision: "allow",
           permissionDecisionReason: verdict.reason ?? "Allowed by project rule",
+          ...updatedPatch,
         },
       };
     }
-    return { continue: true };
+    return validation.repaired
+      ? {
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            ...updatedPatch,
+          },
+        }
+      : { continue: true };
   };
 
   return {

@@ -22,6 +22,7 @@ export type {
   CheckpointSummary,
   ClaudeConfigSummary,
   CliEvent,
+  CompactSessionResult,
   FileContentResult,
   FileTreeNode,
   FileTreeResult,
@@ -31,6 +32,8 @@ export type {
   JsonObject,
   ListCheckpointsResult,
   ListWorkspacesResult,
+  LoopAlert,
+  ModelProfile,
   PermissionDecision,
   PermissionDenial,
   PermissionRequestPayload,
@@ -39,6 +42,8 @@ export type {
   ProjectPermissionBehavior,
   ProjectPermissionRule,
   ProjectSafetyPolicy,
+  ProviderHealthState,
+  ProviderStatusEntry,
   ListModelsResult,
   PermissionSuggestion,
   RespondPermissionInput,
@@ -49,10 +54,13 @@ export type {
   RouterAliases,
   RouterModel,
   RouterStatus,
+  RoutingConfig,
+  RoutingState,
   SafetyRisk,
   SaveProjectRuleInput,
   SendMessageInput,
   SendMessageResult,
+  SessionContextState,
   SessionEventEnvelope,
   SessionStatus,
   SessionSummary,
@@ -60,10 +68,14 @@ export type {
   SessionPermissionMode,
   StartSessionInput,
   StartSessionResult,
+  TaskRouteKind,
   TerminalCreateResult,
   TerminalEvent,
+  TokenCounter,
   UpdateRouterAliasesInput,
   UpdateRouterAliasesResult,
+  UsageLimits,
+  UsageSummary,
   WorkspaceFolder,
 } from "@claude-gui/shared";
 
@@ -107,7 +119,8 @@ export type UiEvent =
       segmentId: string;
       durationMs: number;
     }
-  | { type: "text_delta"; sessionId: string; segmentId: string; text: string }
+  | { type: "text_delta"; sessionId: string; segmentId: string; text: string; model?: string }
+  | { type: "model_used"; sessionId: string; model: string }
   | {
       type: "tool_use";
       sessionId: string;

@@ -11,6 +11,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -19,6 +20,7 @@ import {
   History,
   Paperclip,
   RotateCcw,
+  Settings,
   X,
 } from "lucide-react";
 import { useStore, type TextItem, type ThinkingItem, type TimelineItem } from "../store/useStore";
@@ -153,10 +155,13 @@ export function Timeline() {
   const rewindSession = useStore((s) => s.rewindSession);
   const lastRestoreNotice = useStore((s) => s.lastRestoreNotice);
   const clearRestoreNotice = useStore((s) => s.clearRestoreNotice);
+  const sessionContext = useStore((s) => s.sessionContext);
+  const clearLoopAlert = useStore((s) => s.clearLoopAlert);
+  const setSettingsOpen = useStore((s) => s.setSettingsOpen);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const isRunning = activeSession?.status === "running" || activeSession?.status === "waiting_approval";
-  const modelLabel = activeSession?.model || preferredModel || "9router";
+  const modelLabel = activeSession?.model || sessionContext?.activeModel || preferredModel || "9router";
   const [rewindMenuId, setRewindMenuId] = useState<string | null>(null);
   const [rewinding, setRewinding] = useState(false);
   const isRealBackend = resolveBackendMode() !== "mock";
@@ -210,6 +215,48 @@ export function Timeline() {
             </button>
           </div>
         )}
+        {sessionContext?.lastFallbackNotice && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-info bg-info-bg px-3 py-2 text-[12px] text-info"
+          >
+            <AlertCircle size={14} strokeWidth={1.6} className="shrink-0" />
+            <span className="min-w-0 flex-1">{sessionContext.lastFallbackNotice}</span>
+          </div>
+        )}
+        {sessionContext?.loopAlert && (
+          <div
+            role="alert"
+            className="rounded-xl border border-warning bg-warning-bg px-4 py-3 text-[12px]"
+          >
+            <div className="flex items-center gap-2 font-semibold text-warning">
+              <AlertTriangle size={15} strokeWidth={1.6} className="shrink-0" />
+              <span>Loop Terdeteksi — Sesi Dijeda (F10)</span>
+            </div>
+            <p className="mt-1 text-ink">{sessionContext.loopAlert.reason}</p>
+            <p className="mt-1 font-mono text-[11px] text-ink2">{sessionContext.loopAlert.summary}</p>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void clearLoopAlert()}
+                className="rounded-lg bg-primary px-3 py-1.5 text-[11px] font-medium text-on-primary hover:bg-primary-hover"
+              >
+                Lanjutkan Sesi
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void clearLoopAlert();
+                  setSettingsOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-line2 bg-surface px-3 py-1.5 text-[11px] text-ink hover:border-primary-border"
+              >
+                <Settings size={11} strokeWidth={1.5} />
+                Ganti Model / Combo
+              </button>
+            </div>
+          </div>
+        )}
         {items.map((item, i) => {
           const prev = items[i - 1];
           const isAssistant = item.kind !== "user";
@@ -220,6 +267,17 @@ export function Timeline() {
             item.kind === "user"
               ? items.slice(0, i).filter((x) => x.kind === "user").length
               : -1;
+          let turnModelLabel = modelLabel;
+          if (showHeader) {
+            for (let k = i; k < items.length; k += 1) {
+              const cand = items[k];
+              if (!cand || cand.kind === "user") break;
+              if (cand.kind === "text" && cand.model) {
+                turnModelLabel = cand.model;
+                break;
+              }
+            }
+          }
 
           return (
             <div key={item.id} className="flex flex-col gap-3">
@@ -227,7 +285,12 @@ export function Timeline() {
                 <div className="flex items-center gap-2">
                   <Starburst size={18} className="shrink-0 text-primary" />
                   <span className="text-[13px] font-semibold text-ink">Claude</span>
-                  <span className="max-w-[260px] truncate font-mono text-[11px] text-ink3">{modelLabel}</span>
+                  <span
+                    className="max-w-[280px] truncate rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink2"
+                    title={`Model yang menjawab turn ini: ${turnModelLabel}`}
+                  >
+                    {turnModelLabel}
+                  </span>
                 </div>
               )}
 

@@ -21,6 +21,7 @@
  */
 import {
   claudeConfigSummarySchema,
+  compactSessionResultSchema,
   fileContentResultSchema,
   fileTreeResultSchema,
   getSessionHistoryResultSchema,
@@ -34,15 +35,19 @@ import {
   restoreCheckpointResultSchema,
   rewindSessionResultSchema,
   routerStatusSchema,
+  routingStateSchema,
   sendMessageResultSchema,
+  sessionContextStateSchema,
   sessionEventEnvelopeSchema,
   startSessionResultSchema,
   terminalCreateResultSchema,
   terminalEventSchema,
   updateRouterAliasesResultSchema,
+  usageSummarySchema,
   workspaceFolderSchema,
   type BackendClient,
   type ClaudeConfigSummary,
+  type CompactSessionResult,
   type FileContentResult,
   type FileTreeResult,
   type GetSessionHistoryInput,
@@ -59,15 +64,20 @@ import {
   type RewindSessionInput,
   type RewindSessionResult,
   type RouterStatus,
+  type RoutingConfig,
+  type RoutingState,
   type SaveProjectRuleInput,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionContextState,
   type SessionEventEnvelope,
   type SessionEventHandler,
   type StartSessionInput,
   type StartSessionResult,
   type SubscribeEventsOptions,
   type TerminalCreateResult,
+  type UsageLimits,
+  type UsageSummary,
   type TerminalEvent,
   type Unsubscribe,
   type UpdateRouterAliasesInput,
@@ -261,8 +271,9 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
-    const body: { text: string; attachments?: string[] } = { text: input.text };
+    const body: { text: string; attachments?: string[]; model?: string } = { text: input.text };
     if (input.attachments !== undefined) body.attachments = input.attachments;
+    if (input.model !== undefined) body.model = input.model;
     return this.requestJson(
       `/v1/sessions/${encodeURIComponent(input.sessionId)}/messages`,
       { method: "POST", body },
@@ -598,6 +609,54 @@ export class HttpBackendClient implements BackendClient {
       "/v1/workspace/safety/flags",
       { method: "PATCH", body: input },
       (v) => projectSafetyPolicySchema.parse(v),
+    );
+  }
+
+  async getUsageSummary(): Promise<UsageSummary> {
+    return this.requestJson("/v1/usage", { method: "GET" }, (v) => usageSummarySchema.parse(v));
+  }
+
+  async updateUsageLimits(limits: Partial<UsageLimits>): Promise<UsageSummary> {
+    return this.requestJson(
+      "/v1/usage/limits",
+      { method: "PATCH", body: limits },
+      (v) => usageSummarySchema.parse(v),
+    );
+  }
+
+  async getRoutingState(): Promise<RoutingState> {
+    return this.requestJson("/v1/routing", { method: "GET" }, (v) => routingStateSchema.parse(v));
+  }
+
+  async updateRoutingConfig(patch: Partial<RoutingConfig>): Promise<RoutingState> {
+    return this.requestJson(
+      "/v1/routing",
+      { method: "PATCH", body: patch },
+      (v) => routingStateSchema.parse(v),
+    );
+  }
+
+  async getSessionContextState(sessionId: string): Promise<SessionContextState> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/context`,
+      { method: "GET" },
+      (v) => sessionContextStateSchema.parse(v),
+    );
+  }
+
+  async compactSession(sessionId: string): Promise<CompactSessionResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/compact`,
+      { method: "POST" },
+      (v) => compactSessionResultSchema.parse(v),
+    );
+  }
+
+  async clearLoopAlert(sessionId: string): Promise<{ ok: boolean }> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/loop/clear`,
+      { method: "POST" },
+      (v) => ({ ok: isRecord(v) && v.ok === true }),
     );
   }
 

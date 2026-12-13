@@ -25,6 +25,14 @@ import type {
   RewindSessionResult,
   SaveProjectRuleInput,
 } from "./safety.js";
+import type {
+  CompactSessionResult,
+  RoutingConfig,
+  RoutingState,
+  SessionContextState,
+  UsageLimits,
+  UsageSummary,
+} from "./efficiency.js";
 import { jsonObjectSchema } from "./json.js";
 import {
   permissionDecisionSchema,
@@ -94,6 +102,8 @@ export const sendMessageInputSchema = z.object({
   sessionId: z.string(),
   text: z.string(),
   attachments: z.array(z.string()).optional(),
+  /** F07: override model khusus untuk pesan ini (opsional). */
+  model: z.string().optional(),
 });
 export type SendMessageInput = z.infer<typeof sendMessageInputSchema>;
 
@@ -322,4 +332,14 @@ export interface BackendClient {
     allowSecretFiles?: boolean;
     allowOutsideWorkspace?: boolean;
   }): Promise<ProjectSafetyPolicy>;
+  /** P1 (F06): Usage & quota meter (token/request/provider health, tanpa biaya uang). */
+  getUsageSummary?(): Promise<UsageSummary>;
+  updateUsageLimits?(limits: Partial<UsageLimits>): Promise<UsageSummary>;
+  /** P1 (F07/F09): Konfigurasi combo fallback, task routing, dan profil model. */
+  getRoutingState?(): Promise<RoutingState>;
+  updateRoutingConfig?(patch: Partial<RoutingConfig>): Promise<RoutingState>;
+  /** P1 (F08/F10): Status konteks sesi, manual compaction, dan dismiss/resume loop alert. */
+  getSessionContextState?(sessionId: string): Promise<SessionContextState>;
+  compactSession?(sessionId: string): Promise<CompactSessionResult>;
+  clearLoopAlert?(sessionId: string): Promise<{ ok: boolean }>;
 }

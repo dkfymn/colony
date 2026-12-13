@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Check,
   FileText,
+  Gauge,
   Loader2,
   Moon,
   Plug,
@@ -27,7 +30,7 @@ import type {
   SessionPermissionMode,
 } from "../lib/transport/types";
 
-type Rail = "general" | "router" | "permissions" | "mcp";
+type Rail = "general" | "router" | "usage" | "permissions" | "mcp";
 
 const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Router }> = [
   {
@@ -43,9 +46,15 @@ const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Rou
     icon: Router,
   },
   {
+    id: "usage",
+    label: "Usage & Routing",
+    subtitle: "Meteran kuota/token (tanpa biaya uang), urutan fallback combo, Lean Context, dan Loop Guard.",
+    icon: Gauge,
+  },
+  {
     id: "permissions",
     label: "Permissions & Safety",
-    subtitle: "Mode izin default sesi dan aturan izin aktif dari ~/.claude/settings.json.",
+    subtitle: "Mode izin default sesi dan aturan keamanan proyek (F03–F05).",
     icon: Shield,
   },
   {
@@ -116,6 +125,12 @@ export function SettingsModal() {
   const refreshRouterStatus = useStore((s) => s.refreshRouterStatus);
   const refreshModels = useStore((s) => s.refreshModels);
   const saveAliases = useStore((s) => s.saveAliases);
+  const usageSummary = useStore((s) => s.usageSummary);
+  const refreshUsageSummary = useStore((s) => s.refreshUsageSummary);
+  const updateUsageLimits = useStore((s) => s.updateUsageLimits);
+  const routingState = useStore((s) => s.routingState);
+  const refreshRoutingState = useStore((s) => s.refreshRoutingState);
+  const updateRoutingConfig = useStore((s) => s.updateRoutingConfig);
 
   const [rail, setRail] = useState<Rail>("router");
   const [draft, setDraft] = useState<AliasDraft>(draftFrom(routerStatus?.aliases));
@@ -126,13 +141,29 @@ export function SettingsModal() {
   const [newRuleClass, setNewRuleClass] = useState<ActionClass>("shell");
   const [newRulePattern, setNewRulePattern] = useState("");
   const [newRuleBehavior, setNewRuleBehavior] = useState<ProjectPermissionBehavior>("always_allow");
+  const [newComboModel, setNewComboModel] = useState("");
+  const [softTokDraft, setSoftTokDraft] = useState("");
+  const [hardTokDraft, setHardTokDraft] = useState("");
+  const [softReqDraft, setSoftReqDraft] = useState("");
+  const [hardReqDraft, setHardReqDraft] = useState("");
+  const [limitsSaved, setLimitsSaved] = useState(false);
 
-  // Muat konfigurasi Claude lokal & kebijakan keamanan proyek saat modal dibuka.
+  // Muat konfigurasi lokal, kebijakan keamanan, usage, & routing saat modal dibuka.
   useEffect(() => {
     if (resolveBackendMode() === "mock") return;
     void refreshClaudeConfig();
     void refreshProjectSafetyPolicy();
-  }, [refreshClaudeConfig, refreshProjectSafetyPolicy]);
+    void refreshUsageSummary();
+    void refreshRoutingState();
+  }, [refreshClaudeConfig, refreshProjectSafetyPolicy, refreshUsageSummary, refreshRoutingState]);
+
+  useEffect(() => {
+    if (!usageSummary) return;
+    setSoftTokDraft(String(usageSummary.limits.dailySoftTokenLimit));
+    setHardTokDraft(String(usageSummary.limits.dailyHardTokenLimit));
+    setSoftReqDraft(String(usageSummary.limits.dailySoftRequestLimit));
+    setHardReqDraft(String(usageSummary.limits.dailyHardRequestLimit));
+  }, [usageSummary]);
 
   // Sinkronkan field yang belum diedit lokal dari alias server; field
   // kotor (sedang diketik user) tidak tertimpa hasil polling.
@@ -456,6 +487,365 @@ export function SettingsModal() {
                 </div>
               </div>
             </>
+          )}
+
+          {rail === "usage" && (
+            <div className="mt-4 space-y-5">
+              <datalist id="combo-model-datalist">
+                {models.map((m) => (
+                  <option key={m.id} value={m.id} />
+                ))}
+              </datalist>
+
+              {/* F06: Usage & Quota Meter (tanpa biaya uang) */}
+              <div className="rounded-xl border border-line bg-well p-4">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[12px] font-semibold text-ink">
+                      Usage & Quota Hari Ini ({usageSummary?.date ?? "—"})
+                    </h3>
+                    <p className="text-[11px] text-ink3">
+                      Metrik token & request saja (tanpa biaya uang — khusus combo model gratis 9Router).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void refreshUsageSummary();
+                      void refreshRoutingState();
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-line2 bg-elev px-2 text-[11px] text-ink2 hover:text-ink"
+                  >
+                    <RefreshCw size={11} strokeWidth={1.5} />
+                    Refresh
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg border border-line bg-surface p-2.5">
+                    <div className="text-[10px] uppercase tracking-wide text-ink3">Input Tokens</div>
+                    <div className="mt-0.5 font-mono text-[15px] font-semibold text-ink">
+                      {(usageSummary?.today.inputTokens ?? 0).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-surface p-2.5">
+                    <div className="text-[10px] uppercase tracking-wide text-ink3">Output Tokens</div>
+                    <div className="mt-0.5 font-mono text-[15px] font-semibold text-ink">
+                      {(usageSummary?.today.outputTokens ?? 0).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-surface p-2.5">
+                    <div className="text-[10px] uppercase tracking-wide text-ink3">Requests</div>
+                    <div className="mt-0.5 font-mono text-[15px] font-semibold text-ink">
+                      {(usageSummary?.today.requests ?? 0).toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Status Provider */}
+                <div className="mt-3">
+                  <div className="mb-1.5 text-[11px] font-semibold text-ink2">Status Provider</div>
+                  {usageSummary && Object.keys(usageSummary.byProvider).length > 0 ? (
+                    <div className="divide-y divide-line overflow-hidden rounded-lg border border-line">
+                      {Object.values(usageSummary.byProvider).map((p) => (
+                        <div key={p.provider} className="flex items-center gap-2 bg-surface px-3 py-1.5 text-[11px]">
+                          <span className="font-mono font-medium text-ink">{p.provider}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              p.state === "healthy"
+                                ? "bg-success-bg text-success"
+                                : p.state === "rate_limited"
+                                  ? "bg-warning-bg text-warning"
+                                  : "bg-danger-bg text-danger"
+                            }`}
+                          >
+                            {p.state}
+                          </span>
+                          <span className="ml-auto font-mono text-[10px] text-ink3">
+                            {p.requestsToday} req · {(p.inputTokensToday + p.outputTokensToday).toLocaleString()} tok
+                            {p.resetAt ? ` · reset ${new Date(p.resetAt).toLocaleTimeString()}` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-ink3">Belum ada aktivitas provider tercatat hari ini.</p>
+                  )}
+                </div>
+
+                {/* Soft / Hard Limits */}
+                <div className="mt-3 border-t border-line pt-3">
+                  <div className="mb-2 text-[11px] font-semibold text-ink2">
+                    Batas Kuota Harian (0 = tanpa batas)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <label className="space-y-1">
+                      <span className="text-ink3">Soft Limit Token (peringatan)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={softTokDraft}
+                        onChange={(e) => {
+                          setSoftTokDraft(e.target.value);
+                          setLimitsSaved(false);
+                        }}
+                        className="h-8 w-full rounded-md border border-line bg-surface px-2 font-mono text-ink outline-none focus:border-primary"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-ink3">Hard Limit Token (stop)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={hardTokDraft}
+                        onChange={(e) => {
+                          setHardTokDraft(e.target.value);
+                          setLimitsSaved(false);
+                        }}
+                        className="h-8 w-full rounded-md border border-line bg-surface px-2 font-mono text-ink outline-none focus:border-primary"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-ink3">Soft Limit Request</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={softReqDraft}
+                        onChange={(e) => {
+                          setSoftReqDraft(e.target.value);
+                          setLimitsSaved(false);
+                        }}
+                        className="h-8 w-full rounded-md border border-line bg-surface px-2 font-mono text-ink outline-none focus:border-primary"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-ink3">Hard Limit Request</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={hardReqDraft}
+                        onChange={(e) => {
+                          setHardReqDraft(e.target.value);
+                          setLimitsSaved(false);
+                        }}
+                        className="h-8 w-full rounded-md border border-line bg-surface px-2 font-mono text-ink outline-none focus:border-primary"
+                      />
+                    </label>
+                  </div>
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await updateUsageLimits({
+                          dailySoftTokenLimit: Number(softTokDraft) || 0,
+                          dailyHardTokenLimit: Number(hardTokDraft) || 0,
+                          dailySoftRequestLimit: Number(softReqDraft) || 0,
+                          dailyHardRequestLimit: Number(hardReqDraft) || 0,
+                        });
+                        setLimitsSaved(true);
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-primary px-3 text-[12px] font-medium text-on-primary hover:bg-primary-hover"
+                    >
+                      <Check size={12} strokeWidth={2} />
+                      Simpan Batas Kuota
+                    </button>
+                    {limitsSaved && <span className="text-[11px] text-success">Tersimpan.</span>}
+                  </div>
+                </div>
+              </div>
+
+              {/* F07 / F08 / F09 / F10: Combo Fallback, Lean Context & Loop Detection */}
+              <div className="rounded-xl border border-line bg-well p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[12px] font-semibold text-ink">
+                      Combo Fallback & Efisiensi Konteks (F07–F10)
+                    </h3>
+                    <p className="text-[11px] text-ink3">
+                      Budget konteks aktif:{" "}
+                      <span className="font-mono text-ink">
+                        {routingState ? `${Math.round(routingState.effectiveContextBudget / 1000)}k token` : "—"}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+
+                {/* Urutan Combo */}
+                <div className="mt-3">
+                  <div className="mb-1.5 text-[11px] font-semibold text-ink2">
+                    Urutan Fallback Combo ({routingState?.config.comboOrder.length ?? 0})
+                  </div>
+                  <div className="mb-2 space-y-1">
+                    {(routingState?.config.comboOrder ?? []).map((modelId, idx, arr) => {
+                      const prof = routingState?.profiles.find((p) => p.modelId === modelId);
+                      return (
+                        <div
+                          key={modelId}
+                          className="flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11px]"
+                        >
+                          <span className="w-4 font-mono text-[10px] text-ink3">{idx + 1}.</span>
+                          <span className="min-w-0 flex-1 truncate font-mono text-ink">{modelId}</span>
+                          {prof && (
+                            <span className="shrink-0 font-mono text-[10px] text-ink3">
+                              {Math.round(prof.contextWindow / 1000)}k · {prof.reliabilityScore}%
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            aria-label={`Naikkan ${modelId}`}
+                            onClick={() => {
+                              const next = [...arr];
+                              [next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!];
+                              void updateRoutingConfig({ comboOrder: next });
+                            }}
+                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-hov hover:text-ink disabled:opacity-30"
+                          >
+                            <ArrowUp size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === arr.length - 1}
+                            aria-label={`Turunkan ${modelId}`}
+                            onClick={() => {
+                              const next = [...arr];
+                              [next[idx], next[idx + 1]] = [next[idx + 1]!, next[idx]!];
+                              void updateRoutingConfig({ comboOrder: next });
+                            }}
+                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-hov hover:text-ink disabled:opacity-30"
+                          >
+                            <ArrowDown size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Hapus ${modelId}`}
+                            onClick={() =>
+                              void updateRoutingConfig({ comboOrder: arr.filter((x) => x !== modelId) })
+                            }
+                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {(routingState?.config.comboOrder.length ?? 0) === 0 && (
+                      <p className="text-[11px] text-ink3">
+                        Belum ada model di urutan fallback lokal (menggunakan urutan default 9Router).
+                      </p>
+                    )}
+                  </div>
+
+                  <form
+                    className="flex gap-1.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const m = newComboModel.trim();
+                      if (!m) return;
+                      const current = routingState?.config.comboOrder ?? [];
+                      if (!current.includes(m)) {
+                        void updateRoutingConfig({ comboOrder: [...current, m] });
+                      }
+                      setNewComboModel("");
+                    }}
+                  >
+                    <input
+                      list="combo-model-datalist"
+                      value={newComboModel}
+                      onChange={(e) => setNewComboModel(e.target.value)}
+                      placeholder="Tambah model ke urutan combo fallback…"
+                      aria-label="Tambah model combo"
+                      className="h-8 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!newComboModel.trim()}
+                      className="inline-flex h-8 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-on-primary hover:bg-primary-hover disabled:bg-elev disabled:text-ink3"
+                    >
+                      <Plus size={12} />
+                      Tambah
+                    </button>
+                  </form>
+                </div>
+
+                {/* Toggle F07/F08/F09/F10 */}
+                <div className="mt-4 space-y-2 text-[12px]">
+                  <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
+                    <div>
+                      <div className="font-medium text-ink">Auto-Fallback on 429 / 5xx / Timeout (F07)</div>
+                      <div className="text-[11px] text-ink3">
+                        Otomatis pindah ke model sehat berikutnya di combo saat provider terkena limit.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={routingState?.config.autoFallbackOnError ?? true}
+                      onChange={(e) => void updateRoutingConfig({ autoFallbackOnError: e.target.checked })}
+                      className="h-4 w-4 accent-[var(--primary)]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
+                    <div>
+                      <div className="font-medium text-ink">Task-Type Routing (F07)</div>
+                      <div className="text-[11px] text-ink3">
+                        Rename/format/ringkas → model cepat; refactor/debug/arsitektur → model terkuat di combo.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={routingState?.config.autoRouteByTask ?? true}
+                      onChange={(e) => void updateRoutingConfig({ autoRouteByTask: e.target.checked })}
+                      className="h-4 w-4 accent-[var(--primary)]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
+                    <div>
+                      <div className="font-medium text-ink">Lean Context Mode (F09)</div>
+                      <div className="text-[11px] text-ink3">
+                        Gunakan context window terkecil di combo sebagai budget & pangkas output tool panjang.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={routingState?.config.leanContextEnabled ?? true}
+                      onChange={(e) => void updateRoutingConfig({ leanContextEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-[var(--primary)]"
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
+                  <label className="space-y-1">
+                    <span className="text-ink3">Auto-Compact Threshold (%) — F08</span>
+                    <input
+                      type="number"
+                      min={50}
+                      max={95}
+                      value={routingState?.config.autoCompactThresholdPct ?? 80}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (v >= 50 && v <= 95) void updateRoutingConfig({ autoCompactThresholdPct: v });
+                      }}
+                      className="h-8 w-full rounded-md border border-line bg-surface px-2 font-mono text-ink outline-none focus:border-primary"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-ink3">Loop Pause Repeats — F10</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      value={routingState?.config.loopMaxRepeatErrors ?? 3}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (v >= 2 && v <= 10) void updateRoutingConfig({ loopMaxRepeatErrors: v });
+                      }}
+                      className="h-8 w-full rounded-md border border-line bg-surface px-2 font-mono text-ink outline-none focus:border-primary"
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
           )}
 
           {rail === "general" && (
