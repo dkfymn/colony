@@ -1,10 +1,9 @@
-import { execFile } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import type {
   ContextFileEntry,
   HookEventType,
@@ -23,8 +22,6 @@ import type {
 import { conflictError, notFoundError, validationError } from "./errors.js";
 import { redactSecrets } from "./safety-policy.js";
 import { buildCompactRepoMap } from "./tool-reliability.js";
-
-const execFileAsync = promisify(execFile);
 
 /* ------------------------------------------------------------------ */
 /* Plan Mode Read-Only Enforcement                                     */
@@ -184,12 +181,108 @@ export class QualityManager {
   private readonly hooksFile: string;
   private readonly memoryDir: string;
   private readonly recentHookRuns: HookExecutionLog[] = [];
+  private readonly activeProcs = new Set<{ cwd: string; child: ChildProcess }>();
 
   constructor(options: QualityManagerOptions = {}) {
     this.baseDir = resolve(options.baseDir ?? join(homedir(), ".claude-gui"));
     this.verifyFile = join(this.baseDir, "verify-config.json");
     this.hooksFile = join(this.baseDir, "hooks.json");
     this.memoryDir = join(this.baseDir, "memory");
+  }
+
+  /**
+   * Matikan seluruh child process verify/hook yang sedang berjalan (untuk Stop < 1s).
+   */
+  killActiveProcesses(cwd?: string): number {
+    const targetCwd = cwd ? resolve(cwd) : undefined;
+    let killed = 0;
+    for (const entry of [...this.activeProcs]) {
+      if (targetCwd && entry.cwd !== targetCwd) continue;
+      killed += 1;
+      try {
+        if (entry.child.pid) {
+          try {
+            process.kill(-entry.child.pid, "SIGTERM");
+          } catch {
+            entry.child.kill("SIGTERM");
+          }
+          const pid = entry.child.pid;
+          setTimeout(() => {
+            try {
+              process.kill(-pid, "SIGKILL");
+            } catch {
+              try {
+                entry.child.kill("SIGKILL");
+              } catch {
+                // sudah mati
+              }
+            }
+          }, 200).unref();
+        } else {
+          entry.child.kill("SIGKILL");
+        }
+      } catch {
+        // abaikan
+      }
+    }
+    return killed;
+  }
+
+  private execShellTracked(
+    cwd: string,
+    command: string,
+    options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
+  ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
+    return new Promise((resolveExec) => {
+      const resolvedCwd = resolve(cwd);
+      const child = spawn("/bin/sh", ["-lc", command], {
+        cwd: resolvedCwd,
+        env: options.env ?? process.env,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const rec = { cwd: resolvedCwd, child };
+      this.activeProcs.add(rec);
+
+      let stdout = "";
+      let stderr = "";
+      const maxChars = 512 * 1024;
+      let settled = false;
+
+      const finish = (ok: boolean, exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.activeProcs.delete(rec);
+        resolveExec({ ok, exitCode, stdout, stderr });
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          if (child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          // abaikan
+        }
+        stderr += "\nCommand timed out";
+        finish(false, 124);
+      }, options.timeoutMs);
+
+      child.stdout?.on("data", (buf: Buffer) => {
+        if (stdout.length < maxChars) stdout += buf.toString("utf8");
+      });
+      child.stderr?.on("data", (buf: Buffer) => {
+        if (stderr.length < maxChars) stderr += buf.toString("utf8");
+      });
+      child.on("error", (err) => {
+        stderr += `\n${err.message}`;
+        finish(false, 1);
+      });
+      child.on("close", (code, signal) => {
+        const exitCode = typeof code === "number" ? code : signal ? 130 : 1;
+        finish(exitCode === 0, exitCode);
+      });
+    });
   }
 
   /* ---- Auto-Verify Config & Runner ---- */
@@ -267,32 +360,15 @@ export class QualityManager {
     const checks: VerifyCheckResult[] = [];
     for (const command of commands) {
       const t0 = Date.now();
-      try {
-        const { stdout, stderr } = await execFileAsync("/bin/sh", ["-lc", command], {
-          cwd: key,
-          timeout: 60_000,
-          maxBuffer: 4 * 1024 * 1024,
-        });
-        const combined = redactSecrets(`${stdout}${stderr ? `\n${stderr}` : ""}`).trim().slice(-4000);
-        checks.push({
-          command,
-          ok: true,
-          exitCode: 0,
-          output: combined,
-          durationMs: Date.now() - t0,
-        });
-      } catch (err) {
-        const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-        const exitCode = typeof e.code === "number" ? e.code : 1;
-        const rawOut = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim() || e.message || "Command failed";
-        checks.push({
-          command,
-          ok: false,
-          exitCode,
-          output: redactSecrets(rawOut).slice(-4000),
-          durationMs: Date.now() - t0,
-        });
-      }
+      const res = await this.execShellTracked(key, command, { timeoutMs: 60_000 });
+      const rawOut = `${res.stdout}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
+      checks.push({
+        command,
+        ok: res.ok,
+        exitCode: res.exitCode,
+        output: redactSecrets(rawOut || (res.ok ? "" : "Command failed")).slice(-4000),
+        durationMs: Date.now() - t0,
+      });
     }
 
     return {
@@ -634,14 +710,12 @@ export class QualityManager {
         ...(ctx.errorMessage ? { CLAUDE_HOOK_ERROR: ctx.errorMessage.slice(0, 500) } : {}),
       };
 
-      try {
-        const { stdout, stderr } = await execFileAsync("/bin/sh", ["-lc", hook.command], {
-          cwd: resolvedCwd,
-          env,
-          timeout: 15_000,
-          maxBuffer: 2 * 1024 * 1024,
-        });
-        const cleanOut = redactSecrets(`${stdout}${stderr ? `\n${stderr}` : ""}`).trim();
+      const res = await this.execShellTracked(resolvedCwd, hook.command, {
+        timeoutMs: 15_000,
+        env,
+      });
+      if (res.ok) {
+        const cleanOut = redactSecrets(`${res.stdout}${res.stderr ? `\n${res.stderr}` : ""}`).trim();
         const entry: HookExecutionLog = {
           hookId: hook.id,
           hookName: hook.name,
@@ -654,12 +728,12 @@ export class QualityManager {
         };
         logs.push(entry);
         this.pushHookLog(entry);
-        if (stdout.trim()) injectedParts.push(`[Hook ${hook.name}]: ${redactSecrets(stdout.trim()).slice(0, 600)}`);
-      } catch (err) {
-        const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-        const exitCode = typeof e.code === "number" ? e.code : 1;
+        if (res.stdout.trim()) {
+          injectedParts.push(`[Hook ${hook.name}]: ${redactSecrets(res.stdout.trim()).slice(0, 600)}`);
+        }
+      } else {
         const cleanOut = redactSecrets(
-          `${e.stderr ?? ""}\n${e.stdout ?? ""}`.trim() || e.message || "Hook exited non-zero",
+          `${res.stderr}\n${res.stdout}`.trim() || "Hook exited non-zero",
         ).trim();
         const entry: HookExecutionLog = {
           hookId: hook.id,
@@ -667,14 +741,14 @@ export class QualityManager {
           event,
           ok: false,
           blocked: true,
-          exitCode,
+          exitCode: res.exitCode,
           output: cleanOut.slice(0, 1000),
           ranAt: new Date().toISOString(),
         };
         logs.push(entry);
         this.pushHookLog(entry);
         blocked = true;
-        blockReason = `Hook "${hook.name}" memblokir aksi (exit ${exitCode}): ${cleanOut.slice(0, 260)}`;
+        blockReason = `Hook "${hook.name}" memblokir aksi (exit ${res.exitCode}): ${cleanOut.slice(0, 260)}`;
         break;
       }
     }

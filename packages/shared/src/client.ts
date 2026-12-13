@@ -47,6 +47,19 @@ import type {
   SaveUserHookInput,
   VerifyRunResult,
 } from "./quality.js";
+import {
+  imageAttachmentSchema,
+  type ExpandCommandInput,
+  type ExpandCommandResult,
+  type GitHunkActionInput,
+  type GitHunkActionResult,
+  type ListCommandsAndSkillsResult,
+  type ListTransparentLogsResult,
+  type LoadSkillInput,
+  type LoadSkillResult,
+  type ResolveReferenceInput,
+  type ResolveReferenceResult,
+} from "./productivity.js";
 import { jsonObjectSchema } from "./json.js";
 import {
   permissionDecisionSchema,
@@ -116,8 +129,10 @@ export const sendMessageInputSchema = z.object({
   sessionId: z.string(),
   text: z.string(),
   attachments: z.array(z.string()).optional(),
-  /** F07: override model khusus untuk pesan ini (opsional). */
+  /** Override model khusus untuk pesan ini (opsional). */
   model: z.string().optional(),
+  /** Lampiran gambar (screenshot/paste/drag) dalam base64. */
+  images: z.array(imageAttachmentSchema).optional(),
 });
 export type SendMessageInput = z.infer<typeof sendMessageInputSchema>;
 
@@ -289,7 +304,9 @@ export interface BackendClient {
   respondPermission(
     input: RespondPermissionInput,
   ): Promise<{ accepted: boolean }>;
-  stopSession(input: StopSessionInput): Promise<{ stopped: boolean }>;
+  stopSession(
+    input: StopSessionInput,
+  ): Promise<{ stopped: boolean; checkpointId?: string; elapsedMs?: number }>;
   listSessions(): Promise<ListSessionsResult>;
   getSessionHistory?(
     input: GetSessionHistoryInput,
@@ -391,4 +408,11 @@ export interface BackendClient {
     sessionId: string,
     tasks: RunSubagentInput[],
   ): Promise<{ results: RunSubagentResult[] }>;
+  /** P3: @ References, Slash Commands & On-Demand Skills, Per-Hunk Diff, Transparent Logs. */
+  resolveReference?(input: ResolveReferenceInput): Promise<ResolveReferenceResult>;
+  listCommandsAndSkills?(cwd: string): Promise<ListCommandsAndSkillsResult>;
+  expandSlashCommand?(input: ExpandCommandInput): Promise<ExpandCommandResult>;
+  loadSkill?(input: LoadSkillInput): Promise<LoadSkillResult>;
+  applyGitHunk?(input: GitHunkActionInput): Promise<GitHunkActionResult>;
+  getTransparentLogs?(sessionId: string): Promise<ListTransparentLogsResult>;
 }

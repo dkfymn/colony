@@ -4,10 +4,12 @@ import {
   type HookCallback,
   type Options,
   type PermissionResult,
+  type Query,
   type SDKMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import type {
+  ImageAttachment,
   JsonObject,
   PermissionDecision,
   SessionEffort,
@@ -77,9 +79,9 @@ export interface SdkEngineOptions {
 export interface SdkEngine {
   /** Mulai proses SDK; setiap pesan diteruskan ke onEvent dan hooks.onMessage. */
   start(): void;
-  /** Masukkan satu pesan user ke stream sesi yang sama (multi-turn). */
-  pushUserText(text: string): void;
-  /** Abort proses + tutup stream. Idempoten di sisi engine. */
+  /** Masukkan satu pesan user (teks + gambar opsional) ke stream sesi yang sama (multi-turn). */
+  pushUserText(text: string, images?: ImageAttachment[]): void;
+  /** Abort proses + matikan child process + tutup stream (< 1s). Idempoten di sisi engine. */
   stop(): void;
 }
 
@@ -140,12 +142,28 @@ export function toSdkPermissionMode(
   }
 }
 
-export function toSdkUserMessage(text: string): SDKUserMessage {
+export function toSdkUserMessage(text: string, images?: ImageAttachment[]): SDKUserMessage {
+  const blocks: Array<Record<string, unknown>> = [];
+  if (images && images.length > 0) {
+    for (const img of images) {
+      blocks.push({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: img.mediaType,
+          data: img.dataBase64,
+        },
+      });
+    }
+  }
+  if (text.trim() !== "" || blocks.length === 0) {
+    blocks.push({ type: "text", text });
+  }
   return {
     type: "user",
-    message: { role: "user", content: [{ type: "text", text }] },
+    message: { role: "user", content: blocks },
     parent_tool_use_id: null,
-  } as SDKUserMessage;
+  } as unknown as SDKUserMessage;
 }
 
 
@@ -214,6 +232,7 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
   const stream = new PushStream<SDKUserMessage>();
   const abortController = new AbortController();
   let started = false;
+  let activeQuery: Query | undefined;
 
   const canUseTool: CanUseTool = async (toolName, input, ctx) => {
     return await new Promise<PermissionResult | null>((resolve) => {
@@ -361,6 +380,7 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
           ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
         },
       });
+      activeQuery = q;
       void (async () => {
         try {
           for await (const message of q) {
@@ -369,15 +389,31 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
           hooks.onDone();
         } catch (error) {
           hooks.onError(error);
+        } finally {
+          if (activeQuery === q) activeQuery = undefined;
         }
       })();
     },
-    pushUserText(text) {
-      stream.push(toSdkUserMessage(text));
+    pushUserText(text, images) {
+      stream.push(toSdkUserMessage(text, images));
     },
     stop() {
       abortController.abort();
       stream.close();
+      const q = activeQuery;
+      activeQuery = undefined;
+      if (q) {
+        try {
+          void q.interrupt().catch(() => undefined);
+        } catch {
+          // abaikan
+        }
+        try {
+          q.close();
+        } catch {
+          // abaikan
+        }
+      }
     },
   };
 }

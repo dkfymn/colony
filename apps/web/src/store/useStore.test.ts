@@ -631,4 +631,48 @@ describe("store router Fase 2A", () => {
     expect(useStore.getState().sessions.find((s) => s.sessionId === "s-p1")?.model).toBe("beta/backup:free");
     useStore.setState({ messageModelOverride: undefined });
   });
+
+  it("Parallel Session Tabs & Image Attachments: mengelola banyak tab sekaligus dan meneruskan gambar ke backend", async () => {
+    const sendSpy = vi.spyOn(client, "sendMessage").mockResolvedValue({ accepted: true });
+    vi.spyOn(client, "subscribeEvents").mockReturnValue(() => undefined);
+
+    useStore.setState({
+      sessions: [
+        { sessionId: "tab-a", cwd: "/tmp/proj-a", title: "Proyek A", status: "idle", updatedLabel: "now" },
+        { sessionId: "tab-b", cwd: "/tmp/proj-b", title: "Proyek B", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "tab-a",
+      openTabIds: ["tab-a"],
+      timelines: { "tab-a": [], "tab-b": [] },
+      imageAttachments: {},
+      resolvedReferences: {},
+      messageModelOverride: undefined,
+    });
+
+    useStore.getState().setActiveSession("tab-b");
+    expect(useStore.getState().openTabIds).toEqual(["tab-a", "tab-b"]);
+    expect(useStore.getState().activeSessionId).toBe("tab-b");
+
+    useStore.getState().addImageAttachment("tab-b", {
+      id: "img-1",
+      name: "ui.png",
+      mediaType: "image/png",
+      dataBase64: "AAAA",
+      sizeBytes: 3,
+    });
+    await useStore.getState().sendMessage("Cek gambar");
+
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "tab-b",
+        text: "Cek gambar",
+        images: [expect.objectContaining({ name: "ui.png", mediaType: "image/png" })],
+      }),
+    );
+    expect(useStore.getState().imageAttachments["tab-b"]).toEqual([]);
+
+    useStore.getState().closeTab("tab-b");
+    expect(useStore.getState().openTabIds).toEqual(["tab-a"]);
+    expect(useStore.getState().activeSessionId).toBe("tab-a");
+  });
 });

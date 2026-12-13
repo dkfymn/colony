@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { Composer } from "./components/Composer";
 import { Inspector } from "./components/Inspector";
+import { SessionTabBar } from "./components/SessionTabBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
@@ -420,6 +421,22 @@ function CommandPalette() {
         run: () => s.setInspectorTab("checkpoints"),
       },
       {
+        id: "act-preview",
+        group: "Actions",
+        label: "Open Live Preview Panel",
+        hint: "Inspector",
+        icon: FileCode2,
+        run: () => s.setInspectorTab("preview"),
+      },
+      {
+        id: "act-logs",
+        group: "Actions",
+        label: "Open Transparent Logs",
+        hint: "Inspector",
+        icon: Terminal,
+        run: () => s.setInspectorTab("logs"),
+      },
+      {
         id: "act-compact",
         group: "Actions",
         label: "Compact Session Context",
@@ -741,6 +758,7 @@ export default function App() {
 
         {/* Center */}
         <main className="flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
+          <SessionTabBar />
           {timelineLength === 0 ? (
             <Welcome />
           ) : (

@@ -238,6 +238,28 @@ export class TerminalManager {
     }
   }
 
+  /** Ambil output scrollback terminal terbaru (ANSI dibersihkan) untuk referensi @terminal-last. */
+  getLastOutput(cwd?: string, maxChars = 24_000): { output: string; truncated: boolean } {
+    const resolved = cwd ? resolve(cwd) : undefined;
+    const all = [...this.terminals.values()];
+    const matching = resolved ? all.filter((t) => resolve(t.cwd) === resolved) : all;
+    const target = matching[matching.length - 1] ?? all[all.length - 1];
+    if (!target || !target.scrollback) {
+      return { output: "", truncated: false };
+    }
+    // Strip ANSI CSI/OSC escape codes agar bersih di konteks model
+    const stripped = target.scrollback
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "")
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g, "")
+      .replace(/\r/g, "");
+    if (stripped.length > maxChars) {
+      return { output: stripped.slice(stripped.length - maxChars), truncated: true };
+    }
+    return { output: stripped, truncated: false };
+  }
+
   private getRecord(terminalId: string): TerminalRecord {
     const record = this.terminals.get(terminalId);
     if (!record) throw notFoundError(`Terminal tidak ditemukan: ${terminalId}`);

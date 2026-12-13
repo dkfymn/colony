@@ -23,21 +23,27 @@ import {
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
+  expandCommandResultSchema,
   fileContentResultSchema,
   fileTreeResultSchema,
   getSessionHistoryResultSchema,
   gitDiffResultSchema,
+  gitHunkActionResultSchema,
   gitStatusResultSchema,
   listCheckpointsResultSchema,
+  listCommandsAndSkillsResultSchema,
   listHooksResultSchema,
   listMemoriesResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
+  listTransparentLogsResultSchema,
   listWorkspacesResultSchema,
+  loadSkillResultSchema,
   memoryEntrySchema,
   projectContextFilesResultSchema,
   projectSafetyPolicySchema,
   projectVerifyConfigSchema,
+  resolveReferenceResultSchema,
   restoreCheckpointResultSchema,
   rewindSessionResultSchema,
   routerStatusSchema,
@@ -57,23 +63,34 @@ import {
   type ClaudeConfigSummary,
   type CompactSessionResult,
   type ContextFileEntry,
+  type ExpandCommandInput,
+  type ExpandCommandResult,
   type FileContentResult,
   type FileTreeResult,
   type GetSessionHistoryInput,
   type GetSessionHistoryResult,
   type GitDiffResult,
+  type GitHunkActionInput,
+  type GitHunkActionResult,
   type GitStatusResult,
+  type ImageAttachment,
   type ListCheckpointsResult,
+  type ListCommandsAndSkillsResult,
   type ListHooksResult,
   type ListMemoriesResult,
   type ListModelsResult,
   type ListSessionsResult,
+  type ListTransparentLogsResult,
   type ListWorkspacesResult,
+  type LoadSkillInput,
+  type LoadSkillResult,
   type MemoryEntry,
   type MemoryScope,
   type ProjectContextFilesResult,
   type ProjectSafetyPolicy,
   type ProjectVerifyConfig,
+  type ResolveReferenceInput,
+  type ResolveReferenceResult,
   type RespondPermissionInput,
   type RestoreCheckpointResult,
   type RewindSessionInput,
@@ -292,9 +309,15 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
-    const body: { text: string; attachments?: string[]; model?: string } = { text: input.text };
+    const body: {
+      text: string;
+      attachments?: string[];
+      model?: string;
+      images?: ImageAttachment[];
+    } = { text: input.text };
     if (input.attachments !== undefined) body.attachments = input.attachments;
     if (input.model !== undefined) body.model = input.model;
+    if (input.images !== undefined && input.images.length > 0) body.images = input.images;
     return this.requestJson(
       `/v1/sessions/${encodeURIComponent(input.sessionId)}/messages`,
       { method: "POST", body },
@@ -312,12 +335,22 @@ export class HttpBackendClient implements BackendClient {
     );
   }
 
-  async stopSession(input: { sessionId: string }): Promise<{ stopped: boolean }> {
+  async stopSession(input: {
+    sessionId: string;
+  }): Promise<{ stopped: boolean; checkpointId?: string; elapsedMs?: number }> {
     // Body kosong boleh di server; tidak ada body berarti tanpa content-type.
     return this.requestJson(
       `/v1/sessions/${encodeURIComponent(input.sessionId)}/stop`,
       { method: "POST" },
-      parseStopped,
+      (v) => {
+        const base = parseStopped(v);
+        const rec = isRecord(v) ? v : {};
+        return {
+          ...base,
+          ...(typeof rec.checkpointId === "string" ? { checkpointId: rec.checkpointId } : {}),
+          ...(typeof rec.elapsedMs === "number" ? { elapsedMs: rec.elapsedMs } : {}),
+        };
+      },
     );
   }
 
@@ -824,6 +857,69 @@ export class HttpBackendClient implements BackendClient {
       (v) => {
         if (!isRecord(v) || !Array.isArray(v.results)) throw new Error("Invalid subagents response");
         return { results: v.results.map((r) => runSubagentResultSchema.parse(r)) };
+      },
+    );
+  }
+
+  async resolveReference(input: ResolveReferenceInput): Promise<ResolveReferenceResult> {
+    return this.requestJson(
+      "/v1/workspace/resolve-reference",
+      { method: "POST", body: input },
+      (v) => resolveReferenceResultSchema.parse(v),
+    );
+  }
+
+  async listCommandsAndSkills(cwd: string): Promise<ListCommandsAndSkillsResult> {
+    return this.requestJson(
+      `/v1/workspace/commands?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => listCommandsAndSkillsResultSchema.parse(v),
+    );
+  }
+
+  async expandSlashCommand(input: ExpandCommandInput): Promise<ExpandCommandResult> {
+    return this.requestJson(
+      "/v1/workspace/commands/expand",
+      { method: "POST", body: input },
+      (v) => expandCommandResultSchema.parse(v),
+    );
+  }
+
+  async loadSkill(input: LoadSkillInput): Promise<LoadSkillResult> {
+    return this.requestJson(
+      "/v1/workspace/skills/load",
+      { method: "POST", body: input },
+      (v) => loadSkillResultSchema.parse(v),
+    );
+  }
+
+  async applyGitHunk(input: GitHunkActionInput): Promise<GitHunkActionResult> {
+    return this.requestJson(
+      "/v1/workspace/git/hunk",
+      { method: "POST", body: input },
+      (v) => gitHunkActionResultSchema.parse(v),
+    );
+  }
+
+  async getTransparentLogs(sessionId: string): Promise<ListTransparentLogsResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/logs`,
+      { method: "GET" },
+      (v) => listTransparentLogsResultSchema.parse(v),
+    );
+  }
+
+  async fetchPreviewHtml(url: string): Promise<{ html: string; finalUrl: string; status: number }> {
+    return this.requestJson(
+      `/v1/preview/proxy?url=${encodeURIComponent(url)}`,
+      { method: "GET" },
+      (v) => {
+        if (!isRecord(v) || typeof v.html !== "string") throw new Error("Invalid preview response");
+        return {
+          html: v.html,
+          finalUrl: typeof v.finalUrl === "string" ? v.finalUrl : url,
+          status: typeof v.status === "number" ? v.status : 200,
+        };
       },
     );
   }

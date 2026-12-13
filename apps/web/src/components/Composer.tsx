@@ -1,29 +1,120 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type ReactNode,
+} from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowUp,
+  AtSign,
+  Check,
   ChevronDown,
+  Copy,
   Cpu,
+  FileCode2,
   Folder,
   FolderOpen,
   Gauge,
   GitBranch,
+  Globe,
+  ImagePlus,
   Minimize2,
   Paperclip,
   Shield,
+  Sparkles,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import { useStore, type NewSessionOptions } from "../store/useStore";
-import { projectLabel } from "../lib/transport/types";
-import { resolveBackendMode } from "../lib/transport/createBackendClient";
-import type {
-  RouterAliases,
-  SessionEffort,
-  SessionPermissionMode,
+import {
+  modelSupportsVision,
+  projectLabel,
+  type AtReferenceKind,
+  type FileTreeNode,
+  type ImageAttachment,
+  type ImageMediaType,
+  type ResolveReferenceResult,
+  type RouterAliases,
+  type SessionEffort,
+  type SessionPermissionMode,
 } from "../lib/transport/types";
+import { resolveBackendMode } from "../lib/transport/createBackendClient";
 
 const EMPTY_ATTACHMENTS: string[] = [];
+const EMPTY_IMAGES: ImageAttachment[] = [];
+const EMPTY_REFS: ResolveReferenceResult[] = [];
+
+const SUPPORTED_IMAGE_TYPES: ReadonlySet<ImageMediaType> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function flattenTree(
+  nodes: FileTreeNode[] | undefined,
+  out: Array<{ kind: "file" | "folder"; path: string; name: string }> = [],
+): Array<{ kind: "file" | "folder"; path: string; name: string }> {
+  if (!nodes) return out;
+  for (const n of nodes) {
+    if (out.length >= 600) break;
+    out.push({ kind: n.kind === "dir" ? "folder" : "file", path: n.path, name: n.name });
+    if (n.kind === "dir" && n.children) flattenTree(n.children, out);
+  }
+  return out;
+}
+
+function fuzzyMatchScore(query: string, candidate: string): number {
+  if (!query) return 1;
+  const q = query.toLowerCase();
+  const c = candidate.toLowerCase();
+  if (c === q) return 1000;
+  if (c.startsWith(q)) return 500;
+  const idx = c.indexOf(q);
+  if (idx >= 0) return 300 - idx;
+  let qi = 0;
+  let score = 0;
+  for (let i = 0; i < c.length && qi < q.length; i++) {
+    if (c[i] === q[qi]) {
+      qi += 1;
+      score += 5;
+    }
+  }
+  return qi === q.length ? score : -1;
+}
+
+async function fileToImageAttachment(file: File): Promise<ImageAttachment | null> {
+  const mime = (file.type || "image/png") as ImageMediaType;
+  if (!SUPPORTED_IMAGE_TYPES.has(mime)) return null;
+  if (file.size > 10 * 1024 * 1024) return null;
+  return await new Promise<ImageAttachment | null>((resolveFile) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      const dataBase64 = comma >= 0 ? result.slice(comma + 1) : result;
+      if (!dataBase64) {
+        resolveFile(null);
+        return;
+      }
+      resolveFile({
+        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || `screenshot-${Date.now()}.png`,
+        mediaType: mime,
+        dataBase64,
+        sizeBytes: file.size,
+      });
+    };
+    reader.onerror = () => resolveFile(null);
+    reader.readAsDataURL(file);
+  });
+}
 
 const ALIAS_DEFS: Array<{ key: keyof RouterAliases; label: string }> = [
   { key: "opus", label: "Opus" },
@@ -93,8 +184,18 @@ export function Composer() {
   const session = useStore((s) => s.sessions.find((x) => x.sessionId === s.activeSessionId));
   const draft = useStore((s) => s.drafts[draftKey] ?? "");
   const attachments = useStore((s) => s.attachments[draftKey] ?? EMPTY_ATTACHMENTS);
+  const images = useStore((s) => s.imageAttachments[draftKey] ?? EMPTY_IMAGES);
+  const resolvedRefs = useStore((s) => s.resolvedReferences[draftKey] ?? EMPTY_REFS);
+  const fileTree = useStore((s) => s.fileTree);
+  const slashCommands = useStore((s) => s.slashCommands);
+  const onDemandSkills = useStore((s) => s.onDemandSkills);
   const setDraft = useStore((s) => s.setDraft);
   const removeAttachment = useStore((s) => s.removeAttachment);
+  const addImageAttachment = useStore((s) => s.addImageAttachment);
+  const removeImageAttachment = useStore((s) => s.removeImageAttachment);
+  const attachReference = useStore((s) => s.attachReference);
+  const removeResolvedReference = useStore((s) => s.removeResolvedReference);
+  const loadSkillOnDemand = useStore((s) => s.loadSkillOnDemand);
   const attachFilesDialog = useStore((s) => s.attachFilesDialog);
   const openFolderDialog = useStore((s) => s.openFolderDialog);
   const sendMessage = useStore((s) => s.sendMessage);
@@ -117,9 +218,14 @@ export function Composer() {
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [modelQuery, setModelQuery] = useState("");
   const [cwdDraft, setCwdDraft] = useState(newSessionOptions.cwd);
+  const [dragActive, setDragActive] = useState(false);
+  const [copiedError, setCopiedError] = useState(false);
+  const [acIdx, setAcIdx] = useState(0);
+  const [resolvingRef, setResolvingRef] = useState(false);
 
   const worktree = Boolean(newSessionOptions.worktree);
   const isStreaming = session?.status === "running" || session?.status === "waiting_approval";
@@ -193,6 +299,233 @@ export function Composer() {
   );
   const visibleModels = filteredModels.slice(0, MODEL_FILTER_CAP);
   const hiddenModelCount = filteredModels.length - visibleModels.length;
+
+  const activeModelForVision =
+    messageModelOverride ??
+    newSessionOptions.model ??
+    sessionContext?.activeModel ??
+    session?.model ??
+    aliases.opus;
+  const visionWarning = images.length > 0 && !modelSupportsVision(activeModelForVision);
+
+  // Deteksi token @... (di akhir teks) untuk fuzzy autocomplete @file/@folder/@url/@git-diff/@terminal-last
+  const atMatch = /(?:^|\s)@([^\s]*)$/.exec(draft);
+  const atQuery = atMatch ? (atMatch[1] ?? "") : null;
+
+  // Deteksi /... di awal draft untuk Custom Slash Commands & On-Demand Skills
+  const slashMatch = atQuery === null ? /^\/([^\s]*)$/.exec(draft) : null;
+  const slashQuery = slashMatch ? (slashMatch[1] ?? "") : null;
+
+  const flatWorkspaceItems = useMemo(() => flattenTree(fileTree?.entries), [fileTree]);
+
+  type AcCandidate = {
+    id: string;
+    label: string;
+    subtitle: string;
+    badge: string;
+    kind: "at" | "command" | "skill";
+    refKind?: AtReferenceKind;
+    target?: string;
+    commandName?: string;
+    skillName?: string;
+  };
+
+  const acCandidates = useMemo<AcCandidate[]>(() => {
+    if (atQuery !== null) {
+      const q = atQuery.trim();
+      const builtins: AcCandidate[] = [
+        {
+          id: "ref-git-diff",
+          label: "@git-diff",
+          subtitle: "Lampirkan git diff perubahan saat ini",
+          badge: "git",
+          kind: "at",
+          refKind: "git-diff",
+        },
+        {
+          id: "ref-terminal-last",
+          label: "@terminal-last",
+          subtitle: "Lampirkan output terminal terbaru",
+          badge: "term",
+          kind: "at",
+          refKind: "terminal-last",
+        },
+        {
+          id: "ref-url",
+          label: q.startsWith("http://") || q.startsWith("https://") ? `@url:${q}` : "@url",
+          subtitle:
+            q.startsWith("http://") || q.startsWith("https://")
+              ? "Ambil konten teks dari URL ini"
+              : "Ambil halaman web (ketik @https://... atau klik untuk input URL)",
+          badge: "web",
+          kind: "at",
+          refKind: "url",
+          target: q.startsWith("http://") || q.startsWith("https://") ? q : undefined,
+        },
+      ];
+
+      const scoredBuiltins = builtins
+        .map((b) => ({
+          item: b,
+          score:
+            q.startsWith("http://") || q.startsWith("https://")
+              ? b.refKind === "url"
+                ? 2000
+                : -1
+              : fuzzyMatchScore(q, b.label.slice(1)),
+        }))
+        .filter((x) => x.score >= 0);
+
+      const cleanFileQuery = q.replace(/^(file:|folder:)/i, "");
+      const scoredFiles = flatWorkspaceItems
+        .map((entry) => ({
+          item: {
+            id: `ref-${entry.kind}-${entry.path}`,
+            label: `@${entry.path}`,
+            subtitle: entry.kind === "folder" ? "Struktur isi folder" : "Isi file proyek",
+            badge: entry.kind,
+            kind: "at" as const,
+            refKind: entry.kind as AtReferenceKind,
+            target: entry.path,
+          },
+          score: fuzzyMatchScore(cleanFileQuery, entry.path),
+        }))
+        .filter((x) => x.score >= 0);
+
+      return [...scoredBuiltins, ...scoredFiles]
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 10)
+        .map((x) => x.item);
+    }
+
+    if (slashQuery !== null) {
+      const q = slashQuery.trim();
+      const cmdItems: AcCandidate[] = slashCommands
+        .map((c) => ({
+          item: {
+            id: `cmd-${c.name}`,
+            label: `/${c.name}`,
+            subtitle: c.description,
+            badge: c.scope,
+            kind: "command" as const,
+            commandName: c.name,
+          },
+          score: fuzzyMatchScore(q, c.name),
+        }))
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.item);
+
+      const skillItems: AcCandidate[] = onDemandSkills
+        .map((sk) => ({
+          item: {
+            id: `skill-${sk.name}`,
+            label: `/skill:${sk.name}`,
+            subtitle: `${sk.description}${sk.scripts.length > 0 ? ` · ${sk.scripts.length} script` : ""}`,
+            badge: "skill",
+            kind: "skill" as const,
+            skillName: sk.name,
+          },
+          score: fuzzyMatchScore(q.replace(/^skill:/i, ""), sk.name),
+        }))
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.item);
+
+      return [...cmdItems, ...skillItems].slice(0, 12);
+    }
+
+    return [];
+  }, [atQuery, slashQuery, flatWorkspaceItems, slashCommands, onDemandSkills]);
+
+  useEffect(() => {
+    setAcIdx(0);
+  }, [atQuery, slashQuery]);
+
+  const selectAutocomplete = async (cand: AcCandidate) => {
+    if (cand.kind === "at" && cand.refKind) {
+      const stripped = draft.replace(/(?:^|\s)@[^\s]*$/, (m) => (m.startsWith(" ") ? " " : ""));
+      setDraft(draftKey, stripped);
+      let target = cand.target;
+      if (cand.refKind === "url" && !target) {
+        const entered = typeof window !== "undefined" ? window.prompt("Masukkan URL (http:// atau https://):") : null;
+        if (!entered || !entered.trim()) return;
+        target = entered.trim();
+      }
+      setResolvingRef(true);
+      await attachReference(draftKey, cand.refKind, target);
+      setResolvingRef(false);
+      textareaRef.current?.focus();
+      return;
+    }
+    if (cand.kind === "command" && cand.commandName) {
+      setDraft(draftKey, `/${cand.commandName} `);
+      textareaRef.current?.focus();
+      return;
+    }
+    if (cand.kind === "skill" && cand.skillName) {
+      setDraft(draftKey, "");
+      await loadSkillOnDemand(draftKey, cand.skillName);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const handleImageFiles = async (files: FileList | File[]) => {
+    for (const file of Array.from(files)) {
+      if (!file.type.startsWith("image/")) continue;
+      const att = await fileToImageAttachment(file);
+      if (att) addImageAttachment(draftKey, att);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imgFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      void handleImageFiles(imgFiles);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      setDragActive(true);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    if (e.dataTransfer.files?.length) {
+      void handleImageFiles(e.dataTransfer.files);
+    }
+  };
+
+  const copyErrorDetails = () => {
+    if (!actionError) return;
+    const payload = JSON.stringify(
+      {
+        timestamp: new Date().toISOString(),
+        sessionId: activeSessionId || null,
+        cwd: session?.cwd ?? newSessionOptions.cwd ?? null,
+        model: activeModelForVision ?? null,
+        error: actionError,
+      },
+      null,
+      2,
+    );
+    void navigator.clipboard?.writeText(payload);
+    setCopiedError(true);
+    setTimeout(() => setCopiedError(false), 1800);
+  };
 
   const applyCwd = () => {
     const cwd = cwdDraft.trim();
@@ -274,6 +607,15 @@ export function Composer() {
           <span className="flex-1">{actionError}</span>
           <button
             type="button"
+            onClick={copyErrorDetails}
+            title="Salin detail error lengkap (JSON)"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-danger/40 px-2 py-0.5 text-[11px] font-medium text-danger hover:bg-danger/10"
+          >
+            {copiedError ? <Check size={11} strokeWidth={1.6} /> : <Copy size={11} strokeWidth={1.5} />}
+            {copiedError ? "Disalin" : "Copy details"}
+          </button>
+          <button
+            type="button"
             onClick={clearActionError}
             aria-label="Tutup pesan error"
             className="text-danger/80 hover:text-danger"
@@ -283,26 +625,166 @@ export function Composer() {
         </div>
       )}
 
-      <div className="w-full rounded-[18px] border border-line2 bg-surface px-4 pb-2.5 pt-3 shadow-[0_10px_30px_rgba(0,0,0,0.35)] transition-colors focus-within:border-primary">
-        {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {attachments.map((name, i) => (
-              <span
-                key={`${name}-${i}`}
-                className="inline-flex items-center gap-1.5 rounded-md border border-line bg-elev px-2 py-1 font-mono text-[11px] text-ink2"
+      {visionWarning && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-[12px] border border-warning/50 bg-warning-bg px-3 py-1.5 text-[11px] text-warning"
+        >
+          <AlertTriangle size={13} strokeWidth={1.6} className="shrink-0" />
+          <span className="flex-1">
+            Model aktif (<span className="font-mono">{activeModelForVision}</span>) kemungkinan tidak mendukung gambar (vision). Pilih model vision seperti Claude, GPT-4o, atau Gemini sebelum mengirim screenshot.
+          </span>
+        </div>
+      )}
+
+      <div
+        onDragOver={handleDragOver}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={handleDrop}
+        className={`relative w-full rounded-[18px] border bg-surface px-4 pb-2.5 pt-3 shadow-[0_10px_30px_rgba(0,0,0,0.35)] transition-colors focus-within:border-primary ${
+          dragActive ? "border-primary ring-2 ring-primary/30" : "border-line2"
+        }`}
+      >
+        {/* Autocomplete popover untuk @ References dan / Slash Commands & Skills */}
+        {acCandidates.length > 0 && (
+          <div
+            role="listbox"
+            aria-label={atQuery !== null ? "Referensi @" : "Slash commands dan skills"}
+            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[260px] overflow-y-auto rounded-[14px] border border-line2 bg-surface p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
+          >
+            <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-ink3">
+              <span>{atQuery !== null ? "Referensi @ (Tab / Enter)" : "Commands & Skills (Tab / Enter)"}</span>
+              <span>{acCandidates.length} cocok</span>
+            </div>
+            {acCandidates.map((cand, idx) => (
+              <button
+                key={cand.id}
+                type="button"
+                role="option"
+                aria-selected={idx === acIdx}
+                onMouseEnter={() => setAcIdx(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void selectAutocomplete(cand);
+                }}
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                  idx === acIdx ? "bg-elev text-ink" : "text-ink2 hover:bg-hov"
+                }`}
               >
-                <Paperclip size={11} strokeWidth={1.5} className="text-ink3" />
-                {name}
-                <button
-                  type="button"
-                  onClick={() => removeAttachment(draftKey, i)}
-                  aria-label={`Hapus lampiran ${name}`}
-                  className="text-ink3 transition-colors hover:text-danger"
-                >
-                  <X size={11} strokeWidth={1.5} />
-                </button>
-              </span>
+                <span className="shrink-0 text-ink3">
+                  {cand.refKind === "git-diff" ? (
+                    <GitBranch size={13} strokeWidth={1.5} />
+                  ) : cand.refKind === "terminal-last" ? (
+                    <Terminal size={13} strokeWidth={1.5} />
+                  ) : cand.refKind === "url" ? (
+                    <Globe size={13} strokeWidth={1.5} />
+                  ) : cand.refKind === "folder" ? (
+                    <Folder size={13} strokeWidth={1.5} />
+                  ) : cand.kind === "skill" ? (
+                    <Sparkles size={13} strokeWidth={1.5} className="text-primary" />
+                  ) : (
+                    <FileCode2 size={13} strokeWidth={1.5} />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-mono text-[11.5px] font-medium text-ink">
+                    {cand.label}
+                  </span>
+                  <span className="block truncate text-[11px] text-ink3">{cand.subtitle}</span>
+                </span>
+                <span className="shrink-0 rounded border border-line bg-well px-1.5 py-0.5 font-mono text-[10px] text-ink3">
+                  {cand.badge}
+                </span>
+              </button>
             ))}
+          </div>
+        )}
+
+        {(attachments.length > 0 || resolvedRefs.length > 0 || images.length > 0 || resolvingRef) && (
+          <div className="mb-2 space-y-1.5">
+            {(attachments.length > 0 || resolvedRefs.length > 0 || resolvingRef) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {attachments.map((name, i) => (
+                  <span
+                    key={`${name}-${i}`}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-line bg-elev px-2 py-1 font-mono text-[11px] text-ink2"
+                  >
+                    <Paperclip size={11} strokeWidth={1.5} className="text-ink3" />
+                    {name}
+                    <button
+                      type="button"
+                      onClick={() => removeAttachment(draftKey, i)}
+                      aria-label={`Hapus lampiran ${name}`}
+                      className="text-ink3 transition-colors hover:text-danger"
+                    >
+                      <X size={11} strokeWidth={1.5} />
+                    </button>
+                  </span>
+                ))}
+                {resolvedRefs.map((ref, i) => (
+                  <span
+                    key={`${ref.label}-${i}`}
+                    title={ref.warning ?? `Batas jelas ${ref.boundaryStart} · ${Math.max(1, Math.round(ref.sizeBytes / 1024))} KB`}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
+                      ref.truncated
+                        ? "border-warning/60 bg-warning-bg text-warning"
+                        : "border-primary-border bg-primary-subtle text-primary"
+                    }`}
+                  >
+                    <AtSign size={11} strokeWidth={1.6} />
+                    <span>{ref.label}</span>
+                    <span className="text-[10px] opacity-80">
+                      {Math.max(1, Math.round(ref.sizeBytes / 1024))}KB
+                      {ref.truncated ? " · dipotong" : ""}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeResolvedReference(draftKey, i)}
+                      aria-label={`Hapus referensi ${ref.label}`}
+                      className="opacity-80 transition-colors hover:text-danger"
+                    >
+                      <X size={11} strokeWidth={1.5} />
+                    </button>
+                  </span>
+                ))}
+                {resolvingRef && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-line bg-elev px-2 py-1 text-[11px] text-ink3">
+                    Memuat referensi…
+                  </span>
+                )}
+              </div>
+            )}
+
+            {images.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {images.map((img, i) => (
+                  <div
+                    key={img.id ?? `${img.name}-${i}`}
+                    className="group relative flex items-center gap-2 rounded-lg border border-line2 bg-elev p-1.5 pr-7"
+                  >
+                    <img
+                      src={`data:${img.mediaType};base64,${img.dataBase64}`}
+                      alt={img.name}
+                      className="h-10 w-10 rounded object-cover"
+                    />
+                    <div className="max-w-[130px]">
+                      <div className="truncate font-mono text-[10.5px] text-ink">{img.name}</div>
+                      <div className="font-mono text-[10px] text-ink3">
+                        {Math.max(1, Math.round(img.sizeBytes / 1024))} KB
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeImageAttachment(draftKey, i)}
+                      aria-label={`Hapus gambar ${img.name}`}
+                      className="absolute right-1.5 top-1.5 rounded p-0.5 text-ink3 hover:bg-hov hover:text-danger"
+                    >
+                      <X size={11} strokeWidth={1.6} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -311,14 +793,38 @@ export function Composer() {
           ref={textareaRef}
           value={draft}
           rows={1}
+          onPaste={handlePaste}
           onChange={(e) => setDraft(draftKey, e.target.value)}
           onKeyDown={(e) => {
+            if (acCandidates.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setAcIdx((i) => (i + 1) % acCandidates.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setAcIdx((i) => (i - 1 + acCandidates.length) % acCandidates.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                const chosenCand = acCandidates[acIdx];
+                if (chosenCand) void selectAutocomplete(chosenCand);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setDraft(draftKey, draft.replace(/(?:^|\s)@[^\s]*$|^\/[^\s]*$/, ""));
+                return;
+              }
+            }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               submit();
             }
           }}
-          placeholder="Message Claude Code…"
+          placeholder="Tulis pesan, ketik @ untuk file/git-diff/url/terminal, / untuk command, atau paste screenshot…"
           aria-label="Message Claude Code"
           className="max-h-[200px] min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.6] text-ink outline-none placeholder:text-ink3"
         />
@@ -564,7 +1070,27 @@ export function Composer() {
             </button>
           </div>
 
-          <div className="relative z-20 flex items-center gap-2">
+          <div className="relative z-20 flex items-center gap-1.5">
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) void handleImageFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              title="Lampirkan gambar / screenshot (bisa juga Paste atau Drag & Drop)"
+              aria-label="Lampirkan gambar"
+              className="grid h-8 w-8 place-items-center rounded-[10px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+            >
+              <ImagePlus size={15} strokeWidth={1.5} />
+            </button>
             <button
               type="button"
               onClick={() => void attachFilesDialog()}
@@ -578,7 +1104,7 @@ export function Composer() {
               <button
                 type="button"
                 onClick={stopStreaming}
-                title="Stop"
+                title="Hentikan segera (Esc / Stop)"
                 aria-label="Stop"
                 className="grid h-8 w-8 place-items-center rounded-[10px] border border-danger bg-danger-bg text-danger transition-colors hover:brightness-125"
               >
@@ -588,7 +1114,7 @@ export function Composer() {
               <button
                 type="button"
                 onClick={submit}
-                disabled={!draft.trim()}
+                disabled={!draft.trim() && images.length === 0 && resolvedRefs.length === 0}
                 title="Send (Enter)"
                 aria-label="Send"
                 className="grid h-8 w-8 place-items-center rounded-[10px] bg-primary text-on-primary transition-colors hover:bg-primary-hover disabled:bg-elev disabled:text-ink3"
@@ -603,7 +1129,7 @@ export function Composer() {
   );
 
   function submit() {
-    if (!draft.trim()) return;
+    if (!draft.trim() && images.length === 0 && resolvedRefs.length === 0) return;
     void sendMessage(draft);
   }
 }

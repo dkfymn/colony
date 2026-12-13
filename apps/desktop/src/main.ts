@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from "electron";
 import type { StartedServer } from "@claude-gui/server";
 import {
   defaultDesktopPaths,
@@ -28,6 +28,7 @@ const SERVER_INFO_CHANNEL = "claude-gui:server-info";
 const SERVER_INFO_SYNC_CHANNEL = "claude-gui:server-info-sync";
 const PICK_FOLDER_CHANNEL = "claude-gui:pick-folder";
 const PICK_FILES_CHANNEL = "claude-gui:pick-files";
+const NOTIFY_CHANNEL = "claude-gui:notify";
 
 /**
  * Pastikan PATH menyertakan ~/.local/bin dan binari Node (NVM) saat
@@ -228,6 +229,37 @@ function createWindow(paths: DesktopPaths, port: number, token: string): Browser
     if (res.canceled) return [];
     return res.filePaths;
   });
+
+  ipcMain.removeHandler(NOTIFY_CHANNEL);
+  ipcMain.handle(
+    NOTIFY_CHANNEL,
+    (
+      _event,
+      payload?: { title?: string; body?: string; silent?: boolean },
+    ): { shown: boolean } => {
+      if (!Notification.isSupported()) return { shown: false };
+      const title =
+        typeof payload?.title === "string" && payload.title.trim() !== ""
+          ? payload.title.trim().slice(0, 120)
+          : "Claude GUI";
+      const body =
+        typeof payload?.body === "string" ? payload.body.trim().slice(0, 300) : "";
+      const n = new Notification({
+        title,
+        body,
+        silent: Boolean(payload?.silent),
+        ...(paths.iconPath ? { icon: paths.iconPath } : {}),
+      });
+      n.on("click", () => {
+        if (!win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.focus();
+        }
+      });
+      n.show();
+      return { shown: true };
+    },
+  );
 
   win.webContents.once("did-finish-load", () => {
     sendServerInfo(port, token);

@@ -29,6 +29,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { client, useStore, type InspectorTab } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type { FileTreeNode, GitChangedFile } from "../lib/transport/types";
+import { LivePreviewTab } from "./LivePreviewTab";
+import { TransparentLogsTab } from "./TransparentLogsTab";
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -55,6 +57,7 @@ interface ParsedDiffLine {
   type: "hunk" | "add" | "del" | "ctx";
   oldNo?: number;
   newNo?: number;
+  hunkIndex?: number;
   text: string;
 }
 
@@ -65,6 +68,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffLine[] {
   let oldLine = 0;
   let newLine = 0;
   let seenHunk = false;
+  let hunkCounter = 0;
 
   for (const line of rawLines) {
     if (
@@ -89,7 +93,8 @@ function parseUnifiedDiff(diffText: string): ParsedDiffLine[] {
         newLine = Number.parseInt(m[2], 10);
       }
       seenHunk = true;
-      parsed.push({ type: "hunk", text: line });
+      parsed.push({ type: "hunk", hunkIndex: hunkCounter, text: line });
+      hunkCounter += 1;
       continue;
     }
     if (!seenHunk) {
@@ -145,6 +150,7 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
   const stageGitFile = useStore((s) => s.stageGitFile);
   const unstageGitFile = useStore((s) => s.unstageGitFile);
   const revertGitFile = useStore((s) => s.revertGitFile);
+  const applyGitHunk = useStore((s) => s.applyGitHunk);
   const initGitRepo = useStore((s) => s.initGitRepo);
   const sendMessage = useStore((s) => s.sendMessage);
 
@@ -153,6 +159,7 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
   const [commentText, setCommentText] = useState("");
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [hunkBusy, setHunkBusy] = useState<number | null>(null);
 
   const files = gitStatus?.files ?? [];
 
@@ -452,12 +459,45 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
           <div>
             {parsedLines.map((line, idx) => {
               if (line.type === "hunk") {
+                const hIdx = line.hunkIndex;
                 return (
                   <div
                     key={idx}
-                    className="border-y border-line bg-elev/60 px-3 py-0.5 font-mono text-[11px] text-info"
+                    className="flex items-center gap-2 border-y border-line bg-elev/60 px-3 py-1 font-mono text-[11px] text-info"
                   >
-                    {line.text}
+                    <span className="min-w-0 flex-1 truncate">{line.text}</span>
+                    {hIdx !== undefined && selectedFile && resolveBackendMode() !== "mock" && (
+                      <span className="inline-flex shrink-0 items-center gap-1 font-sans">
+                        <button
+                          type="button"
+                          disabled={hunkBusy !== null}
+                          onClick={async () => {
+                            setHunkBusy(hIdx);
+                            await applyGitHunk(selectedFile.path, hIdx, "accept");
+                            setHunkBusy(null);
+                          }}
+                          title="Accept / stage hunk ini saja"
+                          className="inline-flex items-center gap-0.5 rounded border border-success/40 bg-success-bg px-1.5 py-0.5 text-[10px] font-medium text-success hover:brightness-110 disabled:opacity-50"
+                        >
+                          <Check size={10} strokeWidth={2} />
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          disabled={hunkBusy !== null}
+                          onClick={async () => {
+                            setHunkBusy(hIdx);
+                            await applyGitHunk(selectedFile.path, hIdx, "reject");
+                            setHunkBusy(null);
+                          }}
+                          title="Reject / batalkan hunk ini saja"
+                          className="inline-flex items-center gap-0.5 rounded border border-danger/40 bg-danger-bg px-1.5 py-0.5 text-[10px] font-medium text-danger hover:brightness-110 disabled:opacity-50"
+                        >
+                          <RotateCcw size={10} strokeWidth={1.8} />
+                          Reject
+                        </button>
+                      </span>
+                    )}
                   </div>
                 );
               }
@@ -499,6 +539,14 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
         ) : (
           <SplitDiff
             lines={parsedLines}
+            canHunkAction={Boolean(selectedFile) && resolveBackendMode() !== "mock"}
+            hunkBusy={hunkBusy}
+            onHunkAction={async (hIdx, action) => {
+              if (!selectedFile) return;
+              setHunkBusy(hIdx);
+              await applyGitHunk(selectedFile.path, hIdx, action);
+              setHunkBusy(null);
+            }}
             onComment={(newNo) => {
               setCommentLine(newNo);
               setCommentText("");
@@ -511,45 +559,105 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
   );
 }
 
-function SplitDiff({ lines, onComment }: { lines: ParsedDiffLine[]; onComment: (newNo: number) => void }) {
-  const nonHunk = lines.filter((l) => l.type !== "hunk");
-  const left = nonHunk.filter((l) => l.type !== "add");
-  const right = nonHunk.filter((l) => l.type !== "del");
-  const rows = Math.max(left.length, right.length);
+function SplitDiff({
+  lines,
+  canHunkAction,
+  hunkBusy,
+  onHunkAction,
+  onComment,
+}: {
+  lines: ParsedDiffLine[];
+  canHunkAction: boolean;
+  hunkBusy: number | null;
+  onHunkAction: (hunkIndex: number, action: "accept" | "reject") => Promise<void>;
+  onComment: (newNo: number) => void;
+}) {
+  // Kelompokkan per hunk agar setiap hunk memiliki tombol Accept/Reject di mode side-by-side
+  const sections: Array<{ header?: ParsedDiffLine; body: ParsedDiffLine[] }> = [];
+  let current: { header?: ParsedDiffLine; body: ParsedDiffLine[] } = { body: [] };
+  for (const line of lines) {
+    if (line.type === "hunk" && line.hunkIndex !== undefined) {
+      if (current.header || current.body.length > 0) sections.push(current);
+      current = { header: line, body: [] };
+    } else if (line.type !== "hunk") {
+      current.body.push(line);
+    }
+  }
+  if (current.header || current.body.length > 0) sections.push(current);
+
   return (
-    <div className="grid grid-cols-2">
-      {[left, right].map((col, side) => (
-        <div key={side} className={side === 0 ? "border-r border-line" : undefined}>
-          {Array.from({ length: rows }).map((_, i) => {
-            const line = col[i];
-            if (!line) return <div key={i} className="h-[19px]" />;
-            const bg =
-              line.type === "add"
-                ? "bg-add-bg text-add-text"
-                : line.type === "del"
-                  ? "bg-del-bg text-del-text"
-                  : "text-ink2";
-            const no = side === 0 ? line.oldNo : line.newNo;
-            return (
-              <div key={i} className={`group relative flex font-mono text-[12px] leading-[1.55] ${bg}`}>
-                <span className="w-9 shrink-0 select-none pr-2 text-right text-ink3">{no ?? ""}</span>
-                <span className="min-w-0 flex-1 whitespace-pre pr-7">{line.text}</span>
-                {side === 1 && line.newNo !== undefined && (
-                  <button
-                    type="button"
-                    title={`Komentar di baris ${line.newNo}`}
-                    aria-label={`Add comment on line ${line.newNo}`}
-                    onClick={() => onComment(line.newNo ?? 0)}
-                    className="absolute right-1 top-1/2 hidden h-5 w-5 -translate-y-1/2 place-items-center rounded border border-line2 bg-elev text-ink2 transition-colors hover:text-primary group-hover:grid"
-                  >
-                    <Plus size={12} strokeWidth={1.5} />
-                  </button>
+    <div>
+      {sections.map((sec, secIdx) => {
+        const left = sec.body.filter((l) => l.type !== "add");
+        const right = sec.body.filter((l) => l.type !== "del");
+        const rows = Math.max(left.length, right.length);
+        const hIdx = sec.header?.hunkIndex;
+        return (
+          <div key={secIdx}>
+            {sec.header && (
+              <div className="flex items-center gap-2 border-y border-line bg-elev/60 px-3 py-1 font-mono text-[11px] text-info">
+                <span className="min-w-0 flex-1 truncate">{sec.header.text}</span>
+                {canHunkAction && hIdx !== undefined && (
+                  <span className="inline-flex shrink-0 items-center gap-1 font-sans">
+                    <button
+                      type="button"
+                      disabled={hunkBusy !== null}
+                      onClick={() => void onHunkAction(hIdx, "accept")}
+                      className="inline-flex items-center gap-0.5 rounded border border-success/40 bg-success-bg px-1.5 py-0.5 text-[10px] font-medium text-success hover:brightness-110 disabled:opacity-50"
+                    >
+                      <Check size={10} strokeWidth={2} />
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      disabled={hunkBusy !== null}
+                      onClick={() => void onHunkAction(hIdx, "reject")}
+                      className="inline-flex items-center gap-0.5 rounded border border-danger/40 bg-danger-bg px-1.5 py-0.5 text-[10px] font-medium text-danger hover:brightness-110 disabled:opacity-50"
+                    >
+                      <RotateCcw size={10} strokeWidth={1.8} />
+                      Reject
+                    </button>
+                  </span>
                 )}
               </div>
-            );
-          })}
-        </div>
-      ))}
+            )}
+            <div className="grid grid-cols-2">
+              {[left, right].map((col, side) => (
+                <div key={side} className={side === 0 ? "border-r border-line" : undefined}>
+                  {Array.from({ length: rows }).map((_, i) => {
+                    const line = col[i];
+                    if (!line) return <div key={i} className="h-[19px]" />;
+                    const bg =
+                      line.type === "add"
+                        ? "bg-add-bg text-add-text"
+                        : line.type === "del"
+                          ? "bg-del-bg text-del-text"
+                          : "text-ink2";
+                    const no = side === 0 ? line.oldNo : line.newNo;
+                    return (
+                      <div key={i} className={`group relative flex font-mono text-[12px] leading-[1.55] ${bg}`}>
+                        <span className="w-9 shrink-0 select-none pr-2 text-right text-ink3">{no ?? ""}</span>
+                        <span className="min-w-0 flex-1 whitespace-pre pr-7">{line.text}</span>
+                        {side === 1 && line.newNo !== undefined && (
+                          <button
+                            type="button"
+                            title={`Komentar di baris ${line.newNo}`}
+                            aria-label={`Add comment on line ${line.newNo}`}
+                            onClick={() => onComment(line.newNo ?? 0)}
+                            className="absolute right-1 top-1/2 hidden h-5 w-5 -translate-y-1/2 place-items-center rounded border border-line2 bg-elev text-ink2 transition-colors hover:text-primary group-hover:grid"
+                          >
+                            <Plus size={12} strokeWidth={1.5} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1291,7 +1399,9 @@ const TABS: Array<{ id: InspectorTab; label: string }> = [
   { id: "diff", label: "Diff" },
   { id: "files", label: "Files" },
   { id: "terminal", label: "Terminal" },
+  { id: "preview", label: "Preview" },
   { id: "checkpoints", label: "Undo" },
+  { id: "logs", label: "Logs" },
 ];
 
 export function Inspector() {
@@ -1303,9 +1413,9 @@ export function Inspector() {
   const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
 
   return (
-    <div className="flex h-full w-[440px] max-w-[92vw] shrink-0 flex-col bg-well">
+    <div className="flex h-full w-[460px] max-w-[92vw] shrink-0 flex-col bg-well">
       <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-side px-2">
-        <div className="flex items-center" role="tablist" aria-label="Inspector tabs">
+        <div className="flex min-w-0 flex-1 items-center overflow-x-auto" role="tablist" aria-label="Inspector tabs">
           {TABS.map((t) => {
             const active = tab === t.id;
             return (
@@ -1315,7 +1425,7 @@ export function Inspector() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => setTab(t.id)}
-                className={`relative h-10 px-2.5 text-[12px] transition-colors ${
+                className={`relative h-10 shrink-0 px-2 text-[11.5px] transition-colors ${
                   active ? "font-semibold text-ink" : "text-ink3 hover:text-ink2"
                 }`}
               >
@@ -1330,12 +1440,11 @@ export function Inspector() {
                     {checkpointCount}
                   </span>
                 )}
-                {active && <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-primary" />}
+                {active && <span className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-primary" />}
               </button>
             );
           })}
         </div>
-        <div className="flex-1" />
         {tab === "diff" && (
           <div className="flex items-center rounded-lg border border-line bg-elev p-0.5" aria-label="Mode diff">
             {(["unified", "split"] as const).map((m) => (
@@ -1367,7 +1476,9 @@ export function Inspector() {
       {tab === "diff" && <DiffTab mode={diffMode} />}
       {tab === "files" && <FilesTab />}
       {tab === "terminal" && <TerminalTab />}
+      {tab === "preview" && <LivePreviewTab />}
       {tab === "checkpoints" && <CheckpointsTab />}
+      {tab === "logs" && <TransparentLogsTab />}
     </div>
   );
 }

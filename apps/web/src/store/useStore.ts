@@ -4,8 +4,15 @@ import {
   resolveBackendMode,
 } from "../lib/transport/createBackendClient";
 import { HttpBackendClient } from "../lib/transport/HttpBackendClient";
+import {
+  fireCompletionNotification,
+  loadNotificationSettings,
+  saveNotificationSettings,
+  type DesktopNotifySettings,
+} from "../lib/notifications";
 import type {
   ActionClass,
+  AtReferenceKind,
   CheckpointSummary,
   ClaudeConfigSummary,
   ContextFileEntry,
@@ -14,16 +21,19 @@ import type {
   GitDiffResult,
   GitStatusResult,
   HookExecutionLog,
+  ImageAttachment,
   JsonObject,
   ListModelsResult,
   MemoryEntry,
   MemoryScope,
+  OnDemandSkillItem,
   PermissionDecision,
   PermissionDenial,
   PermissionRequestPayload,
   ProjectPermissionBehavior,
   ProjectSafetyPolicy,
   ProjectVerifyConfig,
+  ResolveReferenceResult,
   RewindMode,
   RouterStatus,
   RoutingConfig,
@@ -36,7 +46,9 @@ import type {
   SessionEventEnvelope,
   SessionPermissionMode,
   SessionSummary,
+  SlashCommandItem,
   SubagentRole,
+  TransparentLogEntry,
   UiEvent,
   UiSession,
   UpdateRouterAliasesInput,
@@ -56,6 +68,7 @@ export interface UserItem {
   id: string;
   text: string;
   attachments?: string[];
+  images?: ImageAttachment[];
 }
 
 export interface ThinkingItem {
@@ -140,7 +153,13 @@ export type TimelineItem =
 
 export type Density = "summary" | "normal" | "verbose";
 export type Theme = "dark" | "light";
-export type InspectorTab = "diff" | "files" | "terminal" | "checkpoints";
+export type InspectorTab =
+  | "diff"
+  | "files"
+  | "terminal"
+  | "preview"
+  | "checkpoints"
+  | "logs";
 
 const DENSITIES: Density[] = ["summary", "normal", "verbose"];
 
@@ -420,7 +439,38 @@ interface StoreState {
   subagentRunning: boolean;
   subagentResults: RunSubagentResult[];
 
+  /* Produktivitas & GUI: Tabs paralel, @ References, Image Input, Slash Commands/Skills, Preview, Notifikasi, Logs. */
+  openTabIds: string[];
+  imageAttachments: Record<string, ImageAttachment[]>;
+  resolvedReferences: Record<string, ResolveReferenceResult[]>;
+  slashCommands: SlashCommandItem[];
+  onDemandSkills: OnDemandSkillItem[];
+  transparentLogs: TransparentLogEntry[];
+  transparentLogsLoading: boolean;
+  previewUrl: string;
+  previewAutoReload: boolean;
+  previewReloadNonce: number;
+  notificationSettings: DesktopNotifySettings;
+
   setActiveSession(id: string): void;
+  closeTab(sessionId: string): void;
+  openNewTab(): void;
+  addImageAttachment(draftKey: string, img: ImageAttachment): void;
+  removeImageAttachment(draftKey: string, index: number): void;
+  attachReference(
+    draftKey: string,
+    kind: AtReferenceKind,
+    target?: string,
+  ): Promise<ResolveReferenceResult | null>;
+  removeResolvedReference(draftKey: string, index: number): void;
+  refreshCommandsAndSkills(cwdOverride?: string): Promise<void>;
+  loadSkillOnDemand(draftKey: string, skillName: string): Promise<boolean>;
+  applyGitHunk(path: string, hunkIndex: number, action: "accept" | "reject"): Promise<boolean>;
+  refreshTransparentLogs(sessionIdOverride?: string): Promise<void>;
+  setPreviewUrl(url: string): void;
+  setPreviewAutoReload(enabled: boolean): void;
+  triggerPreviewReload(): void;
+  updateNotificationSettings(patch: Partial<DesktopNotifySettings>): void;
   newSession(cwdOverride?: string): Promise<string | null>;
   deleteSession(sessionId: string): Promise<void>;
   renameSession(sessionId: string, title: string): Promise<void>;
@@ -650,20 +700,238 @@ export const useStore = create<StoreState>()((set, get) => ({
   subagentRunning: false,
   subagentResults: [],
 
+  openTabIds: IS_MOCK_BOOT ? ["s-auth"] : [],
+  imageAttachments: {},
+  resolvedReferences: {},
+  slashCommands: [],
+  onDemandSkills: [],
+  transparentLogs: [],
+  transparentLogsLoading: false,
+  previewUrl: "http://127.0.0.1:5173",
+  previewAutoReload: true,
+  previewReloadNonce: 0,
+  notificationSettings: loadNotificationSettings(),
+
   setActiveSession(id) {
-    set({ activeSessionId: id, ...closeMobileDrawers() });
+    set((s) => ({
+      activeSessionId: id,
+      openTabIds: id && !s.openTabIds.includes(id) ? [...s.openTabIds, id] : s.openTabIds,
+      ...closeMobileDrawers(),
+    }));
     if (resolveBackendMode() !== "mock") {
       const target = get().sessions.find((s) => s.sessionId === id);
       if (target?.cwd) {
         void get().refreshGitStatus(target.cwd);
         void get().refreshFileTree(target.cwd);
         void get().refreshProjectSafetyPolicy(target.cwd);
+        void get().refreshCommandsAndSkills(target.cwd);
       }
       if (id) {
+        ensureSubscribed(id);
         void get().refreshCheckpoints(id);
         void get().refreshSessionContext(id);
+        if (get().inspectorTab === "logs") void get().refreshTransparentLogs(id);
       }
     }
+  },
+
+  closeTab(sessionId) {
+    set((s) => {
+      const nextTabs = s.openTabIds.filter((tid) => tid !== sessionId);
+      let nextActive = s.activeSessionId;
+      if (s.activeSessionId === sessionId) {
+        const idx = s.openTabIds.indexOf(sessionId);
+        nextActive = nextTabs[Math.max(0, idx - 1)] ?? nextTabs[0] ?? "";
+      }
+      return { openTabIds: nextTabs, activeSessionId: nextActive };
+    });
+  },
+
+  openNewTab() {
+    set({ activeSessionId: "", ...closeMobileDrawers() });
+  },
+
+  addImageAttachment(draftKey, img) {
+    set((s) => {
+      const existing = s.imageAttachments[draftKey] ?? [];
+      if (existing.length >= 6) {
+        return { actionError: "Maksimal 6 gambar per pesan." };
+      }
+      return {
+        imageAttachments: {
+          ...s.imageAttachments,
+          [draftKey]: [...existing, img],
+        },
+      };
+    });
+  },
+
+  removeImageAttachment(draftKey, index) {
+    set((s) => ({
+      imageAttachments: {
+        ...s.imageAttachments,
+        [draftKey]: (s.imageAttachments[draftKey] ?? []).filter((_, i) => i !== index),
+      },
+    }));
+  },
+
+  async attachReference(draftKey, kind, target) {
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) {
+      set({ actionError: "Pilih folder proyek terlebih dahulu sebelum memakai referensi @." });
+      return null;
+    }
+    if (typeof client.resolveReference !== "function") {
+      // Fallback di mode mock
+      const label = target ? `${kind}:${target}` : kind;
+      const fallback: ResolveReferenceResult = {
+        kind,
+        label,
+        boundaryStart: `<<<BEGIN @${label}>>>`,
+        boundaryEnd: `<<<END @${label}>>>`,
+        content: `<<<BEGIN @${label}>>>\n(preview mock untuk @${label})\n<<<END @${label}>>>`,
+        sizeBytes: 32,
+        truncated: false,
+      };
+      set((s) => ({
+        resolvedReferences: {
+          ...s.resolvedReferences,
+          [draftKey]: [...(s.resolvedReferences[draftKey] ?? []), fallback],
+        },
+      }));
+      return fallback;
+    }
+    try {
+      set({ actionError: null });
+      const res = await client.resolveReference({
+        cwd,
+        kind,
+        ...(target !== undefined ? { target } : {}),
+      });
+      set((s) => ({
+        resolvedReferences: {
+          ...s.resolvedReferences,
+          [draftKey]: [...(s.resolvedReferences[draftKey] ?? []), res],
+        },
+        ...(res.warning ? { lastRestoreNotice: res.warning } : {}),
+      }));
+      return res;
+    } catch (err) {
+      set({
+        actionError: err instanceof Error ? err.message : `Gagal memuat referensi @${kind}`,
+      });
+      return null;
+    }
+  },
+
+  removeResolvedReference(draftKey, index) {
+    set((s) => ({
+      resolvedReferences: {
+        ...s.resolvedReferences,
+        [draftKey]: (s.resolvedReferences[draftKey] ?? []).filter((_, i) => i !== index),
+      },
+    }));
+  },
+
+  async refreshCommandsAndSkills(cwdOverride) {
+    if (typeof client.listCommandsAndSkills !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const res = await client.listCommandsAndSkills(cwd);
+      set({ slashCommands: res.commands, onDemandSkills: res.skills });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async loadSkillOnDemand(draftKey, skillName) {
+    if (typeof client.loadSkill !== "function") return false;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return false;
+    try {
+      const skill = await client.loadSkill({ cwd, skillName });
+      const label = `skill:${skill.name}`;
+      const scriptsLine =
+        skill.scripts.length > 0 ? `\n\nAvailable scripts:\n- ${skill.scripts.join("\n- ")}` : "";
+      const body = `${skill.instructions}${scriptsLine}`;
+      const ref: ResolveReferenceResult = {
+        kind: "file",
+        label,
+        boundaryStart: `<<<BEGIN @${label}>>>`,
+        boundaryEnd: `<<<END @${label}>>>`,
+        content: `<<<BEGIN @${label}>>>\n${body}\n<<<END @${label}>>>`,
+        sizeBytes: body.length,
+        truncated: false,
+      };
+      set((s) => ({
+        resolvedReferences: {
+          ...s.resolvedReferences,
+          [draftKey]: [...(s.resolvedReferences[draftKey] ?? []), ref],
+        },
+        lastRestoreNotice: `Skill "${skill.name}" dimuat sesuai permintaan ke pesan aktif.`,
+      }));
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : `Gagal memuat skill ${skillName}` });
+      return false;
+    }
+  },
+
+  async applyGitHunk(path, hunkIndex, action) {
+    if (typeof client.applyGitHunk !== "function") return false;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return false;
+    try {
+      set({ actionError: null });
+      await client.applyGitHunk({ cwd, path, hunkIndex, action });
+      await get().refreshGitStatus(cwd);
+      await get().loadGitDiff(path, cwd);
+      set({
+        lastRestoreNotice:
+          action === "accept"
+            ? `Hunk #${hunkIndex + 1} pada ${path} diterima (staged).`
+            : `Hunk #${hunkIndex + 1} pada ${path} dibatalkan (reverted).`,
+      });
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Aksi hunk gagal diterapkan" });
+      return false;
+    }
+  },
+
+  async refreshTransparentLogs(sessionIdOverride) {
+    if (typeof client.getTransparentLogs !== "function") return;
+    const sid = (sessionIdOverride ?? get().activeSessionId).trim();
+    if (!sid) {
+      set({ transparentLogs: [] });
+      return;
+    }
+    set({ transparentLogsLoading: true });
+    try {
+      const res = await client.getTransparentLogs(sid);
+      set({ transparentLogs: res.entries, transparentLogsLoading: false });
+    } catch {
+      set({ transparentLogsLoading: false });
+    }
+  },
+
+  setPreviewUrl(url) {
+    set({ previewUrl: url });
+  },
+
+  setPreviewAutoReload(enabled) {
+    set({ previewAutoReload: enabled });
+  },
+
+  triggerPreviewReload() {
+    set((s) => ({ previewReloadNonce: s.previewReloadNonce + 1 }));
+  },
+
+  updateNotificationSettings(patch) {
+    const next = { ...get().notificationSettings, ...patch };
+    saveNotificationSettings(next);
+    set({ notificationSettings: next });
   },
 
   setNewSessionOptions(patch) {
@@ -724,12 +992,16 @@ export const useStore = create<StoreState>()((set, get) => ({
         ],
         timelines: { ...s.timelines, [result.sessionId]: [] },
         activeSessionId: result.sessionId,
+        openTabIds: s.openTabIds.includes(result.sessionId)
+          ? s.openTabIds
+          : [...s.openTabIds, result.sessionId],
         newSessionOptions: { ...s.newSessionOptions, cwd: result.cwd },
         ...closeMobileDrawers(),
       }));
       if (resolveBackendMode() !== "mock") {
         void get().refreshGitStatus(result.cwd);
         void get().refreshFileTree(result.cwd);
+        void get().refreshCommandsAndSkills(result.cwd);
       }
       return result.sessionId;
     } catch (err) {
@@ -756,7 +1028,8 @@ export const useStore = create<StoreState>()((set, get) => ({
       delete timelines[sessionId];
       const activeSessionId =
         s.activeSessionId === sessionId ? (remaining[0]?.sessionId ?? "") : s.activeSessionId;
-      return { sessions: remaining, timelines, activeSessionId };
+      const openTabIds = s.openTabIds.filter((tid) => tid !== sessionId);
+      return { sessions: remaining, timelines, activeSessionId, openTabIds };
     });
   },
 
@@ -844,7 +1117,14 @@ export const useStore = create<StoreState>()((set, get) => ({
       const activeSessionId = sessions.some((s) => s.sessionId === state.activeSessionId)
         ? state.activeSessionId
         : (sessions[0]?.sessionId ?? "");
-      return { sessions, timelines, activeSessionId };
+      const validExistingTabs = state.openTabIds.filter((tid) =>
+        sessions.some((s) => s.sessionId === tid),
+      );
+      const openTabIds =
+        activeSessionId && !validExistingTabs.includes(activeSessionId)
+          ? [...validExistingTabs, activeSessionId]
+          : validExistingTabs;
+      return { sessions, timelines, activeSessionId, openTabIds };
     });
     for (const summary of summaries) {
       ensureSubscribed(summary.sessionId);
@@ -853,6 +1133,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (active?.cwd && mode !== "mock") {
       void get().refreshGitStatus(active.cwd);
       void get().refreshFileTree(active.cwd);
+      void get().refreshCommandsAndSkills(active.cwd);
     }
   },
 
@@ -1581,11 +1862,13 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   async sendMessage(text) {
     const trimmed = text.trim();
-    if (!trimmed) return;
     let state = get();
     let sessionId = state.activeSessionId;
     const draftKey = sessionId || "__welcome__";
     const attachments = [...(state.attachments[draftKey] ?? [])];
+    const images = [...(state.imageAttachments[draftKey] ?? [])];
+    const refs = [...(state.resolvedReferences[draftKey] ?? [])];
+    if (!trimmed && images.length === 0 && refs.length === 0) return;
 
     // Jika belum ada sesi aktif (mis. dari layar Welcome), buat sesi baru dulu!
     if (!sessionId || !state.sessions.some((x) => x.sessionId === sessionId)) {
@@ -1596,8 +1879,62 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
 
     const activeSess = state.sessions.find((x) => x.sessionId === sessionId);
+    const activeCwd = activeSess?.cwd || activeCwdOf(state);
+
+    // Ekspansi Custom Slash Command (/nama argumen) atau On-Demand Skill (/skill:nama)
+    let outgoingText = trimmed;
+    if (trimmed.startsWith("/") && activeCwd) {
+      const spaceIdx = trimmed.indexOf(" ");
+      const rawCmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).trim();
+      const rawArgs = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : "";
+
+      if (rawCmd.toLowerCase().startsWith("skill:") && typeof client.loadSkill === "function") {
+        const skillName = rawCmd.slice("skill:".length).trim();
+        try {
+          const loaded = await client.loadSkill({ cwd: activeCwd, skillName });
+          const scriptsLine =
+            loaded.scripts.length > 0 ? `\nAvailable scripts: ${loaded.scripts.join(", ")}` : "";
+          outgoingText = `<<<BEGIN @skill:${loaded.name}>>>\n${loaded.instructions}${scriptsLine}\n<<<END @skill:${loaded.name}>>>${rawArgs ? `\n\n${rawArgs}` : ""}`;
+        } catch (err) {
+          set({
+            actionError: err instanceof Error ? err.message : `Skill "${skillName}" tidak ditemukan`,
+          });
+          return;
+        }
+      } else if (
+        rawCmd &&
+        typeof client.expandSlashCommand === "function" &&
+        state.slashCommands.some((c) => c.name.toLowerCase() === rawCmd.toLowerCase())
+      ) {
+        try {
+          const expanded = await client.expandSlashCommand({
+            cwd: activeCwd,
+            commandName: rawCmd,
+            ...(rawArgs ? { args: rawArgs } : {}),
+          });
+          outgoingText = expanded.prompt;
+        } catch (err) {
+          set({
+            actionError: err instanceof Error ? err.message : `Slash command /${rawCmd} gagal diperluas`,
+          });
+          return;
+        }
+      }
+    }
+
+    // Gabungkan referensi @ ter-resolve (dengan batas jelas) ke payload yang dikirim ke backend
+    if (refs.length > 0) {
+      const refBlocks = refs.map((r) => r.content).join("\n\n");
+      outgoingText = outgoingText ? `${refBlocks}\n\n${outgoingText}` : refBlocks;
+    }
+
+    const displayAttachments = [
+      ...attachments,
+      ...refs.map((r) => `@${r.label}`),
+    ];
+    const displayText = trimmed || (images.length > 0 ? `[${images.length} gambar dilampirkan]` : `[${refs.length} referensi dilampirkan]`);
     const shouldAutoTitle = !activeSess?.title || activeSess.title === "New session";
-    const autoTitle = trimmed.replace(/\s+/g, " ").slice(0, 52);
+    const autoTitle = displayText.replace(/\s+/g, " ").slice(0, 52);
 
     set((s) => ({
       actionError: null,
@@ -1605,7 +1942,13 @@ export const useStore = create<StoreState>()((set, get) => ({
         ...s.timelines,
         [sessionId]: [
           ...(s.timelines[sessionId] ?? []),
-          { kind: "user", id: uid("u"), text: trimmed, attachments: attachments.length ? attachments : undefined },
+          {
+            kind: "user",
+            id: uid("u"),
+            text: displayText,
+            attachments: displayAttachments.length ? displayAttachments : undefined,
+            images: images.length ? images : undefined,
+          },
         ],
       },
       sessions: s.sessions.map((x) =>
@@ -1620,19 +1963,23 @@ export const useStore = create<StoreState>()((set, get) => ({
       ),
       drafts: { ...s.drafts, [draftKey]: "", [sessionId]: "" },
       attachments: { ...s.attachments, [draftKey]: [], [sessionId]: [] },
+      imageAttachments: { ...s.imageAttachments, [draftKey]: [], [sessionId]: [] },
+      resolvedReferences: { ...s.resolvedReferences, [draftKey]: [], [sessionId]: [] },
     }));
     ensureSubscribed(sessionId);
     const modelOverride = get().messageModelOverride;
     try {
       await client.sendMessage({
         sessionId,
-        text: trimmed,
+        text: outgoingText,
         attachments,
         ...(modelOverride !== undefined ? { model: modelOverride } : {}),
+        ...(images.length > 0 ? { images } : {}),
       });
       if (resolveBackendMode() !== "mock") {
         void get().refreshCheckpoints(sessionId);
         void get().refreshSessionContext(sessionId);
+        if (get().inspectorTab === "logs") void get().refreshTransparentLogs(sessionId);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Gagal mengirim pesan ke backend";
@@ -1654,7 +2001,7 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   stopStreaming() {
     const sessionId = get().activeSessionId;
-    void client.stopSession({ sessionId });
+    if (!sessionId) return;
     set((s) => ({
       sessions: s.sessions.map((x) => (x.sessionId === sessionId ? { ...x, status: "idle" as const } : x)),
       timelines: {
@@ -1662,11 +2009,27 @@ export const useStore = create<StoreState>()((set, get) => ({
         [sessionId]: (s.timelines[sessionId] ?? []).map((item) => {
           if (item.kind === "text" && item.streaming) return { ...item, streaming: false };
           if (item.kind === "thinking" && !item.done) return { ...item, done: true };
-          if (item.kind === "tool" && item.status === "running") return { ...item, status: "cancelled" as const, result: "Dibatalkan" };
+          if (item.kind === "tool" && item.status === "running") {
+            return { ...item, status: "cancelled" as const, result: "Dibatalkan" };
+          }
           return item;
         }),
       },
     }));
+    void client
+      .stopSession({ sessionId })
+      .then((res) => {
+        if (resolveBackendMode() !== "mock") {
+          void get().refreshCheckpoints(sessionId);
+          if (get().inspectorTab === "logs") void get().refreshTransparentLogs(sessionId);
+          if (res.checkpointId || typeof res.elapsedMs === "number") {
+            const msPart = typeof res.elapsedMs === "number" ? ` (${res.elapsedMs}ms)` : "";
+            const cpPart = res.checkpointId ? " — checkpoint konsistensi tersimpan" : "";
+            set({ lastRestoreNotice: `Proses dihentikan${msPart}${cpPart}.` });
+          }
+        }
+      })
+      .catch(() => undefined);
   },
 
   async respondPermission(sessionId, toolUseID, decision) {
@@ -1775,6 +2138,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (tab === "diff") void get().refreshGitStatus();
       else if (tab === "files") void get().refreshFileTree();
       else if (tab === "checkpoints") void get().refreshCheckpoints();
+      else if (tab === "logs") void get().refreshTransparentLogs();
     }
   },
   setSettingsOpen(open) {
@@ -1985,6 +2349,49 @@ function applyEvent(event: UiEvent): void {
     timelines[event.sessionId] = items;
     return { timelines, sessions };
   });
+
+  // Side effects non-blocking: Notifikasi Desktop, Live Preview Auto-Reload, & Refresh Logs
+  const stateNow = useStore.getState();
+  const sessTitle =
+    stateNow.sessions.find((s) => s.sessionId === event.sessionId)?.title ?? "Claude Code";
+
+  if (event.type === "tool_result" && !event.isError) {
+    const edited = (stateNow.timelines[event.sessionId] ?? []).some(
+      (i) =>
+        i.kind === "tool" &&
+        i.toolUseId === event.toolUseId &&
+        (i.name === "Edit" || i.name === "Write" || i.name === "MultiEdit"),
+    );
+    if (edited && stateNow.previewAutoReload) {
+      stateNow.triggerPreviewReload();
+    }
+  } else if (event.type === "permission_requested") {
+    fireCompletionNotification({
+      kind: "attention",
+      title: `Butuh Persetujuan — ${sessTitle}`,
+      body: `Tool "${event.payload.toolName}" menunggu konfirmasi Anda.`,
+      settings: stateNow.notificationSettings,
+    });
+  } else if (event.type === "result") {
+    if (stateNow.previewAutoReload) {
+      stateNow.triggerPreviewReload();
+    }
+    if (resolveBackendMode() !== "mock" && stateNow.inspectorTab === "logs" && stateNow.activeSessionId === event.sessionId) {
+      void stateNow.refreshTransparentLogs(event.sessionId);
+    }
+    const isBackgroundTab = stateNow.activeSessionId !== event.sessionId;
+    const isUnfocused = typeof document !== "undefined" && document.hasFocus?.() === false;
+    if (event.durationMs >= 2000 || isBackgroundTab || isUnfocused) {
+      fireCompletionNotification({
+        kind: event.isError ? "attention" : "done",
+        title: event.isError ? `Tugas Gagal — ${sessTitle}` : `Tugas Selesai — ${sessTitle}`,
+        body: event.isError
+          ? "Terjadi kendala saat menjalankan turn. Periksa timeline."
+          : `Selesai dalam ${(event.durationMs / 1000).toFixed(1)} detik.`,
+        settings: stateNow.notificationSettings,
+      });
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */

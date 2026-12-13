@@ -13,6 +13,14 @@ import { createRouterClient } from "./router-client.js";
 import { createStaticWebMiddleware } from "./static-web.js";
 import { TerminalManager } from "./terminal-manager.js";
 import {
+  applyGitHunkAction,
+  expandSlashCommand,
+  fetchPreviewHtmlWithBridge,
+  listCommandsAndSkills,
+  loadOnDemandSkill,
+  resolveAtReference,
+} from "./productivity-manager.js";
+import {
   allowWorkspace,
   getClaudeConfig,
   getGitDiff,
@@ -29,21 +37,31 @@ import {
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
+  expandCommandInputSchema,
+  expandCommandResultSchema,
   fileContentResultSchema,
   fileTreeResultSchema,
   gitDiffResultSchema,
+  gitHunkActionInputSchema,
+  gitHunkActionResultSchema,
   gitStatusResultSchema,
   listCheckpointsResultSchema,
+  listCommandsAndSkillsResultSchema,
   listHooksResultSchema,
   listMemoriesResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
+  listTransparentLogsResultSchema,
   listWorkspacesResultSchema,
+  loadSkillInputSchema,
+  loadSkillResultSchema,
   memoryEntrySchema,
   memoryScopeSchema,
   projectContextFilesResultSchema,
   projectSafetyPolicySchema,
   projectVerifyConfigSchema,
+  resolveReferenceInputSchema,
+  resolveReferenceResultSchema,
   respondPermissionInputSchema,
   restoreCheckpointResultSchema,
   rewindModeSchema,
@@ -221,6 +239,7 @@ export function createApp(deps: AppDeps): Hono {
       parsed.data.text,
       parsed.data.attachments,
       parsed.data.model,
+      parsed.data.images,
     );
     return c.json(result);
   });
@@ -827,8 +846,86 @@ export function createApp(deps: AppDeps): Hono {
         throw validationError("stopSession tidak valid", formatZodIssues(parsed.error.issues));
       }
     }
-    const result = deps.sessions.stopSession(sessionId);
+    const result = await deps.sessions.stopSessionSafely(sessionId);
     return c.json(result);
+  });
+
+  /* ---- P3: @ References, Slash Commands/Skills, Per-Hunk Diff, Preview Bridge, Transparent Logs ---- */
+
+  app.post("/v1/workspace/resolve-reference", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = resolveReferenceInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body resolve-reference tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await resolveAtReference(parsed.data, {
+      config: deps.config,
+      safetyPolicies: deps.sessions.safetyPolicies,
+      terminals,
+    });
+    return c.json(resolveReferenceResultSchema.parse(res));
+  });
+
+  app.get("/v1/workspace/commands", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const res = await listCommandsAndSkills(cwd, deps.config);
+    return c.json(listCommandsAndSkillsResultSchema.parse(res));
+  });
+
+  app.post("/v1/workspace/commands/expand", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = expandCommandInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body expand command tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await expandSlashCommand(parsed.data, deps.config);
+    return c.json(expandCommandResultSchema.parse(res));
+  });
+
+  app.post("/v1/workspace/skills/load", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = loadSkillInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body load skill tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await loadOnDemandSkill(parsed.data, deps.config);
+    return c.json(loadSkillResultSchema.parse(res));
+  });
+
+  app.post("/v1/workspace/git/hunk", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = gitHunkActionInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body git hunk tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await applyGitHunkAction(deps.config, parsed.data);
+    return c.json(gitHunkActionResultSchema.parse(res));
+  });
+
+  app.get("/v1/preview/proxy", async (c) => {
+    const url = c.req.query("url") ?? "";
+    if (!url.trim()) throw validationError("Query url wajib diisi");
+    const res = await fetchPreviewHtmlWithBridge(url);
+    return c.json(res);
+  });
+
+  app.get("/v1/sessions/:id/logs", (c) => {
+    const sessionId = c.req.param("id");
+    const logs = deps.sessions.getTransparentLogs(sessionId);
+    return c.json(listTransparentLogsResultSchema.parse(logs));
+  });
+
+  app.get("/v1/sessions/:id/logs/export", (c) => {
+    const sessionId = c.req.param("id");
+    const logs = deps.sessions.getTransparentLogs(sessionId);
+    const body = `${JSON.stringify(logs, null, 2)}\n`;
+    return new Response(body, {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": `attachment; filename="claude-gui-logs-${sessionId.slice(0, 8)}.json"`,
+      },
+    });
   });
 
   app.get("/v1/sessions/:id/history", async (c) => {

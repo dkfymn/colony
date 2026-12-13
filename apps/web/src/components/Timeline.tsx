@@ -326,6 +326,18 @@ export function Timeline() {
                         ))}
                       </div>
                     )}
+                    {item.images && item.images.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-2">
+                        {item.images.map((img, idx) => (
+                          <img
+                            key={img.id ?? `${img.name}-${idx}`}
+                            src={`data:${img.mediaType};base64,${img.dataBase64}`}
+                            alt={img.name}
+                            className="max-h-36 max-w-[220px] rounded-lg border border-line object-cover"
+                          />
+                        ))}
+                      </div>
+                    )}
                     <p className="whitespace-pre-wrap text-[14px] leading-[1.6] text-ink">{item.text}</p>
                   </div>
                   {isRealBackend && (
@@ -387,7 +399,33 @@ export function Timeline() {
               {item.kind === "error" && (
                 <div className="flex items-start gap-2 rounded-lg border border-danger bg-danger-bg px-3 py-2.5 text-[12px] leading-relaxed text-danger">
                   <AlertCircle size={14} strokeWidth={1.5} className="mt-0.5 shrink-0" />
-                  {item.message}
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.message}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const details = JSON.stringify(
+                        {
+                          timestamp: new Date().toISOString(),
+                          sessionId: activeSessionId,
+                          model: modelLabel,
+                          error: item.message,
+                        },
+                        null,
+                        2,
+                      );
+                      void navigator.clipboard?.writeText(details);
+                      setCopiedResult(item.id);
+                      setTimeout(() => setCopiedResult(null), 1600);
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-danger/40 px-2 py-0.5 text-[11px] font-medium text-danger hover:bg-danger/10"
+                  >
+                    {copiedResult === item.id ? (
+                      <Check size={11} strokeWidth={1.6} />
+                    ) : (
+                      <Copy size={11} strokeWidth={1.5} />
+                    )}
+                    {copiedResult === item.id ? "Disalin" : "Copy details"}
+                  </button>
                 </div>
               )}
               {item.kind === "result" && item.permissionDenials.length > 0 && (

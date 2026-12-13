@@ -7,6 +7,8 @@ import {
   permissionRequestPayloadSchema,
   type CheckpointSummary,
   type CompactSessionResult,
+  type ImageAttachment,
+  type ListTransparentLogsResult,
   type LoopAlert,
   type PermissionDecision,
   type PermissionRequestPayload,
@@ -23,6 +25,8 @@ import {
   type SessionStatus,
   type SessionSummary,
   type StartSessionInput,
+  type TransparentLogEntry,
+  type TransparentLogKind,
   type VerifyRunResult,
 } from "@claude-gui/shared";
 import { CheckpointManager } from "./checkpoint-manager.js";
@@ -125,6 +129,11 @@ export interface SessionRecord {
   turnEditedFiles: Set<string>;
   verifyRetryCount: number;
   lastVerification: VerifyRunResult | null;
+
+  /* P3: Transparent Logs & Timings */
+  transparentLogs: TransparentLogEntry[];
+  turnStartMs?: number;
+  toolStartTimes: Map<string, number>;
 }
 
 export type EngineFactory = (
@@ -449,6 +458,8 @@ export class SessionManager {
       turnEditedFiles: new Set<string>(),
       verifyRetryCount: 0,
       lastVerification: null,
+      transparentLogs: [],
+      toolStartTimes: new Map<string, number>(),
     };
 
     const engine = this.spawnEngineForRecord(record);
@@ -464,10 +475,19 @@ export class SessionManager {
     text: string,
     attachments?: string[],
     modelOverride?: string,
+    images?: ImageAttachment[],
   ): Promise<{ accepted: boolean; queued?: boolean; checkpointId?: string; selectedModel?: string }> {
     const record = this.getRecord(sessionId);
     if (record.status === "stopped" || record.status === "error") {
       throw conflictError(`Sesi tidak aktif (status=${record.status})`);
+    }
+
+    // Validasi lampiran gambar (maks 6 gambar, maks 10 MB per gambar)
+    const cleanImages = (images ?? []).slice(0, 6);
+    for (const img of cleanImages) {
+      if (img.sizeBytes > 10 * 1024 * 1024) {
+        throw validationError(`Gambar "${img.name}" melebihi batas ukuran 10 MB.`);
+      }
     }
 
     // F06: Cek hard limit kuota harian sebelum kirim pesan.
@@ -610,7 +630,25 @@ export class SessionManager {
       }
     }
 
-    record.engine.pushUserText(promptText);
+    record.turnStartMs = Date.now();
+    this.appendLog(record, {
+      kind: "request",
+      title: `User prompt (${promptText.length} chars${cleanImages.length > 0 ? `, ${cleanImages.length} image(s)` : ""})`,
+      ...(record.activeModel !== undefined ? { model: record.activeModel } : {}),
+      payload: {
+        prompt: promptText.slice(0, 4000),
+        attachments: safeRefPaths,
+        images: cleanImages.map((img) => ({
+          name: img.name,
+          mediaType: img.mediaType,
+          sizeBytes: img.sizeBytes,
+        })),
+        permissionMode: record.permissionMode,
+        systemPromptChars: record.startInput.systemPrompt?.length ?? 0,
+      },
+    });
+
+    record.engine.pushUserText(promptText, cleanImages.length > 0 ? cleanImages : undefined);
     if (record.status === "idle") record.status = "running";
     record.lastActivityAt = this.now();
     return {
@@ -1062,6 +1100,44 @@ export class SessionManager {
     return { accepted: true };
   }
 
+  getTransparentLogs(sessionId: string): ListTransparentLogsResult {
+    const record = this.getRecord(sessionId);
+    return {
+      sessionId: record.sessionId,
+      entries: [...record.transparentLogs],
+    };
+  }
+
+  private appendLog(
+    record: SessionRecord,
+    input: {
+      kind: TransparentLogKind;
+      title: string;
+      model?: string;
+      toolName?: string;
+      durationMs?: number;
+      isError?: boolean;
+      payload: unknown;
+    },
+  ): void {
+    const entry: TransparentLogEntry = {
+      id: randomUUID(),
+      sessionId: record.sessionId,
+      timestamp: this.now(),
+      kind: input.kind,
+      title: redactSecrets(input.title),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.toolName !== undefined ? { toolName: input.toolName } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: Math.max(0, Math.round(input.durationMs)) } : {}),
+      ...(input.isError !== undefined ? { isError: input.isError } : {}),
+      payload: redactDeep(input.payload),
+    };
+    record.transparentLogs.push(entry);
+    if (record.transparentLogs.length > 500) {
+      record.transparentLogs.splice(0, record.transparentLogs.length - 500);
+    }
+  }
+
   stopSession(sessionId: string): { stopped: boolean } {
     const record = this.sessions.get(sessionId);
     if (record === undefined) {
@@ -1079,6 +1155,7 @@ export class SessionManager {
     for (const toolUseID of [...record.pending.keys()]) {
       this.settlePermission(record, toolUseID, deny, true);
     }
+    this.qualityManager.killActiveProcesses(record.cwd);
     try {
       record.engine.stop();
     } catch {
@@ -1087,6 +1164,58 @@ export class SessionManager {
     record.status = "stopped";
     record.lastActivityAt = this.now();
     return { stopped: true };
+  }
+
+  /**
+   * Always-Responsive Stop (< 1s):
+   * Mematikan stream model + child processes seketika, lalu mengambil checkpoint konsistensi
+   * dengan batas waktu 450ms agar UI tidak pernah menggantung dan state tetap undoable.
+   */
+  async stopSessionSafely(
+    sessionId: string,
+  ): Promise<{ stopped: boolean; checkpointId?: string; elapsedMs: number }> {
+    const t0 = Date.now();
+    const record = this.getRecord(sessionId);
+    const wasRunning = record.status !== "stopped";
+    this.stopSession(sessionId);
+
+    let checkpointId: string | undefined;
+    if (wasRunning && existsSync(record.cwd)) {
+      try {
+        const cpPromise = this.checkpoints
+          .createCheckpoint({
+            sessionId,
+            cwd: record.cwd,
+            turnIndex: record.turnCount,
+            prompt: "[Stop snapshot]",
+          })
+          .then((cp) => cp.checkpointId)
+          .catch(() => undefined);
+        const timeoutPromise = new Promise<undefined>((res) =>
+          setTimeout(() => res(undefined), 450),
+        );
+        checkpointId = await Promise.race([cpPromise, timeoutPromise]);
+        if (checkpointId) {
+          record.activeCheckpointId = checkpointId;
+        }
+      } catch {
+        // abaikan bila repo tidak mendukung snapshot cepat
+      }
+    }
+
+    const elapsedMs = Date.now() - t0;
+    this.appendLog(record, {
+      kind: "response",
+      title: `Session stopped (${elapsedMs}ms)`,
+      durationMs: elapsedMs,
+      payload: { stopped: true, checkpointId, elapsedMs },
+    });
+
+    return {
+      stopped: true,
+      ...(checkpointId !== undefined ? { checkpointId } : {}),
+      elapsedMs,
+    };
   }
 
   stopAllSessions(): void {
@@ -1327,7 +1456,15 @@ export class SessionManager {
         } else if (block.type === "tool_use") {
           const inp = block.input as Record<string, unknown>;
           record.pendingToolInputs.set(block.id, { name: block.name, input: inp });
+          record.toolStartTimes.set(block.id, Date.now());
           record.loopDetector.recordToolUse(block.name, inp);
+          this.appendLog(record, {
+            kind: "tool_call",
+            title: `Tool: ${block.name}`,
+            toolName: block.name,
+            ...(record.activeModel !== undefined ? { model: record.activeModel } : {}),
+            payload: { toolUseId: block.id, input: inp },
+          });
           if (
             (block.name === "Edit" ||
               block.name === "Write" ||
@@ -1350,6 +1487,22 @@ export class SessionManager {
         record.estimatedContextTokens += estimateTokens(text);
         const toolMeta = record.pendingToolInputs.get(block.tool_use_id);
         record.pendingToolInputs.delete(block.tool_use_id);
+        const startedAt = record.toolStartTimes.get(block.tool_use_id);
+        record.toolStartTimes.delete(block.tool_use_id);
+        const toolDurationMs = startedAt !== undefined ? Date.now() - startedAt : undefined;
+        this.appendLog(record, {
+          kind: "tool_result",
+          title: `Tool Result: ${toolMeta?.name ?? block.tool_use_id}`,
+          ...(toolMeta?.name !== undefined ? { toolName: toolMeta.name } : {}),
+          ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+          isError: Boolean(block.is_error),
+          payload: {
+            toolUseId: block.tool_use_id,
+            isError: Boolean(block.is_error),
+            outputPreview: text.slice(0, 2000),
+            outputChars: text.length,
+          },
+        });
         if (toolMeta) {
           // User Hooks: after_edit dijalankan setiap kali edit/write file berhasil
           if (
@@ -1432,6 +1585,26 @@ export class SessionManager {
         await this.modelRouter.recordSuccess(observedModel, observedContextWindow);
       }
 
+      const turnDurationMs =
+        record.turnStartMs !== undefined ? Date.now() - record.turnStartMs : event.duration_ms;
+      delete record.turnStartMs;
+      this.appendLog(record, {
+        kind: "response",
+        title: event.is_error
+          ? `Turn failed (${observedModel})`
+          : `Turn completed (${observedModel})`,
+        model: observedModel,
+        ...(turnDurationMs !== undefined ? { durationMs: turnDurationMs } : {}),
+        isError: Boolean(event.is_error),
+        payload: {
+          subtype: event.subtype,
+          isError: Boolean(event.is_error),
+          inputTokens: inTokens,
+          outputTokens: outTokens,
+          resultPreview: typeof event.result === "string" ? event.result.slice(0, 1000) : undefined,
+        },
+      });
+
       // F10: Deteksi tidak ada progres file setelah N turn tool berturut-turut.
       const noProgressAlert = record.loopDetector.recordTurnFinished(
         routingCfg.loopMaxNoProgressTurns,
@@ -1467,6 +1640,12 @@ export class SessionManager {
             verifyCfg.commands,
           );
           record.lastVerification = verifyRes;
+          this.appendLog(record, {
+            kind: "verify",
+            title: verifyRes.passed ? "Auto-Verify PASSED" : "Auto-Verify FAILED",
+            isError: !verifyRes.passed,
+            payload: verifyRes,
+          });
           if (!verifyRes.passed) {
             const failedSummary = verifyRes.checks
               .filter((c) => !c.ok)
@@ -1521,6 +1700,12 @@ export class SessionManager {
       this.settlePermission(record, toolUseID, deny, true);
     }
     const safeMsg = redactSecrets(rawMsg).slice(0, 400);
+    this.appendLog(record, {
+      kind: "error",
+      title: `Engine Error: ${safeMsg.slice(0, 100)}`,
+      isError: true,
+      payload: { message: safeMsg },
+    });
     if (existsSync(record.cwd)) {
       await this.qualityManager
         .runHooks("on_error", { cwd: record.cwd, errorMessage: safeMsg })

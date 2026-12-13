@@ -167,6 +167,8 @@ export function SettingsModal() {
   const refreshHooks = useStore((s) => s.refreshHooks);
   const saveHook = useStore((s) => s.saveHook);
   const deleteHook = useStore((s) => s.deleteHook);
+  const notificationSettings = useStore((s) => s.notificationSettings);
+  const updateNotificationSettings = useStore((s) => s.updateNotificationSettings);
 
   const [rail, setRail] = useState<Rail>("router");
   const [draft, setDraft] = useState<AliasDraft>(draftFrom(routerStatus?.aliases));
@@ -1421,6 +1423,42 @@ export function SettingsModal() {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line bg-well p-3.5">
+                <div className="text-[12px] font-semibold text-ink">Notifikasi Desktop & Suara</div>
+                <p className="mt-0.5 text-[11px] text-ink3">
+                  Beri tahu saat tugas panjang selesai atau saat agent menunggu persetujuan izin.
+                </p>
+                <div className="mt-3 space-y-2 text-[12px]">
+                  <label className="flex cursor-pointer items-center justify-between gap-2 text-ink2">
+                    <span>Aktifkan notifikasi desktop</span>
+                    <input
+                      type="checkbox"
+                      checked={notificationSettings.enabled}
+                      onChange={(e) => updateNotificationSettings({ enabled: e.target.checked })}
+                      className="accent-primary"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-2 text-ink2">
+                    <span>Bunyikan chime lembut saat selesai / butuh izin</span>
+                    <input
+                      type="checkbox"
+                      checked={notificationSettings.soundEnabled}
+                      onChange={(e) => updateNotificationSettings({ soundEnabled: e.target.checked })}
+                      className="accent-primary"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-2 text-ink2">
+                    <span>Hanya kirim notifikasi saat jendela tidak aktif</span>
+                    <input
+                      type="checkbox"
+                      checked={notificationSettings.onlyWhenUnfocused}
+                      onChange={(e) => updateNotificationSettings({ onlyWhenUnfocused: e.target.checked })}
+                      className="accent-primary"
+                    />
+                  </label>
                 </div>
               </div>
             </div>

@@ -65,4 +65,5 @@ contextBridge.exposeInMainWorld("claudeGuiDesktop", {
   apiBaseUrl: () => cachedServerUrl ?? undefined,
   pickFolder: (defaultPath) => ipcRenderer.invoke("claude-gui:pick-folder", defaultPath),
   pickFiles: (defaultPath) => ipcRenderer.invoke("claude-gui:pick-files", defaultPath),
+  notify: (payload) => ipcRenderer.invoke("claude-gui:notify", payload),
 });
