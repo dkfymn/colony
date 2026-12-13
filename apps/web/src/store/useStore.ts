@@ -52,6 +52,10 @@ import type {
   SlashCommandItem,
   SpawnAgentResult,
   SubagentRole,
+  SwarmApprovalMode,
+  SwarmRunState,
+  SwarmTaskSpec,
+  SwarmWorkerActionInput,
   TransparentLogEntry,
   UiEvent,
   UiSession,
@@ -490,9 +494,29 @@ interface StoreState {
   skillIndex: SkillIndexResult | null;
   sessionSkillState: SessionSkillState | null;
 
+  /* Swarm (Parallel Agents + Live Board UI). */
+  swarms: SwarmRunState[];
+  activeSwarmId: string | null;
+  swarmBoardOpen: boolean;
+  swarmApprovalMode: SwarmApprovalMode;
+  swarmMaxConcurrency: number;
+  swarmLoading: boolean;
+
   setActiveSession(id: string): void;
   closeTab(sessionId: string): void;
   openNewTab(): void;
+  setSwarmBoardOpen(open: boolean): void;
+  setActiveSwarmId(swarmId: string | null): void;
+  setSwarmApprovalMode(mode: SwarmApprovalMode): void;
+  setSwarmMaxConcurrency(n: number): void;
+  refreshSwarms(sessionIdOverride?: string): Promise<void>;
+  startSwarm(goal: string, tasks?: SwarmTaskSpec[]): Promise<SwarmRunState | null>;
+  approveActiveSwarm(tasks?: SwarmTaskSpec[], maxConcurrency?: number): Promise<void>;
+  controlActiveSwarm(
+    action: "pause" | "resume" | "stop" | "undo" | "concurrency",
+    maxConcurrency?: number,
+  ): Promise<void>;
+  controlSwarmWorker(taskId: string, input: SwarmWorkerActionInput): Promise<void>;
   refreshAgents(cwdOverride?: string): Promise<void>;
   refreshUnifiedCommands(cwdOverride?: string): Promise<void>;
   spawnAgent(agent: string, task: string): Promise<SpawnAgentResult | null>;
@@ -694,6 +718,42 @@ function activeCwdOf(state: StoreState): string {
   return active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path || "";
 }
 
+const swarmSubscriptions = new Map<string, () => void>();
+
+function subscribeSwarmLive(swarmId: string): void {
+  if (swarmSubscriptions.has(swarmId)) return;
+  if (typeof client.subscribeSwarm !== "function") return;
+  const unsub = client.subscribeSwarm(swarmId, (nextState) => {
+    const prev = useStore.getState().swarms.find((x) => x.swarmId === nextState.swarmId);
+    useStore.setState((s) => {
+      const exists = s.swarms.some((x) => x.swarmId === nextState.swarmId);
+      return {
+        swarms: exists
+          ? s.swarms.map((x) => (x.swarmId === nextState.swarmId ? nextState : x))
+          : [nextState, ...s.swarms],
+      };
+    });
+    // Refresh Git Diff & Checkpoints & notifikasi saat Swarm selesai!
+    if (
+      prev &&
+      prev.status !== nextState.status &&
+      (nextState.status === "completed" || nextState.status === "failed")
+    ) {
+      const st = useStore.getState();
+      void st.refreshGitStatus(nextState.cwd);
+      void st.refreshCheckpoints(nextState.sessionId);
+      void st.refreshUsageSummary();
+      fireCompletionNotification({
+        kind: nextState.status === "completed" ? "done" : "attention",
+        title: nextState.status === "completed" ? "Swarm Selesai" : "Swarm Gagal",
+        body: nextState.finalSummary ?? nextState.goal,
+        settings: st.notificationSettings,
+      });
+    }
+  });
+  swarmSubscriptions.set(swarmId, unsub);
+}
+
 export const useStore = create<StoreState>()((set, get) => ({
   sessions: IS_MOCK_BOOT ? seedSessions() : [],
   activeSessionId: IS_MOCK_BOOT ? "s-auth" : "",
@@ -766,6 +826,148 @@ export const useStore = create<StoreState>()((set, get) => ({
   commandFeedback: null,
   skillIndex: null,
   sessionSkillState: null,
+
+  swarms: [],
+  activeSwarmId: null,
+  swarmBoardOpen: false,
+  swarmApprovalMode: "confirm",
+  swarmMaxConcurrency: 3,
+  swarmLoading: false,
+
+  setSwarmBoardOpen(open) {
+    set({ swarmBoardOpen: open });
+    if (open && resolveBackendMode() !== "mock") {
+      void get().refreshSwarms();
+      void get().refreshUsageSummary();
+    }
+  },
+
+  setActiveSwarmId(swarmId) {
+    set({ activeSwarmId: swarmId });
+    if (swarmId) subscribeSwarmLive(swarmId);
+  },
+
+  setSwarmApprovalMode(mode) {
+    set({ swarmApprovalMode: mode });
+  },
+
+  setSwarmMaxConcurrency(n) {
+    set({ swarmMaxConcurrency: Math.max(1, Math.min(8, Math.round(n))) });
+  },
+
+  async refreshSwarms(sessionIdOverride) {
+    if (typeof client.listSwarms !== "function") return;
+    try {
+      const res = await client.listSwarms(sessionIdOverride);
+      set((s) => ({
+        swarms: res.swarms,
+        activeSwarmId:
+          s.activeSwarmId && res.swarms.some((x) => x.swarmId === s.activeSwarmId)
+            ? s.activeSwarmId
+            : (res.swarms[0]?.swarmId ?? null),
+      }));
+      for (const sw of res.swarms) {
+        if (sw.status === "running" || sw.status === "paused" || sw.status === "integrating") {
+          subscribeSwarmLive(sw.swarmId);
+        }
+      }
+    } catch {
+      // abaikan
+    }
+  },
+
+  async startSwarm(goal, tasks) {
+    if (typeof client.startSwarm !== "function") {
+      set({ actionError: "Mode server nyata diperlukan untuk menjalankan Swarm." });
+      return null;
+    }
+    let sid = get().activeSessionId.trim();
+    if (!sid) {
+      const created = await get().newSession();
+      if (!created) return null;
+      sid = created;
+    }
+    set({ swarmLoading: true, swarmBoardOpen: true, actionError: null });
+    try {
+      const state = await client.startSwarm({
+        sessionId: sid,
+        goal: goal.trim(),
+        approvalMode: get().swarmApprovalMode,
+        maxConcurrency: get().swarmMaxConcurrency,
+        ...(tasks && tasks.length > 0 ? { tasks } : {}),
+      });
+      set((s) => ({
+        swarmLoading: false,
+        activeSwarmId: state.swarmId,
+        swarmBoardOpen: true,
+        swarms: [state, ...s.swarms.filter((x) => x.swarmId !== state.swarmId)],
+      }));
+      subscribeSwarmLive(state.swarmId);
+      return state;
+    } catch (err) {
+      set({
+        swarmLoading: false,
+        actionError: err instanceof Error ? err.message : "Gagal memulai Swarm",
+      });
+      return null;
+    }
+  },
+
+  async approveActiveSwarm(tasks, maxConcurrency) {
+    if (typeof client.approveSwarm !== "function") return;
+    const id = get().activeSwarmId;
+    if (!id) return;
+    try {
+      const next = await client.approveSwarm(id, {
+        ...(tasks && tasks.length > 0 ? { tasks } : {}),
+        ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+      });
+      set((s) => ({
+        swarms: s.swarms.map((x) => (x.swarmId === id ? next : x)),
+      }));
+      subscribeSwarmLive(id);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyetujui Swarm" });
+    }
+  },
+
+  async controlActiveSwarm(action, maxConcurrency) {
+    if (typeof client.controlSwarm !== "function") return;
+    const id = get().activeSwarmId;
+    if (!id) return;
+    try {
+      const next = await client.controlSwarm(id, {
+        action,
+        ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+      });
+      set((s) => ({
+        swarms: s.swarms.map((x) => (x.swarmId === id ? next : x)),
+        ...(action === "undo"
+          ? { lastRestoreNotice: "Perubahan Swarm dibatalkan — workspace dipulihkan ke checkpoint." }
+          : {}),
+      }));
+      if (action === "undo" || action === "stop") {
+        void get().refreshGitStatus(next.cwd);
+        void get().refreshCheckpoints(next.sessionId);
+      }
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : `Aksi swarm "${action}" gagal` });
+    }
+  },
+
+  async controlSwarmWorker(taskId, input) {
+    if (typeof client.controlSwarmWorker !== "function") return;
+    const id = get().activeSwarmId;
+    if (!id) return;
+    try {
+      const next = await client.controlSwarmWorker(id, taskId, input);
+      set((s) => ({
+        swarms: s.swarms.map((x) => (x.swarmId === id ? next : x)),
+      }));
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Kontrol worker gagal" });
+    }
+  },
 
   setActiveSession(id) {
     set((s) => ({
@@ -2277,11 +2479,7 @@ export const useStore = create<StoreState>()((set, get) => ({
             }
             outgoingText = args;
           } else if (cmd === "swarm") {
-            // Tahap 1: delegasikan perencanaan dekomposisi ke planner subagent sambil memberi info
-            await get().spawnAgent(
-              "planner",
-              `Decompose this goal into independent parallel subtasks with target files and dependencies:\n\n${args}`,
-            );
+            await get().startSwarm(args);
             return;
           } else {
             return;

@@ -38,6 +38,7 @@ import {
   listMemoriesResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
+  listSwarmsResultSchema,
   listTransparentLogsResultSchema,
   listUnifiedCommandsResultSchema,
   listWorkspacesResultSchema,
@@ -60,6 +61,7 @@ import {
   skillIndexResultSchema,
   spawnAgentResultSchema,
   startSessionResultSchema,
+  swarmRunStateSchema,
   terminalCreateResultSchema,
   terminalEventSchema,
   updateRouterAliasesResultSchema,
@@ -67,6 +69,7 @@ import {
   verifyRunResultSchema,
   workspaceFolderSchema,
   type ActiveSkillSelection,
+  type ApproveSwarmInput,
   type BackendClient,
   type ClaudeConfigSummary,
   type CompactSessionResult,
@@ -89,6 +92,7 @@ import {
   type ListMemoriesResult,
   type ListModelsResult,
   type ListSessionsResult,
+  type ListSwarmsResult,
   type ListTransparentLogsResult,
   type ListUnifiedCommandsResult,
   type ListWorkspacesResult,
@@ -129,7 +133,10 @@ import {
   type SpawnAgentResult,
   type StartSessionInput,
   type StartSessionResult,
+  type StartSwarmInput,
   type SubscribeEventsOptions,
+  type SwarmRunState,
+  type SwarmWorkerActionInput,
   type TerminalCreateResult,
   type UsageLimits,
   type UsageSummary,
@@ -1015,6 +1022,113 @@ export class HttpBackendClient implements BackendClient {
       { method: "POST", body: input },
       (v) => sessionSkillStateSchema.parse(v),
     );
+  }
+
+  async startSwarm(input: StartSwarmInput): Promise<SwarmRunState> {
+    return this.requestJson("/v1/swarms", { method: "POST", body: input }, (v) =>
+      swarmRunStateSchema.parse(v),
+    );
+  }
+
+  async listSwarms(sessionId?: string): Promise<ListSwarmsResult> {
+    const suffix = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson(`/v1/swarms${suffix}`, { method: "GET" }, (v) =>
+      listSwarmsResultSchema.parse(v),
+    );
+  }
+
+  async getSwarm(swarmId: string): Promise<SwarmRunState> {
+    return this.requestJson(
+      `/v1/swarms/${encodeURIComponent(swarmId)}`,
+      { method: "GET" },
+      (v) => swarmRunStateSchema.parse(v),
+    );
+  }
+
+  async approveSwarm(swarmId: string, input?: ApproveSwarmInput): Promise<SwarmRunState> {
+    return this.requestJson(
+      `/v1/swarms/${encodeURIComponent(swarmId)}/approve`,
+      { method: "POST", body: input ?? {} },
+      (v) => swarmRunStateSchema.parse(v),
+    );
+  }
+
+  async controlSwarm(
+    swarmId: string,
+    input: { action: "pause" | "resume" | "stop" | "undo" | "concurrency"; maxConcurrency?: number },
+  ): Promise<SwarmRunState> {
+    return this.requestJson(
+      `/v1/swarms/${encodeURIComponent(swarmId)}/control`,
+      { method: "POST", body: input },
+      (v) => swarmRunStateSchema.parse(v),
+    );
+  }
+
+  async controlSwarmWorker(
+    swarmId: string,
+    taskId: string,
+    input: SwarmWorkerActionInput,
+  ): Promise<SwarmRunState> {
+    return this.requestJson(
+      `/v1/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(taskId)}/control`,
+      { method: "POST", body: input },
+      (v) => swarmRunStateSchema.parse(v),
+    );
+  }
+
+  subscribeSwarm(swarmId: string, onState: (state: SwarmRunState) => void): Unsubscribe {
+    if (this.resolveToken() === undefined) return () => undefined;
+    const controller = new AbortController();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await this.doFetch(
+          `${this.baseUrl}/v1/swarms/${encodeURIComponent(swarmId)}/events`,
+          {
+            method: "GET",
+            headers: this.headers(false),
+            signal: controller.signal,
+          },
+        );
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || cancelled) break;
+          if (value) {
+            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+            let idx = buffer.indexOf("\n\n");
+            while (idx >= 0) {
+              const frame = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 2);
+              const data = frame
+                .split("\n")
+                .filter((l) => l.startsWith("data:"))
+                .map((l) => l.slice(5).trimStart())
+                .join("\n")
+                .trim();
+              if (data) {
+                try {
+                  const parsed = swarmRunStateSchema.safeParse(JSON.parse(data));
+                  if (parsed.success) onState(parsed.data);
+                } catch {
+                  // abaikan frame rusak
+                }
+              }
+              idx = buffer.indexOf("\n\n");
+            }
+          }
+        }
+      } catch {
+        // stream ditutup
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }
 
   subscribeEvents(

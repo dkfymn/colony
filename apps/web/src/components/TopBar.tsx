@@ -37,6 +37,11 @@ export function TopBar() {
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
   const sideChatOpen = useStore((s) => s.sideChatOpen);
   const setSideChatOpen = useStore((s) => s.setSideChatOpen);
+  const swarmBoardOpen = useStore((s) => s.swarmBoardOpen);
+  const setSwarmBoardOpen = useStore((s) => s.setSwarmBoardOpen);
+  const activeSwarmRunning = useStore((s) =>
+    s.swarms.some((sw) => sw.status === "running" || sw.status === "integrating"),
+  );
   const activeSession = useStore((s) =>
     s.sessions.find((x) => x.sessionId === s.activeSessionId),
   );
@@ -99,6 +104,25 @@ export function TopBar() {
       <div className="flex-1" />
 
       {/* Zona kanan */}
+      <button
+        type="button"
+        onClick={() => setSwarmBoardOpen(!swarmBoardOpen)}
+        title="Buka Swarm Board (agent paralel)"
+        aria-pressed={swarmBoardOpen}
+        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12px] transition-colors ${
+          swarmBoardOpen
+            ? "border-primary-border bg-primary-subtle font-medium text-primary"
+            : "border-line bg-elev text-ink2 hover:text-ink"
+        }`}
+      >
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            activeSwarmRunning ? "bg-primary animate-pulse" : "bg-ink3/60"
+          }`}
+        />
+        <span>Swarm</span>
+      </button>
+
       <button
         type="button"
         onClick={cycleDensity}

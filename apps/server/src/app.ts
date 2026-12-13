@@ -38,6 +38,7 @@ import {
 } from "./workspace-service.js";
 import {
   activeSkillSelectionSchema,
+  approveSwarmInputSchema,
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
@@ -56,6 +57,7 @@ import {
   listMemoriesResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
+  listSwarmsResultSchema,
   listTransparentLogsResultSchema,
   listUnifiedCommandsResultSchema,
   listWorkspacesResultSchema,
@@ -92,7 +94,10 @@ import {
   spawnAgentInputSchema,
   spawnAgentResultSchema,
   startSessionInputSchema,
+  startSwarmInputSchema,
   stopSessionInputSchema,
+  swarmRunStateSchema,
+  swarmWorkerActionInputSchema,
   terminalCreateResultSchema,
   updateRouterAliasesInputSchema,
   updateRouterAliasesResultSchema,
@@ -1051,6 +1056,127 @@ export function createApp(deps: AppDeps): Hono {
     }
     const state = await deps.sessions.overrideSessionSkill(sessionId, parsed.data);
     return c.json(sessionSkillStateSchema.parse(state));
+  });
+
+  /* ---- Intelligence Tahap 3: Swarm (Parallel Agents + Live Board) ---- */
+
+  app.post("/v1/swarms", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = startSwarmInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body startSwarm tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const cwd = deps.sessions.getSessionCwd(parsed.data.sessionId);
+    const state = await deps.sessions.swarms.startSwarm(cwd, parsed.data);
+    return c.json(swarmRunStateSchema.parse(state), 201);
+  });
+
+  app.get("/v1/swarms", (c) => {
+    const sessionId = c.req.query("sessionId") ?? undefined;
+    const swarms = deps.sessions.swarms.listSwarms(sessionId);
+    return c.json(listSwarmsResultSchema.parse({ swarms }));
+  });
+
+  app.get("/v1/swarms/:id", (c) => {
+    const swarmId = c.req.param("id");
+    const state = deps.sessions.swarms.getSwarm(swarmId);
+    return c.json(swarmRunStateSchema.parse(state));
+  });
+
+  app.post("/v1/swarms/:id/approve", async (c) => {
+    const swarmId = c.req.param("id");
+    const bodyText = await c.req.text().catch(() => "");
+    let body: unknown = {};
+    if (bodyText.trim() !== "") {
+      try {
+        body = JSON.parse(bodyText);
+      } catch {
+        throw validationError("Body approveSwarm bukan JSON valid");
+      }
+    }
+    const parsed = approveSwarmInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body approveSwarm tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const state = await deps.sessions.swarms.approveSwarm(swarmId, parsed.data);
+    return c.json(swarmRunStateSchema.parse(state));
+  });
+
+  app.post("/v1/swarms/:id/control", async (c) => {
+    const swarmId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        action: z.enum(["pause", "resume", "stop", "undo", "concurrency"]),
+        maxConcurrency: z.number().int().min(1).max(8).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body controlSwarm tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const state = await deps.sessions.swarms.controlSwarm(swarmId, {
+      action: parsed.data.action,
+      ...(parsed.data.maxConcurrency !== undefined ? { maxConcurrency: parsed.data.maxConcurrency } : {}),
+    });
+    return c.json(swarmRunStateSchema.parse(state));
+  });
+
+  app.post("/v1/swarms/:id/workers/:taskId/control", async (c) => {
+    const swarmId = c.req.param("id");
+    const taskId = c.req.param("taskId");
+    const body = await readJsonBody(c);
+    const parsed = swarmWorkerActionInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body controlSwarmWorker tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const state = await deps.sessions.swarms.controlWorker(swarmId, taskId, parsed.data);
+    return c.json(swarmRunStateSchema.parse(state));
+  });
+
+  app.get("/v1/swarms/:id/events", (c) => {
+    const swarmId = c.req.param("id");
+    deps.sessions.swarms.getSwarm(swarmId); // 404 JSON bila tidak ada
+
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (st: unknown) => {
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(st)}\n\n`));
+          } catch {
+            // abaikan
+          }
+        };
+        unsubscribe = deps.sessions.swarms.subscribe(swarmId, send);
+        try {
+          controller.enqueue(encoder.encode(`: connected\n\n`));
+        } catch {
+          // abaikan
+        }
+        heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(`: ping\n\n`));
+          } catch {
+            if (heartbeat !== undefined) clearInterval(heartbeat);
+          }
+        }, 15_000);
+      },
+      cancel() {
+        if (heartbeat !== undefined) clearInterval(heartbeat);
+        if (unsubscribe !== undefined) unsubscribe();
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      },
+    });
   });
 
   app.get("/v1/sessions/:id/history", async (c) => {

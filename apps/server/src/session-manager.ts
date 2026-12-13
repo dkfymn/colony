@@ -47,6 +47,7 @@ import {
   SkillFeedbackStore,
   type SmallModelSkillRanker,
 } from "./skill-selector.js";
+import { SwarmManager } from "./swarm-manager.js";
 import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
@@ -189,6 +190,7 @@ export interface SessionManagerDeps {
   skillFeedback?: SkillFeedbackStore;
   smallModelSkillRanker?: SmallModelSkillRanker;
   globalSkillDirs?: string[];
+  swarmBackoffBaseMs?: number;
 }
 
 const defaultEngineFactory = (
@@ -256,6 +258,7 @@ export class SessionManager {
   readonly modelRouter: ModelRouter;
   readonly qualityManager: QualityManager;
   readonly skillFeedback: SkillFeedbackStore;
+  readonly swarms: SwarmManager;
   private readonly smallModelSkillRanker?: SmallModelSkillRanker;
   private readonly globalSkillDirs?: string[];
 
@@ -278,6 +281,16 @@ export class SessionManager {
     this.modelRouter = deps.modelRouter ?? new ModelRouter(this.usageTracker);
     this.qualityManager = deps.qualityManager ?? new QualityManager();
     this.skillFeedback = deps.skillFeedback ?? new SkillFeedbackStore();
+    this.swarms = new SwarmManager({
+      config: this.config,
+      createEngine: this.createEngine,
+      checkpoints: this.checkpoints,
+      safetyPolicies: this.safetyPolicies,
+      usageTracker: this.usageTracker,
+      modelRouter: this.modelRouter,
+      qualityManager: this.qualityManager,
+      ...(deps.swarmBackoffBaseMs !== undefined ? { backoffBaseMs: deps.swarmBackoffBaseMs } : {}),
+    });
     if (deps.smallModelSkillRanker !== undefined) {
       this.smallModelSkillRanker = deps.smallModelSkillRanker;
     }
@@ -1564,6 +1577,7 @@ export class SessionManager {
     for (const toolUseID of [...record.pending.keys()]) {
       this.settlePermission(record, toolUseID, deny, true);
     }
+    this.swarms.stopSwarmsForSession(sessionId);
     this.qualityManager.killActiveProcesses(record.cwd);
     try {
       record.engine.stop();

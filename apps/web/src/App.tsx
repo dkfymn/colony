@@ -24,6 +24,7 @@ import { Inspector } from "./components/Inspector";
 import { SessionTabBar } from "./components/SessionTabBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
+import { SwarmBoard } from "./components/SwarmBoard";
 import { Timeline } from "./components/Timeline";
 import { TopBar } from "./components/TopBar";
 import { Welcome } from "./components/Welcome";
@@ -437,6 +438,14 @@ function CommandPalette() {
         run: () => s.setInspectorTab("logs"),
       },
       {
+        id: "act-swarm-board",
+        group: "Actions",
+        label: "Toggle Swarm Board (Parallel Agents)",
+        hint: "Swarm",
+        icon: GitBranch,
+        run: () => s.setSwarmBoardOpen(!s.swarmBoardOpen),
+      },
+      {
         id: "act-compact",
         group: "Actions",
         label: "Compact Session Context",
@@ -649,6 +658,7 @@ export default function App() {
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const settingsOpen = useStore((s) => s.settingsOpen);
   const sideChatOpen = useStore((s) => s.sideChatOpen);
+  const swarmBoardOpen = useStore((s) => s.swarmBoardOpen);
   const commandPaletteOpen = useStore((s) => s.commandPaletteOpen);
   const setSidebarOpen = useStore((s) => s.setSidebarOpen);
   const setInspectorOpen = useStore((s) => s.setInspectorOpen);
@@ -759,7 +769,9 @@ export default function App() {
         {/* Center */}
         <main className="flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
           <SessionTabBar />
-          {timelineLength === 0 ? (
+          {swarmBoardOpen ? (
+            <SwarmBoard />
+          ) : timelineLength === 0 ? (
             <Welcome />
           ) : (
             <>

@@ -61,6 +61,13 @@ import {
   type ResolveReferenceResult,
 } from "./productivity.js";
 import type {
+  ApproveSwarmInput,
+  ListSwarmsResult,
+  StartSwarmInput,
+  SwarmRunState,
+  SwarmWorkerActionInput,
+} from "./swarm.js";
+import type {
   ActiveSkillSelection,
   ListAgentsResult,
   ListUnifiedCommandsResult,
@@ -442,4 +449,19 @@ export interface BackendClient {
   selectSkillsForPrompt?(input: SelectSkillsInput): Promise<ActiveSkillSelection>;
   getSessionSkillState?(sessionId: string): Promise<SessionSkillState>;
   overrideSessionSkill?(sessionId: string, input: SkillOverrideInput): Promise<SessionSkillState>;
+  /** Swarm (parallel agents + live board UI). */
+  startSwarm?(input: StartSwarmInput): Promise<SwarmRunState>;
+  listSwarms?(sessionId?: string): Promise<ListSwarmsResult>;
+  getSwarm?(swarmId: string): Promise<SwarmRunState>;
+  approveSwarm?(swarmId: string, input?: ApproveSwarmInput): Promise<SwarmRunState>;
+  controlSwarm?(
+    swarmId: string,
+    input: { action: "pause" | "resume" | "stop" | "undo" | "concurrency"; maxConcurrency?: number },
+  ): Promise<SwarmRunState>;
+  controlSwarmWorker?(
+    swarmId: string,
+    taskId: string,
+    input: SwarmWorkerActionInput,
+  ): Promise<SwarmRunState>;
+  subscribeSwarm?(swarmId: string, onState: (state: SwarmRunState) => void): Unsubscribe;
 }
