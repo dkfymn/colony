@@ -21,6 +21,7 @@
  */
 import {
   activeSkillSelectionSchema,
+  autoLearnStateSchema,
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
@@ -70,6 +71,7 @@ import {
   workspaceFolderSchema,
   type ActiveSkillSelection,
   type ApproveSwarmInput,
+  type AutoLearnState,
   type BackendClient,
   type ClaudeConfigSummary,
   type CompactSessionResult,
@@ -109,6 +111,8 @@ import {
   type ResolveSlashCommandResult,
   type RespondPermissionInput,
   type RestoreCheckpointResult,
+  type ReviewLearningInput,
+  type ReviewSkillPatchInput,
   type RewindSessionInput,
   type RewindSessionResult,
   type RouterStatus,
@@ -138,6 +142,8 @@ import {
   type SwarmRunState,
   type SwarmWorkerActionInput,
   type TerminalCreateResult,
+  type TriggerReflectionInput,
+  type UpdateLearningSettingsInput,
   type UsageLimits,
   type UsageSummary,
   type VerifyRunResult,
@@ -1129,6 +1135,49 @@ export class HttpBackendClient implements BackendClient {
       cancelled = true;
       controller.abort();
     };
+  }
+
+  async getAutoLearnState(cwd?: string): Promise<AutoLearnState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/learn${q}`, { method: "GET" }, (v) => autoLearnStateSchema.parse(v));
+  }
+
+  async updateAutoLearnSettings(input: UpdateLearningSettingsInput, cwd?: string): Promise<AutoLearnState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/learn/settings${q}`, { method: "PUT", body: input }, (v) =>
+      autoLearnStateSchema.parse(v),
+    );
+  }
+
+  async triggerReflection(
+    input: TriggerReflectionInput,
+  ): Promise<{ scheduled: boolean; state: AutoLearnState }> {
+    return this.requestJson("/v1/learn/reflect", { method: "POST", body: input }, (v) => ({
+      scheduled: isRecord(v) && v.scheduled === true,
+      state: autoLearnStateSchema.parse(isRecord(v) ? v.state : v),
+    }));
+  }
+
+  async reviewLearning(id: string, input: ReviewLearningInput, cwd?: string): Promise<AutoLearnState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(
+      `/v1/learn/${encodeURIComponent(id)}/review${q}`,
+      { method: "POST", body: input },
+      (v) => autoLearnStateSchema.parse(v),
+    );
+  }
+
+  async reviewSkillPatch(
+    patchId: string,
+    input: ReviewSkillPatchInput,
+    cwd?: string,
+  ): Promise<AutoLearnState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(
+      `/v1/learn/patches/${encodeURIComponent(patchId)}/review${q}`,
+      { method: "POST", body: input },
+      (v) => autoLearnStateSchema.parse(v),
+    );
   }
 
   subscribeEvents(

@@ -119,6 +119,7 @@ async function listSubdirFiles(dirPath: string, subdir: "scripts" | "references"
 export interface BuildSkillIndexOptions {
   maxIndexTokens?: number;
   globalSkillDirs?: string[];
+  includeDrafts?: boolean;
 }
 
 /**
@@ -138,14 +139,16 @@ export async function buildSkillIndex(
   const indexBudgetTokens = options.maxIndexTokens ?? DEFAULT_MAX_SKILL_INDEX_TOKENS;
   const home = resolve(homedir());
 
-  const sources: Array<{ dir: string; scope: "project" | "global" }> = [
+  const sources: Array<{ dir: string; scope: "project" | "global"; isLearned?: boolean }> = [
     ...(options.globalSkillDirs
       ? options.globalSkillDirs.map((dir) => ({ dir, scope: "global" as const }))
       : [
           { dir: join(home, ".agent", "skills"), scope: "global" as const },
+          { dir: join(home, ".agent", "skills-learned"), scope: "global" as const, isLearned: true },
           { dir: join(home, ".claude", "skills"), scope: "global" as const },
         ]),
     { dir: join(resolvedCwd, ".agent", "skills"), scope: "project" as const },
+    { dir: join(resolvedCwd, ".agent", "skills-learned"), scope: "project" as const, isLearned: true },
     { dir: join(resolvedCwd, ".claude", "skills"), scope: "project" as const },
   ];
 
@@ -162,6 +165,10 @@ export async function buildSkillIndex(
       const raw = await readFile(skillFile, "utf8").catch(() => "");
       if (!raw.trim()) continue;
       const { meta, body } = parseMarkdownFrontmatter(raw);
+      const learnedStatus = asStr(meta["status"])?.toLowerCase();
+      if (src.isLearned && learnedStatus === "draft" && !options.includeDrafts) {
+        continue;
+      }
       const name = asStr(meta["name"]) ?? e.name;
       const description =
         asStr(meta["description"]) ??

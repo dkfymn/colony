@@ -48,6 +48,11 @@ import {
   type SmallModelSkillRanker,
 } from "./skill-selector.js";
 import { SwarmManager } from "./swarm-manager.js";
+import {
+  AutoLearnManager,
+  isUserCorrectionMessage,
+  type ReflectionModelCaller,
+} from "./auto-learn-manager.js";
 import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
@@ -161,6 +166,7 @@ export interface SessionRecord {
   activeSkillSelection: ActiveSkillSelection | null;
   forcedSkill: string | null;
   rejectedSkills: Set<string>;
+  turnToolSequence: string[];
 }
 
 export type EngineFactory = (
@@ -191,6 +197,10 @@ export interface SessionManagerDeps {
   smallModelSkillRanker?: SmallModelSkillRanker;
   globalSkillDirs?: string[];
   swarmBackoffBaseMs?: number;
+  autoLearn?: AutoLearnManager;
+  autoLearnBaseDir?: string;
+  reflectionModelCaller?: ReflectionModelCaller;
+  autoLearnNow?: () => Date;
 }
 
 const defaultEngineFactory = (
@@ -259,6 +269,7 @@ export class SessionManager {
   readonly qualityManager: QualityManager;
   readonly skillFeedback: SkillFeedbackStore;
   readonly swarms: SwarmManager;
+  readonly autoLearn: AutoLearnManager;
   private readonly smallModelSkillRanker?: SmallModelSkillRanker;
   private readonly globalSkillDirs?: string[];
 
@@ -291,6 +302,22 @@ export class SessionManager {
       qualityManager: this.qualityManager,
       ...(deps.swarmBackoffBaseMs !== undefined ? { backoffBaseMs: deps.swarmBackoffBaseMs } : {}),
     });
+    // Saat test menyuntikkan mock createEngine tanpa reflectionModelCaller/autoLearn,
+    // jangan membajak mock engine milik sesi utama untuk refleksi background.
+    const effectiveReflectionCaller: ReflectionModelCaller | undefined =
+      deps.reflectionModelCaller ?? (deps.createEngine ? async () => [] : undefined);
+    this.autoLearn =
+      deps.autoLearn ??
+      new AutoLearnManager({
+        ...(deps.autoLearnBaseDir !== undefined ? { baseDir: deps.autoLearnBaseDir } : {}),
+        createEngine: this.createEngine,
+        qualityManager: this.qualityManager,
+        modelRouter: this.modelRouter,
+        ...(effectiveReflectionCaller !== undefined
+          ? { reflectionModelCaller: effectiveReflectionCaller }
+          : {}),
+        ...(deps.autoLearnNow !== undefined ? { now: deps.autoLearnNow } : {}),
+      });
     if (deps.smallModelSkillRanker !== undefined) {
       this.smallModelSkillRanker = deps.smallModelSkillRanker;
     }
@@ -476,6 +503,7 @@ export class SessionManager {
         this.qualityManager.buildContextFilesPromptBlock(cwd).catch(() => ""),
         this.qualityManager.buildMemoryPromptBlock(cwd).catch(() => ""),
         this.modelRouter.getConfig(),
+        this.autoLearn.markActiveLearningsUsed(cwd).catch(() => 0),
       ]);
       if (ctxBlock) promptParts.push(ctxBlock);
       if (memBlock) promptParts.push(memBlock);
@@ -534,6 +562,7 @@ export class SessionManager {
       activeSkillSelection: null,
       forcedSkill: null,
       rejectedSkills: new Set<string>(),
+      turnToolSequence: [],
     };
 
     const engine = this.spawnEngineForRecord(record);
@@ -625,6 +654,25 @@ export class SessionManager {
     }
 
     const safeText = redactSecrets(text);
+    const previousActiveSkill = record.activeSkillSelection?.skillName ?? undefined;
+    record.turnToolSequence = [];
+
+    // Trigger Auto-Learn bila user mengoreksi agent pada turn lanjutan (non-blocking)
+    if (record.turnCount > 0 && isUserCorrectionMessage(safeText) && existsSync(record.cwd)) {
+      this.autoLearn.scheduleReflection({
+        sessionId,
+        cwd: record.cwd,
+        trigger: "user_correction",
+        userCorrection: safeText,
+        ...(record.lastTurnPrompt ? { summary: `Prior request: ${record.lastTurnPrompt}` } : {}),
+        ...(record.activeCheckpointId ? { checkpointId: record.activeCheckpointId } : {}),
+        ...(previousActiveSkill ? { activeSkillName: previousActiveSkill } : {}),
+        onLog: (title, payload) => {
+          this.appendLog(record, { kind: "hook", title, payload });
+        },
+      });
+    }
+
     const parts: string[] = [];
 
     // Auto Skill Selection (progressive disclosure): explicit /skill:<name> selalu menang
@@ -1469,6 +1517,18 @@ export class SessionManager {
           selectedSkill: null,
           taskQuery,
         });
+        if (existsSync(record.cwd)) {
+          this.autoLearn.scheduleReflection({
+            sessionId,
+            cwd: record.cwd,
+            trigger: "skill_rejected",
+            userCorrection: `User rejected skill "${target}" for task: ${taskQuery.slice(0, 180)}`,
+            activeSkillName: target,
+            onLog: (title, payload) => {
+              this.appendLog(record, { kind: "hook", title, payload });
+            },
+          });
+        }
       }
       record.activeSkillSelection = record.activeSkillSelection
         ? {
@@ -1899,6 +1959,15 @@ export class SessionManager {
             record.turnEditedFiles.add(inp["file_path"]);
             lastDigest?.files.push(inp["file_path"]);
           }
+          if (record.turnToolSequence.length < 10) {
+            const targetHint =
+              typeof inp["file_path"] === "string"
+                ? inp["file_path"].split("/").slice(-2).join("/")
+                : typeof inp["command"] === "string"
+                  ? inp["command"].trim().split(/\s+/).slice(0, 3).join(" ")
+                  : "";
+            record.turnToolSequence.push(targetHint ? `${block.name}:${targetHint}` : block.name);
+          }
         }
       }
     }
@@ -2089,10 +2158,55 @@ export class SessionManager {
               tool_use_id: `verify-fail-${Date.now()}`,
               message: `Verifikasi proyek GAGAL setelah ${verifyCfg.maxRetries} percobaan perbaikan:\n${failedSummary.slice(0, 500)}`,
             });
+            // Auto-Learn trigger: post-mortem setelah gagal melewati batas retry
+            this.autoLearn.scheduleReflection({
+              sessionId: record.sessionId,
+              cwd: record.cwd,
+              trigger: "post_mortem",
+              failedReason: failedSummary.slice(0, 400),
+              ...(record.lastTurnPrompt ? { summary: record.lastTurnPrompt } : {}),
+              ...(record.activeCheckpointId ? { checkpointId: record.activeCheckpointId } : {}),
+              onLog: (title, payload) => {
+                this.appendLog(record, { kind: "hook", title, payload });
+              },
+            });
           } else {
             record.verifyRetryCount = 0;
+            // Auto-Learn trigger: refleksi background setelah tugas selesai & verifikasi LULUS!
+            const activeSkill = record.activeSkillSelection?.skillName ?? undefined;
+            if (activeSkill) {
+              void this.autoLearn
+                .recordLearnedSkillUsage(activeSkill, record.cwd, true)
+                .catch(() => undefined);
+            }
+            this.autoLearn.scheduleReflection({
+              sessionId: record.sessionId,
+              cwd: record.cwd,
+              trigger: "verified_task",
+              summary: [
+                record.lastTurnPrompt ? `Task: ${record.lastTurnPrompt}` : "",
+                verifyRes.checks.length > 0
+                  ? `Verified checks passed: ${verifyRes.checks.map((c) => c.command).join(", ")}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" | "),
+              verifiedCommands: verifyRes.checks.map((c) => c.command),
+              ...(record.activeCheckpointId ? { checkpointId: record.activeCheckpointId } : {}),
+              ...(activeSkill ? { activeSkillName: activeSkill } : {}),
+              onLog: (title, payload) => {
+                this.appendLog(record, { kind: "hook", title, payload });
+              },
+            });
           }
         }
+      }
+
+      // Auto-Learn trigger: deteksi multi-step workflow berulang (>= 2x) -> kandidat skill baru
+      if (!event.is_error && record.turnToolSequence.length >= 2 && existsSync(record.cwd)) {
+        void this.autoLearn
+          .recordWorkflowExecution(record.cwd, record.turnToolSequence, record.sessionId)
+          .catch(() => undefined);
       }
 
       if (record.pending.size === 0 && record.status !== "stopped") {
@@ -2247,6 +2361,22 @@ export class SessionManager {
       record.status = fromStop ? "stopped" : "running";
     }
     record.lastActivityAt = this.now();
+  }
+
+  recordDiffRejected(cwd: string, filePath: string): void {
+    const resolvedCwd = resolve(cwd);
+    const matching = [...this.sessions.values()]
+      .filter((r) => resolve(r.cwd) === resolvedCwd)
+      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+    const activeSkill = matching?.activeSkillSelection?.skillName ?? undefined;
+    this.autoLearn.scheduleReflection({
+      cwd: resolvedCwd,
+      trigger: "diff_rejected",
+      userCorrection: `User rejected a diff hunk in file ${filePath}. Avoid that edit style in ${filePath}.`,
+      ...(matching ? { sessionId: matching.sessionId } : {}),
+      ...(matching?.activeCheckpointId ? { checkpointId: matching.activeCheckpointId } : {}),
+      ...(activeSkill ? { activeSkillName: activeSkill } : {}),
+    });
   }
 }
 

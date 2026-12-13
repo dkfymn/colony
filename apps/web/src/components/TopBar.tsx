@@ -42,6 +42,9 @@ export function TopBar() {
   const activeSwarmRunning = useStore((s) =>
     s.swarms.some((sw) => sw.status === "running" || sw.status === "integrating"),
   );
+  const learnPendingCount = useStore(
+    (s) => (s.autoLearnState?.pending.length ?? 0) + (s.autoLearnState?.skillPatches.length ?? 0),
+  );
   const activeSession = useStore((s) =>
     s.sessions.find((x) => x.sessionId === s.activeSessionId),
   );
@@ -184,11 +187,21 @@ export function TopBar() {
       <button
         type="button"
         onClick={() => setSettingsOpen(true)}
-        title="Settings (Ctrl+,)"
+        title={
+          learnPendingCount > 0
+            ? `Settings (Ctrl+,) · ${learnPendingCount} pembelajaran menunggu tinjauan`
+            : "Settings (Ctrl+,)"
+        }
         aria-label="Settings"
-        className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+        className="relative grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
       >
         <Settings size={15} strokeWidth={1.5} />
+        {learnPendingCount > 0 && (
+          <span
+            aria-hidden="true"
+            className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary"
+          />
+        )}
       </button>
     </header>
   );

@@ -13,6 +13,7 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
   Terminal,
@@ -444,6 +445,14 @@ function CommandPalette() {
         hint: "Swarm",
         icon: GitBranch,
         run: () => s.setSwarmBoardOpen(!s.swarmBoardOpen),
+      },
+      {
+        id: "act-auto-learn",
+        group: "Actions",
+        label: "Open Auto-Learn Review Queue (/learn)",
+        hint: "Learn",
+        icon: Sparkles,
+        run: () => s.openSettingsRail("learn"),
       },
       {
         id: "act-compact",

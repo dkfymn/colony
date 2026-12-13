@@ -39,6 +39,7 @@ import {
 import {
   activeSkillSelectionSchema,
   approveSwarmInputSchema,
+  autoLearnStateSchema,
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
@@ -74,6 +75,8 @@ import {
   resolveSlashCommandResultSchema,
   respondPermissionInputSchema,
   restoreCheckpointResultSchema,
+  reviewLearningInputSchema,
+  reviewSkillPatchInputSchema,
   rewindModeSchema,
   rewindSessionResultSchema,
   routerStatusSchema,
@@ -99,6 +102,8 @@ import {
   swarmRunStateSchema,
   swarmWorkerActionInputSchema,
   terminalCreateResultSchema,
+  triggerReflectionInputSchema,
+  updateLearningSettingsInputSchema,
   updateRouterAliasesInputSchema,
   updateRouterAliasesResultSchema,
   usageLimitsSchema,
@@ -921,6 +926,9 @@ export function createApp(deps: AppDeps): Hono {
       throw validationError("Body git hunk tidak valid", formatZodIssues(parsed.error.issues));
     }
     const res = await applyGitHunkAction(deps.config, parsed.data);
+    if (res.ok && parsed.data.action === "reject") {
+      deps.sessions.recordDiffRejected(parsed.data.cwd, parsed.data.path);
+    }
     return c.json(gitHunkActionResultSchema.parse(res));
   });
 
@@ -1177,6 +1185,70 @@ export function createApp(deps: AppDeps): Hono {
         connection: "keep-alive",
       },
     });
+  });
+
+  /* ---- Intelligence Tahap 4: Auto-Learn (Refleksi Background, Review Queue, Decay & Skill Patches) ---- */
+
+  app.get("/v1/learn", async (c) => {
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.autoLearn.getState(cwd);
+    return c.json(autoLearnStateSchema.parse(state));
+  });
+
+  app.put("/v1/learn/settings", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = updateLearningSettingsInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Pengaturan Auto-Learn tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.autoLearn.updateSettings(parsed.data, cwd);
+    return c.json(autoLearnStateSchema.parse(state));
+  });
+
+  app.post("/v1/learn/reflect", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = triggerReflectionInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body refleksi tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const payload = { ...parsed.data, cwd: safeCwd };
+    if (parsed.data.waitForResult) {
+      const state = await deps.sessions.autoLearn.runReflection(payload);
+      return c.json({ scheduled: true, state: autoLearnStateSchema.parse(state) });
+    }
+    deps.sessions.autoLearn.scheduleReflection(payload);
+    const state = await deps.sessions.autoLearn.getState(safeCwd);
+    return c.json({ scheduled: true, state: autoLearnStateSchema.parse(state) }, 202);
+  });
+
+  app.post("/v1/learn/:id/review", async (c) => {
+    const id = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = reviewLearningInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body review pembelajaran tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.autoLearn.reviewLearning(id, parsed.data, cwd);
+    return c.json(autoLearnStateSchema.parse(state));
+  });
+
+  app.post("/v1/learn/patches/:patchId/review", async (c) => {
+    const patchId = c.req.param("patchId");
+    const body = await readJsonBody(c);
+    const parsed = reviewSkillPatchInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body review patch skill tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.autoLearn.reviewSkillPatch(patchId, parsed.data.action, cwd);
+    return c.json(autoLearnStateSchema.parse(state));
   });
 
   app.get("/v1/sessions/:id/history", async (c) => {

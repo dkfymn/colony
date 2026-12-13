@@ -23,7 +23,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useStore } from "../store/useStore";
+import { useStore, type SettingsRail } from "../store/useStore";
+import { LearnPanel } from "./LearnPanel";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type {
   ActionClass,
@@ -35,7 +36,7 @@ import type {
   SessionPermissionMode,
 } from "../lib/transport/types";
 
-type Rail = "general" | "router" | "usage" | "verify" | "memory" | "permissions" | "mcp";
+type Rail = SettingsRail;
 
 const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Router }> = [
   {
@@ -67,6 +68,12 @@ const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Rou
     label: "Context & Memory",
     subtitle: "File instruksi CLAUDE.md / AGENTS.md dan memori lintas sesi (global & proyek).",
     icon: BookOpen,
+  },
+  {
+    id: "learn",
+    label: "Auto-Learn",
+    subtitle: "Antrean tinjauan pembelajaran otomatis, draft skill, usulan patch skill, dan pembersihan decay.",
+    icon: Sparkles,
   },
   {
     id: "permissions",
@@ -169,8 +176,16 @@ export function SettingsModal() {
   const deleteHook = useStore((s) => s.deleteHook);
   const notificationSettings = useStore((s) => s.notificationSettings);
   const updateNotificationSettings = useStore((s) => s.updateNotificationSettings);
+  const settingsRail = useStore((s) => s.settingsRail);
+  const autoLearnState = useStore((s) => s.autoLearnState);
+  const refreshAutoLearn = useStore((s) => s.refreshAutoLearn);
 
-  const [rail, setRail] = useState<Rail>("router");
+  const [rail, setRail] = useState<Rail>(settingsRail || "router");
+  useEffect(() => {
+    setRail(settingsRail);
+  }, [settingsRail]);
+  const learnPendingCount =
+    (autoLearnState?.pending.length ?? 0) + (autoLearnState?.skillPatches.length ?? 0);
   const [draft, setDraft] = useState<AliasDraft>(draftFrom(routerStatus?.aliases));
   const [testState, setTestState] = useState<"idle" | "testing" | "done">("idle");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
@@ -208,6 +223,7 @@ export function SettingsModal() {
     void refreshContextFiles();
     void refreshMemories();
     void refreshHooks();
+    void refreshAutoLearn();
   }, [
     refreshClaudeConfig,
     refreshProjectSafetyPolicy,
@@ -217,6 +233,7 @@ export function SettingsModal() {
     refreshContextFiles,
     refreshMemories,
     refreshHooks,
+    refreshAutoLearn,
   ]);
 
   useEffect(() => {
@@ -336,7 +353,12 @@ export function SettingsModal() {
               >
                 <span className={`h-4 w-[3px] shrink-0 rounded-full ${active ? "bg-primary" : "bg-transparent"}`} aria-hidden="true" />
                 <Icon size={14} strokeWidth={1.5} className={active ? "text-primary" : "text-ink3"} />
-                {r.label}
+                <span className="flex-1 truncate">{r.label}</span>
+                {r.id === "learn" && learnPendingCount > 0 && (
+                  <span className="rounded-full bg-primary px-1.5 py-0.5 font-mono text-[10px] font-semibold text-on-primary">
+                    {learnPendingCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -1463,6 +1485,8 @@ export function SettingsModal() {
               </div>
             </div>
           )}
+
+          {rail === "learn" && <LearnPanel />}
 
           {rail === "permissions" && (
             <div className="mt-4 space-y-4">

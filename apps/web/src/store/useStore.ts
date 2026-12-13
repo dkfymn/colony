@@ -14,6 +14,7 @@ import type {
   ActionClass,
   AgentDefinition,
   AtReferenceKind,
+  AutoLearnState,
   CheckpointSummary,
   ClaudeConfigSummary,
   ContextFileEntry,
@@ -35,6 +36,7 @@ import type {
   ProjectSafetyPolicy,
   ProjectVerifyConfig,
   ResolveReferenceResult,
+  ReviewLearningInput,
   RewindMode,
   RouterStatus,
   RoutingConfig,
@@ -60,6 +62,7 @@ import type {
   UiEvent,
   UiSession,
   UnifiedSlashCommand,
+  UpdateLearningSettingsInput,
   UpdateRouterAliasesInput,
   UsageLimits,
   UsageSummary,
@@ -159,6 +162,16 @@ export type TimelineItem =
   | PermissionItem
   | ResultItem
   | ErrorItem;
+
+export type SettingsRail =
+  | "general"
+  | "router"
+  | "usage"
+  | "verify"
+  | "memory"
+  | "learn"
+  | "permissions"
+  | "mcp";
 
 export interface CommandFeedbackBanner {
   kind: "usage" | "unknown" | "info";
@@ -425,6 +438,7 @@ interface StoreState {
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
   settingsOpen: boolean;
+  settingsRail: SettingsRail;
   sideChatOpen: boolean;
   commandPaletteOpen: boolean;
   actionError: string | null;
@@ -501,6 +515,8 @@ interface StoreState {
   swarmApprovalMode: SwarmApprovalMode;
   swarmMaxConcurrency: number;
   swarmLoading: boolean;
+  autoLearnState: AutoLearnState | null;
+  autoLearnLoading: boolean;
 
   setActiveSession(id: string): void;
   closeTab(sessionId: string): void;
@@ -517,6 +533,12 @@ interface StoreState {
     maxConcurrency?: number,
   ): Promise<void>;
   controlSwarmWorker(taskId: string, input: SwarmWorkerActionInput): Promise<void>;
+  openSettingsRail(rail: SettingsRail): void;
+  refreshAutoLearn(cwdOverride?: string): Promise<void>;
+  updateAutoLearnSettings(input: UpdateLearningSettingsInput): Promise<void>;
+  reviewLearning(id: string, input: ReviewLearningInput): Promise<void>;
+  reviewSkillPatch(patchId: string, action: "approve" | "reject"): Promise<void>;
+  triggerManualReflection(summary?: string): Promise<void>;
   refreshAgents(cwdOverride?: string): Promise<void>;
   refreshUnifiedCommands(cwdOverride?: string): Promise<void>;
   spawnAgent(agent: string, task: string): Promise<SpawnAgentResult | null>;
@@ -766,6 +788,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   inspectorOpen: IS_MOCK_BOOT,
   inspectorTab: "diff",
   settingsOpen: false,
+  settingsRail: "general",
   sideChatOpen: false,
   commandPaletteOpen: false,
   actionError: null,
@@ -833,6 +856,95 @@ export const useStore = create<StoreState>()((set, get) => ({
   swarmApprovalMode: "confirm",
   swarmMaxConcurrency: 3,
   swarmLoading: false,
+  autoLearnState: null,
+  autoLearnLoading: false,
+
+  openSettingsRail(rail) {
+    set({ settingsRail: rail });
+    get().setSettingsOpen(true);
+    if (rail === "learn") void get().refreshAutoLearn();
+    if (rail === "memory") void get().refreshMemories();
+  },
+
+  async refreshAutoLearn(cwdOverride) {
+    if (typeof client.getAutoLearnState !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = cwdOverride || active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    set({ autoLearnLoading: true });
+    try {
+      const res = await client.getAutoLearnState(cwd);
+      set({ autoLearnState: res, autoLearnLoading: false });
+    } catch {
+      set({ autoLearnLoading: false });
+    }
+  },
+
+  async updateAutoLearnSettings(input) {
+    if (typeof client.updateAutoLearnSettings !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    try {
+      const res = await client.updateAutoLearnSettings(input, cwd);
+      set({ autoLearnState: res });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal memperbarui pengaturan Auto-Learn." });
+    }
+  },
+
+  async reviewLearning(id, input) {
+    if (typeof client.reviewLearning !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    try {
+      const res = await client.reviewLearning(id, input, cwd);
+      set({ autoLearnState: res });
+      void get().refreshMemories(cwd);
+      if (cwd) void get().refreshSkillIndex(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal memproses tinjauan pembelajaran." });
+    }
+  },
+
+  async reviewSkillPatch(patchId, action) {
+    if (typeof client.reviewSkillPatch !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    try {
+      const res = await client.reviewSkillPatch(patchId, { action }, cwd);
+      set({ autoLearnState: res });
+      if (cwd) void get().refreshSkillIndex(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal memproses usulan patch skill." });
+    }
+  },
+
+  async triggerManualReflection(summary) {
+    if (typeof client.triggerReflection !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    if (!cwd) return;
+    set({ autoLearnLoading: true });
+    try {
+      const res = await client.triggerReflection({
+        cwd,
+        trigger: "manual",
+        ...(active ? { sessionId: active.sessionId } : {}),
+        ...(summary?.trim() ? { summary: summary.trim() } : {}),
+        waitForResult: true,
+      });
+      set({ autoLearnState: res.state, autoLearnLoading: false });
+    } catch (err) {
+      set({
+        autoLearnLoading: false,
+        actionError: err instanceof Error ? err.message : "Gagal menjalankan refleksi sesi.",
+      });
+    }
+  },
 
   setSwarmBoardOpen(open) {
     set({ swarmBoardOpen: open });
@@ -2355,12 +2467,11 @@ export const useStore = create<StoreState>()((set, get) => ({
           }
           if (cmd === "usage") {
             void get().refreshUsageSummary();
-            get().setSettingsOpen(true);
+            get().openSettingsRail("usage");
             return;
           }
           if (cmd === "learn") {
-            void get().refreshMemories();
-            get().setSettingsOpen(true);
+            get().openSettingsRail("learn");
             return;
           }
           if (cmd === "memory") {
@@ -2382,8 +2493,7 @@ export const useStore = create<StoreState>()((set, get) => ({
                 return;
               }
             }
-            void get().refreshMemories();
-            get().setSettingsOpen(true);
+            get().openSettingsRail("memory");
             return;
           }
           if (cmd === "model") {
@@ -2399,7 +2509,7 @@ export const useStore = create<StoreState>()((set, get) => ({
               });
               return;
             }
-            get().setSettingsOpen(true);
+            get().openSettingsRail("router");
             return;
           }
           if (cmd === "init") {
@@ -2779,6 +2889,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       void get().refreshContextFiles();
       void get().refreshMemories();
       void get().refreshHooks();
+      void get().refreshAutoLearn();
     }
   },
   setSideChatOpen(open) {
@@ -3217,6 +3328,7 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
         void useStore.getState().refreshCheckpoints(sessionId);
         void useStore.getState().refreshSessionContext(sessionId);
         void useStore.getState().refreshUsageSummary();
+        void useStore.getState().refreshAutoLearn();
       }
       return [
         {

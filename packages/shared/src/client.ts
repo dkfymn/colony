@@ -68,6 +68,13 @@ import type {
   SwarmWorkerActionInput,
 } from "./swarm.js";
 import type {
+  AutoLearnState,
+  ReviewLearningInput,
+  ReviewSkillPatchInput,
+  TriggerReflectionInput,
+  UpdateLearningSettingsInput,
+} from "./learning.js";
+import type {
   ActiveSkillSelection,
   ListAgentsResult,
   ListUnifiedCommandsResult,
@@ -464,4 +471,10 @@ export interface BackendClient {
     input: SwarmWorkerActionInput,
   ): Promise<SwarmRunState>;
   subscribeSwarm?(swarmId: string, onState: (state: SwarmRunState) => void): Unsubscribe;
+  /** Auto-Learn (refleksi background, review queue, decay, skill drafts & patches). */
+  getAutoLearnState?(cwd?: string): Promise<AutoLearnState>;
+  updateAutoLearnSettings?(input: UpdateLearningSettingsInput, cwd?: string): Promise<AutoLearnState>;
+  triggerReflection?(input: TriggerReflectionInput): Promise<{ scheduled: boolean; state: AutoLearnState }>;
+  reviewLearning?(id: string, input: ReviewLearningInput, cwd?: string): Promise<AutoLearnState>;
+  reviewSkillPatch?(patchId: string, input: ReviewSkillPatchInput, cwd?: string): Promise<AutoLearnState>;
 }
