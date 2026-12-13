@@ -46,7 +46,9 @@ import type {
   SessionEffort,
   SessionEventEnvelope,
   SessionPermissionMode,
+  SessionSkillState,
   SessionSummary,
+  SkillIndexResult,
   SlashCommandItem,
   SpawnAgentResult,
   SubagentRole,
@@ -480,11 +482,13 @@ interface StoreState {
   previewReloadNonce: number;
   notificationSettings: DesktopNotifySettings;
 
-  /* Subagents & Unified Slash Commands. */
+  /* Subagents, Unified Slash Commands & Auto Skill Selection. */
   agents: AgentDefinition[];
   unifiedCommands: UnifiedSlashCommand[];
   spawnedAgentResults: SpawnAgentResult[];
   commandFeedback: CommandFeedbackBanner | null;
+  skillIndex: SkillIndexResult | null;
+  sessionSkillState: SessionSkillState | null;
 
   setActiveSession(id: string): void;
   closeTab(sessionId: string): void;
@@ -494,6 +498,11 @@ interface StoreState {
   spawnAgent(agent: string, task: string): Promise<SpawnAgentResult | null>;
   clearSpawnedAgentResults(): void;
   clearCommandFeedback(): void;
+  refreshSkillIndex(cwdOverride?: string): Promise<void>;
+  refreshSessionSkillState(sessionIdOverride?: string): Promise<void>;
+  rejectActiveSkill(skillName?: string): Promise<void>;
+  swapActiveSkill(nextSkill: string | null): Promise<void>;
+  clearSkillOverrides(): Promise<void>;
   addImageAttachment(draftKey: string, img: ImageAttachment): void;
   removeImageAttachment(draftKey: string, index: number): void;
   attachReference(
@@ -755,6 +764,8 @@ export const useStore = create<StoreState>()((set, get) => ({
   unifiedCommands: DEFAULT_BUILTIN_COMMANDS,
   spawnedAgentResults: [],
   commandFeedback: null,
+  skillIndex: null,
+  sessionSkillState: null,
 
   setActiveSession(id) {
     set((s) => ({
@@ -771,12 +782,16 @@ export const useStore = create<StoreState>()((set, get) => ({
         void get().refreshCommandsAndSkills(target.cwd);
         void get().refreshAgents(target.cwd);
         void get().refreshUnifiedCommands(target.cwd);
+        void get().refreshSkillIndex(target.cwd);
       }
       if (id) {
         ensureSubscribed(id);
         void get().refreshCheckpoints(id);
         void get().refreshSessionContext(id);
+        void get().refreshSessionSkillState(id);
         if (get().inspectorTab === "logs") void get().refreshTransparentLogs(id);
+      } else {
+        set({ sessionSkillState: null });
       }
     }
   },
@@ -839,6 +854,86 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   clearCommandFeedback() {
     set({ commandFeedback: null });
+  },
+
+  async refreshSkillIndex(cwdOverride) {
+    if (typeof client.getSkillIndex !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const idx = await client.getSkillIndex(cwd);
+      set({ skillIndex: idx });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async refreshSessionSkillState(sessionIdOverride) {
+    if (typeof client.getSessionSkillState !== "function") return;
+    const sid = (sessionIdOverride ?? get().activeSessionId).trim();
+    if (!sid) {
+      set({ sessionSkillState: null });
+      return;
+    }
+    try {
+      const st = await client.getSessionSkillState(sid);
+      set({ sessionSkillState: st });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async rejectActiveSkill(skillName) {
+    if (typeof client.overrideSessionSkill !== "function") return;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return;
+    const target = skillName ?? get().sessionSkillState?.activeSelection?.skillName ?? undefined;
+    try {
+      const st = await client.overrideSessionSkill(sid, {
+        action: "reject",
+        ...(target ? { skillName: target } : {}),
+      });
+      set({
+        sessionSkillState: st,
+        lastRestoreNotice: target
+          ? `Skill "${target}" ditolak untuk sesi ini dan dicatat sebagai feedback.`
+          : "Saran skill ditolak untuk sesi ini.",
+      });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menolak skill" });
+    }
+  },
+
+  async swapActiveSkill(nextSkill) {
+    if (typeof client.overrideSessionSkill !== "function") return;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return;
+    try {
+      const st = await client.overrideSessionSkill(sid, {
+        action: "swap",
+        swapToSkill: nextSkill,
+      });
+      set({
+        sessionSkillState: st,
+        lastRestoreNotice: nextSkill
+          ? `Skill sesi dialihkan ke "${nextSkill}".`
+          : "Skill otomatis dinonaktifkan untuk override saat ini.",
+      });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal mengganti skill" });
+    }
+  },
+
+  async clearSkillOverrides() {
+    if (typeof client.overrideSessionSkill !== "function") return;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return;
+    try {
+      const st = await client.overrideSessionSkill(sid, { action: "clear" });
+      set({ sessionSkillState: st });
+    } catch {
+      // abaikan
+    }
   },
 
   closeTab(sessionId) {
@@ -1980,6 +2075,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     let outgoingText = trimmed;
     let commandModelOverride: string | undefined;
     let commandAllowedTools: string[] | undefined;
+    let commandExplicitSkill: string | undefined;
 
     // Unified Slash Command Resolution (dijalankan SEBELUM membuat sesi baru agar /help, /swarm, /clear, /unknown bersih)
     if (trimmed.startsWith("/") && preCwd && typeof client.resolveSlashCommand === "function") {
@@ -2195,6 +2291,9 @@ export const useStore = create<StoreState>()((set, get) => ({
           outgoingText = resolved.prompt ?? trimmed;
           commandModelOverride = resolved.model;
           commandAllowedTools = resolved.allowedTools;
+          if (resolved.status === "skill" && resolved.skillName) {
+            commandExplicitSkill = resolved.skillName;
+          }
         }
       } catch (err) {
         set({
@@ -2303,10 +2402,12 @@ export const useStore = create<StoreState>()((set, get) => ({
         ...(commandAllowedTools !== undefined && commandAllowedTools.length > 0
           ? { allowedTools: commandAllowedTools }
           : {}),
+        ...(commandExplicitSkill !== undefined ? { explicitSkill: commandExplicitSkill } : {}),
       });
       if (resolveBackendMode() !== "mock") {
         void get().refreshCheckpoints(sessionId);
         void get().refreshSessionContext(sessionId);
+        void get().refreshSessionSkillState(sessionId);
         if (get().inspectorTab === "logs") void get().refreshTransparentLogs(sessionId);
       }
     } catch (err) {

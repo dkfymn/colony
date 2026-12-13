@@ -61,10 +61,15 @@ import {
   type ResolveReferenceResult,
 } from "./productivity.js";
 import type {
+  ActiveSkillSelection,
   ListAgentsResult,
   ListUnifiedCommandsResult,
   ResolveSlashCommandInput,
   ResolveSlashCommandResult,
+  SelectSkillsInput,
+  SessionSkillState,
+  SkillIndexResult,
+  SkillOverrideInput,
   SpawnAgentInput,
   SpawnAgentResult,
 } from "./intelligence.js";
@@ -143,6 +148,8 @@ export const sendMessageInputSchema = z.object({
   images: z.array(imageAttachmentSchema).optional(),
   /** Pembatasan tool opsional khusus untuk turn ini (mis. dari custom slash command). */
   allowedTools: z.array(z.string()).optional(),
+  /** Invokasi skill eksplisit (/skill:<nama>) yang selalu mengalahkan auto-selection. */
+  explicitSkill: z.string().optional(),
 });
 export type SendMessageInput = z.infer<typeof sendMessageInputSchema>;
 
@@ -430,4 +437,9 @@ export interface BackendClient {
   spawnAgent?(sessionId: string, input: SpawnAgentInput): Promise<SpawnAgentResult>;
   listUnifiedCommands?(cwd: string): Promise<ListUnifiedCommandsResult>;
   resolveSlashCommand?(input: ResolveSlashCommandInput): Promise<ResolveSlashCommandResult>;
+  /** Auto Skill Selection (progressive disclosure, overrides, feedback). */
+  getSkillIndex?(cwd: string): Promise<SkillIndexResult>;
+  selectSkillsForPrompt?(input: SelectSkillsInput): Promise<ActiveSkillSelection>;
+  getSessionSkillState?(sessionId: string): Promise<SessionSkillState>;
+  overrideSessionSkill?(sessionId: string, input: SkillOverrideInput): Promise<SessionSkillState>;
 }

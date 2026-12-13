@@ -20,6 +20,7 @@
  * komentar heartbeat (`: ping`) dan frame kosong diabaikan.
  */
 import {
+  activeSkillSelectionSchema,
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
@@ -55,6 +56,8 @@ import {
   sendMessageResultSchema,
   sessionContextStateSchema,
   sessionEventEnvelopeSchema,
+  sessionSkillStateSchema,
+  skillIndexResultSchema,
   spawnAgentResultSchema,
   startSessionResultSchema,
   terminalCreateResultSchema,
@@ -63,6 +66,7 @@ import {
   usageSummarySchema,
   verifyRunResultSchema,
   workspaceFolderSchema,
+  type ActiveSkillSelection,
   type BackendClient,
   type ClaudeConfigSummary,
   type CompactSessionResult,
@@ -111,12 +115,16 @@ import {
   type SaveMemoryInput,
   type SaveProjectRuleInput,
   type SaveUserHookInput,
+  type SelectSkillsInput,
   type SendMessageInput,
   type SendMessageResult,
   type SessionContextState,
   type SessionEventEnvelope,
   type SessionEventHandler,
   type SessionPermissionMode,
+  type SessionSkillState,
+  type SkillIndexResult,
+  type SkillOverrideInput,
   type SpawnAgentInput,
   type SpawnAgentResult,
   type StartSessionInput,
@@ -325,12 +333,16 @@ export class HttpBackendClient implements BackendClient {
       model?: string;
       images?: ImageAttachment[];
       allowedTools?: string[];
+      explicitSkill?: string;
     } = { text: input.text };
     if (input.attachments !== undefined) body.attachments = input.attachments;
     if (input.model !== undefined) body.model = input.model;
     if (input.images !== undefined && input.images.length > 0) body.images = input.images;
     if (input.allowedTools !== undefined && input.allowedTools.length > 0) {
       body.allowedTools = input.allowedTools;
+    }
+    if (input.explicitSkill !== undefined && input.explicitSkill.trim() !== "") {
+      body.explicitSkill = input.explicitSkill.trim();
     }
     return this.requestJson(
       `/v1/sessions/${encodeURIComponent(input.sessionId)}/messages`,
@@ -967,6 +979,41 @@ export class HttpBackendClient implements BackendClient {
       "/v1/workspace/slash-commands/resolve",
       { method: "POST", body: input },
       (v) => resolveSlashCommandResultSchema.parse(v),
+    );
+  }
+
+  async getSkillIndex(cwd: string): Promise<SkillIndexResult> {
+    return this.requestJson(
+      `/v1/workspace/skills/index?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => skillIndexResultSchema.parse(v),
+    );
+  }
+
+  async selectSkillsForPrompt(input: SelectSkillsInput): Promise<ActiveSkillSelection> {
+    return this.requestJson(
+      "/v1/workspace/skills/select",
+      { method: "POST", body: input },
+      (v) => activeSkillSelectionSchema.parse(v),
+    );
+  }
+
+  async getSessionSkillState(sessionId: string): Promise<SessionSkillState> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/skills`,
+      { method: "GET" },
+      (v) => sessionSkillStateSchema.parse(v),
+    );
+  }
+
+  async overrideSessionSkill(
+    sessionId: string,
+    input: SkillOverrideInput,
+  ): Promise<SessionSkillState> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/skills/override`,
+      { method: "POST", body: input },
+      (v) => sessionSkillStateSchema.parse(v),
     );
   }
 

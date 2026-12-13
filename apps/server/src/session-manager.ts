@@ -5,6 +5,7 @@ import { isAbsolute, resolve } from "node:path";
 import {
   parseCliEvent,
   permissionRequestPayloadSchema,
+  type ActiveSkillSelection,
   type CheckpointSummary,
   type CompactSessionResult,
   type ImageAttachment,
@@ -22,8 +23,10 @@ import {
   type SessionEventHandler,
   type SessionHistoryEntry,
   type SessionPermissionMode,
+  type SessionSkillState,
   type SessionStatus,
   type SessionSummary,
+  type SkillOverrideInput,
   type SpawnAgentInput,
   type SpawnAgentResult,
   type StartSessionInput,
@@ -39,6 +42,11 @@ import {
   listAgentDefinitions,
   resolveAgentModel,
 } from "./agent-manager.js";
+import {
+  selectSkillForTask,
+  SkillFeedbackStore,
+  type SmallModelSkillRanker,
+} from "./skill-selector.js";
 import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
@@ -145,9 +153,13 @@ export interface SessionRecord {
   turnStartMs?: number;
   toolStartTimes: Map<string, number>;
 
-  /* Intelligence Tahap 1: pembatasan tool per turn (custom slash command) & subagent aktif */
+  /* Intelligence Tahap 1 & 2: allowed-tools per turn, subagents aktif, auto skill selection */
   turnAllowedTools?: string[];
   activeSubagentEngines: Set<SdkEngine>;
+  autoSelectSkills: boolean;
+  activeSkillSelection: ActiveSkillSelection | null;
+  forcedSkill: string | null;
+  rejectedSkills: Set<string>;
 }
 
 export type EngineFactory = (
@@ -174,6 +186,9 @@ export interface SessionManagerDeps {
   usageTracker?: UsageTracker;
   modelRouter?: ModelRouter;
   qualityManager?: QualityManager;
+  skillFeedback?: SkillFeedbackStore;
+  smallModelSkillRanker?: SmallModelSkillRanker;
+  globalSkillDirs?: string[];
 }
 
 const defaultEngineFactory = (
@@ -240,6 +255,9 @@ export class SessionManager {
   readonly usageTracker: UsageTracker;
   readonly modelRouter: ModelRouter;
   readonly qualityManager: QualityManager;
+  readonly skillFeedback: SkillFeedbackStore;
+  private readonly smallModelSkillRanker?: SmallModelSkillRanker;
+  private readonly globalSkillDirs?: string[];
 
   constructor(deps: SessionManagerDeps) {
     this.config = deps.config;
@@ -259,6 +277,13 @@ export class SessionManager {
     this.usageTracker = deps.usageTracker ?? new UsageTracker();
     this.modelRouter = deps.modelRouter ?? new ModelRouter(this.usageTracker);
     this.qualityManager = deps.qualityManager ?? new QualityManager();
+    this.skillFeedback = deps.skillFeedback ?? new SkillFeedbackStore();
+    if (deps.smallModelSkillRanker !== undefined) {
+      this.smallModelSkillRanker = deps.smallModelSkillRanker;
+    }
+    if (deps.globalSkillDirs !== undefined) {
+      this.globalSkillDirs = deps.globalSkillDirs;
+    }
   }
 
   /** Validasi cwd startSession: wajib ada, direktori, di dalam allowed roots. */
@@ -492,6 +517,10 @@ export class SessionManager {
       transparentLogs: [],
       toolStartTimes: new Map<string, number>(),
       activeSubagentEngines: new Set<SdkEngine>(),
+      autoSelectSkills: true,
+      activeSkillSelection: null,
+      forcedSkill: null,
+      rejectedSkills: new Set<string>(),
     };
 
     const engine = this.spawnEngineForRecord(record);
@@ -509,6 +538,7 @@ export class SessionManager {
     modelOverride?: string,
     images?: ImageAttachment[],
     allowedTools?: string[],
+    explicitSkill?: string,
   ): Promise<{ accepted: boolean; queued?: boolean; checkpointId?: string; selectedModel?: string }> {
     const record = this.getRecord(sessionId);
     if (record.status === "stopped" || record.status === "error") {
@@ -583,6 +613,53 @@ export class SessionManager {
 
     const safeText = redactSecrets(text);
     const parts: string[] = [];
+
+    // Auto Skill Selection (progressive disclosure): explicit /skill:<name> selalu menang
+    const inlineExplicitMatch = /<<<BEGIN @skill:([^>]+)>>>/.exec(safeText);
+    if (inlineExplicitMatch && inlineExplicitMatch[1]) {
+      const explicitName = inlineExplicitMatch[1].trim();
+      record.activeSkillSelection = {
+        skillName: explicitName,
+        reason: `Dipanggil secara eksplisit (/skill:${explicitName})`,
+        score: 1,
+        method: "explicit",
+        noMatch: false,
+        suggestDiscovery: false,
+        tokensLoaded: estimateTokens(safeText),
+        tokenBudget: 3000,
+        candidates: [{ name: explicitName, score: 1, reason: "Invokasi eksplisit", method: "explicit" }],
+        taskQuery: safeText.slice(0, 200),
+      };
+    } else if (
+      existsSync(record.cwd) &&
+      (record.autoSelectSkills || explicitSkill || record.forcedSkill)
+    ) {
+      try {
+        const outcome = await selectSkillForTask(
+          {
+            cwd: record.cwd,
+            prompt: safeText,
+            ...(explicitSkill !== undefined ? { explicitSkill } : {}),
+            forcedSkill: record.forcedSkill,
+            rejectedSkills: record.rejectedSkills,
+          },
+          {
+            config: this.config,
+            ...(this.globalSkillDirs !== undefined ? { globalSkillDirs: this.globalSkillDirs } : {}),
+            ...(this.smallModelSkillRanker !== undefined
+              ? { smallModelRanker: this.smallModelSkillRanker }
+              : {}),
+          },
+        );
+        record.activeSkillSelection = outcome.selection;
+        if (outcome.promptBlock) {
+          parts.push(outcome.promptBlock);
+        }
+      } catch {
+        // Degradasi lembut bila pembacaan skill gagal
+      }
+    }
+
     if (safeRefPaths.length > 0) {
       parts.push(`[Referenced files: ${safeRefPaths.join(", ")}]`);
     }
@@ -683,6 +760,13 @@ export class SessionManager {
         })),
         permissionMode: record.permissionMode,
         systemPromptChars: record.startInput.systemPrompt?.length ?? 0,
+        ...(record.activeSkillSelection?.skillName
+          ? {
+              selectedSkill: record.activeSkillSelection.skillName,
+              skillMethod: record.activeSkillSelection.method,
+              skillTokens: record.activeSkillSelection.tokensLoaded,
+            }
+          : {}),
       },
     });
 
@@ -1291,6 +1375,136 @@ export class SessionManager {
       sessionId: record.sessionId,
       entries: [...record.transparentLogs],
     };
+  }
+
+  async getSessionSkillState(sessionId: string): Promise<SessionSkillState> {
+    const record = this.getRecord(sessionId);
+    const allFeedback = await this.skillFeedback.list();
+    return {
+      sessionId: record.sessionId,
+      autoSelectEnabled: record.autoSelectSkills,
+      activeSelection: record.activeSkillSelection ? { ...record.activeSkillSelection } : null,
+      forcedSkill: record.forcedSkill,
+      rejectedSkills: [...record.rejectedSkills],
+      feedbackCount: allFeedback.length,
+    };
+  }
+
+  async selectSkillsForSession(
+    sessionId: string,
+    prompt: string,
+    options: {
+      explicitSkill?: string;
+      maxIndexTokens?: number;
+      maxSkillTokensPerTurn?: number;
+      threshold?: number;
+    } = {},
+  ): Promise<ActiveSkillSelection> {
+    const record = this.getRecord(sessionId);
+    const outcome = await selectSkillForTask(
+      {
+        cwd: record.cwd,
+        prompt,
+        ...(options.explicitSkill !== undefined ? { explicitSkill: options.explicitSkill } : {}),
+        forcedSkill: record.forcedSkill,
+        rejectedSkills: record.rejectedSkills,
+        ...(options.maxIndexTokens !== undefined ? { maxIndexTokens: options.maxIndexTokens } : {}),
+        ...(options.maxSkillTokensPerTurn !== undefined
+          ? { maxSkillTokensPerTurn: options.maxSkillTokensPerTurn }
+          : {}),
+        ...(options.threshold !== undefined ? { threshold: options.threshold } : {}),
+      },
+      {
+        config: this.config,
+        ...(this.globalSkillDirs !== undefined ? { globalSkillDirs: this.globalSkillDirs } : {}),
+        ...(this.smallModelSkillRanker !== undefined
+          ? { smallModelRanker: this.smallModelSkillRanker }
+          : {}),
+      },
+    );
+    record.activeSkillSelection = outcome.selection;
+    return outcome.selection;
+  }
+
+  async overrideSessionSkill(
+    sessionId: string,
+    input: SkillOverrideInput,
+  ): Promise<SessionSkillState> {
+    const record = this.getRecord(sessionId);
+    const taskQuery =
+      input.taskQuery ?? record.activeSkillSelection?.taskQuery ?? record.lastTurnPrompt ?? "";
+
+    if (input.action === "clear") {
+      record.forcedSkill = null;
+      record.rejectedSkills.clear();
+      record.activeSkillSelection = null;
+      return this.getSessionSkillState(sessionId);
+    }
+
+    if (input.action === "reject") {
+      const target = (input.skillName ?? record.activeSkillSelection?.skillName ?? "").trim();
+      if (target) {
+        record.rejectedSkills.add(target.toLowerCase());
+        if (record.forcedSkill?.toLowerCase() === target.toLowerCase()) {
+          record.forcedSkill = null;
+        }
+        await this.skillFeedback.record({
+          sessionId,
+          cwd: record.cwd,
+          action: "reject",
+          rejectedSkill: target,
+          selectedSkill: null,
+          taskQuery,
+        });
+      }
+      record.activeSkillSelection = record.activeSkillSelection
+        ? {
+            ...record.activeSkillSelection,
+            skillName: null,
+            noMatch: true,
+            method: "none",
+            reason: target
+              ? `Skill "${target}" ditolak untuk sesi/tugas ini.`
+              : "Skill ditolak untuk sesi ini.",
+            tokensLoaded: 0,
+          }
+        : null;
+      return this.getSessionSkillState(sessionId);
+    }
+
+    // action === "swap"
+    const previous = record.activeSkillSelection?.skillName ?? undefined;
+    const nextSkill = input.swapToSkill && input.swapToSkill.trim() !== "" ? input.swapToSkill.trim() : null;
+    if (previous && previous.toLowerCase() !== nextSkill?.toLowerCase()) {
+      record.rejectedSkills.add(previous.toLowerCase());
+    }
+    record.forcedSkill = nextSkill;
+    if (nextSkill) {
+      record.rejectedSkills.delete(nextSkill.toLowerCase());
+      record.activeSkillSelection = {
+        skillName: nextSkill,
+        reason: "Dipilih manual oleh pengguna (Swap) untuk sesi ini",
+        score: 1,
+        method: "override",
+        noMatch: false,
+        suggestDiscovery: false,
+        tokensLoaded: 0,
+        tokenBudget: 3000,
+        candidates: [{ name: nextSkill, score: 1, reason: "Override sesi", method: "override" }],
+        taskQuery: taskQuery.slice(0, 200),
+      };
+    } else {
+      record.activeSkillSelection = null;
+    }
+    await this.skillFeedback.record({
+      sessionId,
+      cwd: record.cwd,
+      action: "swap",
+      ...(previous !== undefined ? { rejectedSkill: previous } : {}),
+      selectedSkill: nextSkill,
+      taskQuery,
+    });
+    return this.getSessionSkillState(sessionId);
   }
 
   private appendLog(

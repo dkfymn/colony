@@ -22,6 +22,7 @@ import {
 } from "./productivity-manager.js";
 import { listAgentDefinitions } from "./agent-manager.js";
 import { listUnifiedSlashCommands, resolveUnifiedSlashCommand } from "./command-registry.js";
+import { buildSkillIndex, selectSkillForTask } from "./skill-selector.js";
 import {
   allowWorkspace,
   getClaudeConfig,
@@ -36,6 +37,7 @@ import {
   unstageGitFile,
 } from "./workspace-service.js";
 import {
+  activeSkillSelectionSchema,
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
@@ -80,9 +82,13 @@ import {
   saveMemoryInputSchema,
   saveProjectRuleInputSchema,
   saveUserHookInputSchema,
+  selectSkillsInputSchema,
   sendMessageInputSchema,
   sessionContextStateSchema,
   sessionPermissionModeSchema,
+  sessionSkillStateSchema,
+  skillIndexResultSchema,
+  skillOverrideInputSchema,
   spawnAgentInputSchema,
   spawnAgentResultSchema,
   startSessionInputSchema,
@@ -249,6 +255,7 @@ export function createApp(deps: AppDeps): Hono {
       parsed.data.model,
       parsed.data.images,
       parsed.data.allowedTools,
+      parsed.data.explicitSkill,
     );
     return c.json(result);
   });
@@ -977,6 +984,73 @@ export function createApp(deps: AppDeps): Hono {
       terminals,
     });
     return c.json(resolveSlashCommandResultSchema.parse(res));
+  });
+
+  /* ---- Intelligence Tahap 2: Auto Skill Selection ---- */
+
+  app.get("/v1/workspace/skills/index", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const maxTokensParam = c.req.query("maxIndexTokens");
+    const maxIndexTokens = maxTokensParam ? Number.parseInt(maxTokensParam, 10) : undefined;
+    const res = await buildSkillIndex(cwd, deps.config, {
+      ...(maxIndexTokens && Number.isFinite(maxIndexTokens) ? { maxIndexTokens } : {}),
+    });
+    return c.json(skillIndexResultSchema.parse(res));
+  });
+
+  app.post("/v1/workspace/skills/select", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = selectSkillsInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body select skills tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    if (parsed.data.sessionId && deps.sessions.hasSession(parsed.data.sessionId)) {
+      const sel = await deps.sessions.selectSkillsForSession(
+        parsed.data.sessionId,
+        parsed.data.prompt,
+        {
+          ...(parsed.data.explicitSkill !== undefined ? { explicitSkill: parsed.data.explicitSkill } : {}),
+          ...(parsed.data.maxIndexTokens !== undefined ? { maxIndexTokens: parsed.data.maxIndexTokens } : {}),
+          ...(parsed.data.maxSkillTokensPerTurn !== undefined
+            ? { maxSkillTokensPerTurn: parsed.data.maxSkillTokensPerTurn }
+            : {}),
+          ...(parsed.data.threshold !== undefined ? { threshold: parsed.data.threshold } : {}),
+        },
+      );
+      return c.json(activeSkillSelectionSchema.parse(sel));
+    }
+    const outcome = await selectSkillForTask(
+      {
+        cwd: parsed.data.cwd,
+        prompt: parsed.data.prompt,
+        ...(parsed.data.explicitSkill !== undefined ? { explicitSkill: parsed.data.explicitSkill } : {}),
+        ...(parsed.data.maxIndexTokens !== undefined ? { maxIndexTokens: parsed.data.maxIndexTokens } : {}),
+        ...(parsed.data.maxSkillTokensPerTurn !== undefined
+          ? { maxSkillTokensPerTurn: parsed.data.maxSkillTokensPerTurn }
+          : {}),
+        ...(parsed.data.threshold !== undefined ? { threshold: parsed.data.threshold } : {}),
+      },
+      { config: deps.config },
+    );
+    return c.json(activeSkillSelectionSchema.parse(outcome.selection));
+  });
+
+  app.get("/v1/sessions/:id/skills", async (c) => {
+    const sessionId = c.req.param("id");
+    const state = await deps.sessions.getSessionSkillState(sessionId);
+    return c.json(sessionSkillStateSchema.parse(state));
+  });
+
+  app.post("/v1/sessions/:id/skills/override", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = skillOverrideInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body skill override tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const state = await deps.sessions.overrideSessionSkill(sessionId, parsed.data);
+    return c.json(sessionSkillStateSchema.parse(state));
   });
 
   app.get("/v1/sessions/:id/history", async (c) => {

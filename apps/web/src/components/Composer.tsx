@@ -191,6 +191,11 @@ export function Composer() {
   const refreshUnifiedCommands = useStore((s) => s.refreshUnifiedCommands);
   const commandFeedback = useStore((s) => s.commandFeedback);
   const clearCommandFeedback = useStore((s) => s.clearCommandFeedback);
+  const skillIndex = useStore((s) => s.skillIndex);
+  const sessionSkillState = useStore((s) => s.sessionSkillState);
+  const rejectActiveSkill = useStore((s) => s.rejectActiveSkill);
+  const swapActiveSkill = useStore((s) => s.swapActiveSkill);
+  const clearSkillOverrides = useStore((s) => s.clearSkillOverrides);
   const setDraft = useStore((s) => s.setDraft);
   const removeAttachment = useStore((s) => s.removeAttachment);
   const addImageAttachment = useStore((s) => s.addImageAttachment);
@@ -628,6 +633,77 @@ export function Composer() {
           </button>
         </div>
       )}
+
+      {!isMockMode && sessionSkillState?.activeSelection?.skillName && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-[12px] border border-primary-border bg-primary-subtle/50 px-3 py-1.5 text-[11px]"
+        >
+          <Sparkles size={12} strokeWidth={1.6} className="shrink-0 text-primary" />
+          <span className="font-semibold text-ink">
+            Using skill:{" "}
+            <span className="font-mono text-primary">
+              {sessionSkillState.activeSelection.skillName}
+            </span>
+          </span>
+          <span className="min-w-0 flex-1 truncate text-ink2" title={sessionSkillState.activeSelection.reason}>
+            {sessionSkillState.activeSelection.reason}
+          </span>
+          {sessionSkillState.activeSelection.tokensLoaded > 0 && (
+            <span className="shrink-0 font-mono text-[10px] text-ink3">
+              ~{sessionSkillState.activeSelection.tokensLoaded} tok
+            </span>
+          )}
+          {skillIndex && skillIndex.skills.length > 0 && (
+            <select
+              aria-label="Ganti skill sesi"
+              value={sessionSkillState.activeSelection.skillName}
+              onChange={(e) => {
+                const val = e.target.value;
+                void swapActiveSkill(val === "__none__" ? null : val);
+              }}
+              className="h-6 max-w-[140px] rounded-md border border-line2 bg-surface px-1.5 font-mono text-[10.5px] text-ink outline-none focus:border-primary"
+            >
+              {skillIndex.skills.map((sk) => (
+                <option key={sk.name} value={sk.name}>
+                  Swap: {sk.name}
+                </option>
+              ))}
+              <option value="__none__">Tanpa skill</option>
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={() => void rejectActiveSkill(sessionSkillState.activeSelection?.skillName ?? undefined)}
+            title="Tolak skill ini untuk tugas/sesi ini (dicatat sebagai feedback)"
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-line2 bg-surface px-2 text-[10.5px] text-ink2 transition-colors hover:border-danger hover:text-danger"
+          >
+            <X size={10} strokeWidth={1.7} />
+            Tolak
+          </button>
+        </div>
+      )}
+
+      {!isMockMode &&
+        !sessionSkillState?.activeSelection?.skillName &&
+        sessionSkillState &&
+        sessionSkillState.rejectedSkills.length > 0 && (
+          <div className="flex items-center gap-2 rounded-[10px] border border-line bg-side px-3 py-1 text-[10.5px] text-ink3">
+            <span>
+              Skill ditolak pada sesi ini:{" "}
+              <span className="font-mono text-ink2">
+                {sessionSkillState.rejectedSkills.join(", ")}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void clearSkillOverrides()}
+              className="ml-auto text-primary hover:underline"
+            >
+              Reset override
+            </button>
+          </div>
+        )}
 
       {commandFeedback && (
         <div

@@ -113,3 +113,89 @@ export const resolveSlashCommandResultSchema = z.object({
   suggestions: z.array(z.string()).optional(),
 });
 export type ResolveSlashCommandResult = z.infer<typeof resolveSlashCommandResultSchema>;
+
+/* ---- Auto Skill Selection (Progressive Disclosure) ---- */
+
+export const skillIndexEntrySchema = z.object({
+  name: z.string().min(1),
+  description: z.string(),
+  tags: z.array(z.string()),
+  scope: z.enum(["project", "global"]),
+  dirPath: z.string(),
+  skillFile: z.string(),
+  scripts: z.array(z.string()),
+  references: z.array(z.string()),
+});
+export type SkillIndexEntry = z.infer<typeof skillIndexEntrySchema>;
+
+export const skillIndexResultSchema = z.object({
+  skills: z.array(skillIndexEntrySchema),
+  compactIndexText: z.string(),
+  indexTokens: z.number().int().nonnegative(),
+  indexBudgetTokens: z.number().int().positive(),
+  truncatedCount: z.number().int().nonnegative(),
+});
+export type SkillIndexResult = z.infer<typeof skillIndexResultSchema>;
+
+export const skillMatchCandidateSchema = z.object({
+  name: z.string(),
+  score: z.number().min(0).max(1),
+  reason: z.string(),
+  method: z.enum(["explicit", "keyword", "model", "override"]),
+});
+export type SkillMatchCandidate = z.infer<typeof skillMatchCandidateSchema>;
+
+export const activeSkillSelectionSchema = z.object({
+  skillName: z.string().nullable(),
+  reason: z.string(),
+  score: z.number().min(0).max(1),
+  method: z.enum(["explicit", "keyword", "model", "override", "none"]),
+  noMatch: z.boolean(),
+  suggestDiscovery: z.boolean(),
+  tokensLoaded: z.number().int().nonnegative(),
+  tokenBudget: z.number().int().positive(),
+  candidates: z.array(skillMatchCandidateSchema),
+  taskQuery: z.string().optional(),
+});
+export type ActiveSkillSelection = z.infer<typeof activeSkillSelectionSchema>;
+
+export const skillSelectionFeedbackSchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  sessionId: z.string(),
+  cwd: z.string(),
+  action: z.enum(["reject", "swap"]),
+  rejectedSkill: z.string().optional(),
+  selectedSkill: z.string().nullable().optional(),
+  taskQuery: z.string(),
+});
+export type SkillSelectionFeedback = z.infer<typeof skillSelectionFeedbackSchema>;
+
+export const selectSkillsInputSchema = z.object({
+  cwd: z.string().min(1),
+  prompt: z.string().min(1),
+  sessionId: z.string().optional(),
+  explicitSkill: z.string().optional(),
+  maxIndexTokens: z.number().int().min(200).max(16_000).optional(),
+  maxSkillTokensPerTurn: z.number().int().min(200).max(16_000).optional(),
+  threshold: z.number().min(0).max(1).optional(),
+});
+export type SelectSkillsInput = z.infer<typeof selectSkillsInputSchema>;
+
+export const skillOverrideInputSchema = z.object({
+  action: z.enum(["reject", "swap", "clear"]),
+  skillName: z.string().optional(),
+  swapToSkill: z.string().nullable().optional(),
+  taskQuery: z.string().optional(),
+});
+export type SkillOverrideInput = z.infer<typeof skillOverrideInputSchema>;
+
+export const sessionSkillStateSchema = z.object({
+  sessionId: z.string(),
+  autoSelectEnabled: z.boolean(),
+  activeSelection: activeSkillSelectionSchema.nullable(),
+  forcedSkill: z.string().nullable(),
+  rejectedSkills: z.array(z.string()),
+  feedbackCount: z.number().int().nonnegative(),
+});
+export type SessionSkillState = z.infer<typeof sessionSkillStateSchema>;
