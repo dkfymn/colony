@@ -13,13 +13,17 @@ import {
   type RestoreCheckpointResult,
   type RewindMode,
   type RewindSessionResult,
+  type RunSubagentInput,
+  type RunSubagentResult,
   type SessionContextState,
   type SessionEventEnvelope,
   type SessionEventHandler,
   type SessionHistoryEntry,
+  type SessionPermissionMode,
   type SessionStatus,
   type SessionSummary,
   type StartSessionInput,
+  type VerifyRunResult,
 } from "@claude-gui/shared";
 import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
@@ -31,6 +35,7 @@ import {
 } from "./efficiency-manager.js";
 import { conflictError, forbiddenCwdError, notFoundError, validationError } from "./errors.js";
 import { readSessionHistory } from "./history.js";
+import { isPlanModeMutatingCall, QualityManager } from "./quality-manager.js";
 import {
   evaluateToolSafety,
   isPathInsideWorkspace,
@@ -115,6 +120,11 @@ export interface SessionRecord {
   pendingToolInputs: Map<string, { name: string; input: Record<string, unknown> }>;
   loopDetector: LoopDetector;
   loopAlert: LoopAlert | null;
+
+  /* P2: Auto-Verify & Quality tracking */
+  turnEditedFiles: Set<string>;
+  verifyRetryCount: number;
+  lastVerification: VerifyRunResult | null;
 }
 
 export type EngineFactory = (
@@ -140,6 +150,7 @@ export interface SessionManagerDeps {
   safetyPolicies?: SafetyPolicyStore;
   usageTracker?: UsageTracker;
   modelRouter?: ModelRouter;
+  qualityManager?: QualityManager;
 }
 
 const defaultEngineFactory = (
@@ -192,6 +203,9 @@ function extractToolResultText(content: unknown): string {
   return content === undefined || content === null ? "" : JSON.stringify(content);
 }
 
+const PLAN_MODE_SYSTEM_INSTRUCTION =
+  "Plan Mode is active (strictly read-only). Explore the codebase, output a clear plan (steps, files, risks), and wait for user approval. Do NOT modify files or run mutating commands.";
+
 export class SessionManager {
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly config: ServerConfig;
@@ -202,6 +216,7 @@ export class SessionManager {
   readonly safetyPolicies: SafetyPolicyStore;
   readonly usageTracker: UsageTracker;
   readonly modelRouter: ModelRouter;
+  readonly qualityManager: QualityManager;
 
   constructor(deps: SessionManagerDeps) {
     this.config = deps.config;
@@ -220,6 +235,7 @@ export class SessionManager {
     this.safetyPolicies = deps.safetyPolicies ?? new SafetyPolicyStore();
     this.usageTracker = deps.usageTracker ?? new UsageTracker();
     this.modelRouter = deps.modelRouter ?? new ModelRouter(this.usageTracker);
+    this.qualityManager = deps.qualityManager ?? new QualityManager();
   }
 
   /** Validasi cwd startSession: wajib ada, direktori, di dalam allowed roots. */
@@ -260,6 +276,21 @@ export class SessionManager {
           void this.handlePermissionRequest(record, ctx, respond);
         },
         preToolUseGuard: async (toolName, input) => {
+          // 1. Plan Mode read-only enforcement (nol aksi mutasi sebelum disetujui)
+          if (record.permissionMode === "plan" && isPlanModeMutatingCall(toolName, input)) {
+            const reason =
+              "Mode Plan aktif (read-only): aksi pengubah file atau perintah shell mutating diblokir sampai rencana disetujui.";
+            this.emit(record, {
+              type: "system",
+              subtype: "permission_denied",
+              tool_name: toolName,
+              tool_use_id: `plan-guard-${Date.now()}`,
+              message: reason,
+            });
+            return { decision: "deny", actionClass: "write", reason, suppressAlwaysAllow: true };
+          }
+
+          // 2. Safety Guardrails (Sandbox, Secret Protection, Dangerous Patterns, Project Rules)
           const policy = await this.safetyPolicies.getPolicy(record.cwd);
           const verdict = evaluateToolSafety(record.cwd, toolName, input, policy);
           if (verdict.decision === "deny") {
@@ -270,7 +301,38 @@ export class SessionManager {
               tool_use_id: `guard-${Date.now()}`,
               message: verdict.reason ?? "Diblokir oleh kebijakan keamanan proyek.",
             });
+            return verdict;
           }
+
+          // 3. User Hooks: before_tool (exit non-zero memblokir; stdout disuntikkan sebagai konteks)
+          if (existsSync(record.cwd)) {
+            const filePath =
+              typeof input["file_path"] === "string"
+                ? input["file_path"]
+                : typeof input["path"] === "string"
+                  ? input["path"]
+                  : undefined;
+            const hookRes = await this.qualityManager.runHooks("before_tool", {
+              cwd: record.cwd,
+              toolName,
+              ...(filePath !== undefined ? { filePath } : {}),
+            });
+            if (hookRes.blocked) {
+              const reason = hookRes.blockReason ?? "Diblokir oleh before_tool hook.";
+              this.emit(record, {
+                type: "system",
+                subtype: "permission_denied",
+                tool_name: toolName,
+                tool_use_id: `hook-${Date.now()}`,
+                message: reason,
+              });
+              return { ...verdict, decision: "deny", reason };
+            }
+            if (hookRes.injectedText) {
+              return { ...verdict, additionalContext: hookRes.injectedText };
+            }
+          }
+
           return verdict;
         },
       },
@@ -323,17 +385,34 @@ export class SessionManager {
     const cwd = await this.assertCwdAllowed(input.cwd);
     const sessionId = input.resumeSessionId ?? randomUUID();
 
-    // F09 Lean Context: tambahkan panduan singkat (baca range, edit tertarget) bila aktif
-    const routingCfg = await this.modelRouter.getConfig();
-    let effectiveSystemPrompt = input.systemPrompt;
-    if (routingCfg.leanContextEnabled && !effectiveSystemPrompt && existsSync(cwd)) {
-      const repoMap = await buildCompactRepoMap(cwd, 45).catch(() => "");
-      if (repoMap) {
-        effectiveSystemPrompt =
-          "Be concise to save context. Read targeted file ranges instead of whole large files, and prefer small targeted edits.\nProject layout:\n" +
-          repoMap;
+    // Komposisi systemPrompt: instruksi bawaan + CLAUDE.md/AGENTS.md + Cross-Session Memory + Lean Context + Plan Mode
+    const promptParts: string[] = [];
+    if (input.systemPrompt) promptParts.push(input.systemPrompt);
+
+    if (input.permissionMode === "plan") {
+      promptParts.push(PLAN_MODE_SYSTEM_INSTRUCTION);
+    }
+
+    if (existsSync(cwd)) {
+      const [ctxBlock, memBlock, routingCfg] = await Promise.all([
+        this.qualityManager.buildContextFilesPromptBlock(cwd).catch(() => ""),
+        this.qualityManager.buildMemoryPromptBlock(cwd).catch(() => ""),
+        this.modelRouter.getConfig(),
+      ]);
+      if (ctxBlock) promptParts.push(ctxBlock);
+      if (memBlock) promptParts.push(memBlock);
+      if (routingCfg.leanContextEnabled && !input.systemPrompt) {
+        const repoMap = await buildCompactRepoMap(cwd, 45).catch(() => "");
+        if (repoMap) {
+          promptParts.push(
+            "Be concise to save context. Read targeted file ranges instead of whole large files, and prefer small targeted edits.\nProject layout:\n" +
+              repoMap,
+          );
+        }
       }
     }
+
+    const effectiveSystemPrompt = promptParts.length > 0 ? promptParts.join("\n\n") : undefined;
 
     const startInput: StartSessionInput = {
       ...input,
@@ -367,6 +446,9 @@ export class SessionManager {
       pendingToolInputs: new Map(),
       loopDetector: new LoopDetector(),
       loopAlert: null,
+      turnEditedFiles: new Set<string>(),
+      verifyRetryCount: 0,
+      lastVerification: null,
     };
 
     const engine = this.spawnEngineForRecord(record);
@@ -392,7 +474,7 @@ export class SessionManager {
     const usage = await this.usageTracker.getSummary();
     if (usage.hardLimitReached) {
       throw conflictError(
-        "Hard limit kuota harian tercapai (F06). Naikkan batas di Settings → Usage & Quota untuk melanjutkan.",
+        "Hard limit kuota harian tercapai. Naikkan batas di Settings → Usage & Routing untuk melanjutkan.",
       );
     }
 
@@ -409,12 +491,12 @@ export class SessionManager {
       if (!attPath) continue;
       if (!policy.allowOutsideWorkspace && !isPathInsideWorkspace(record.cwd, attPath)) {
         throw validationError(
-          `Workspace Sandbox (F05): lampiran "${attPath}" berada di luar folder proyek.`,
+          `Workspace Sandbox: lampiran "${attPath}" berada di luar folder proyek.`,
         );
       }
       if (!policy.allowSecretFiles && isSecretFilePath(attPath)) {
         throw validationError(
-          `Secret Protection (F04): file sensitif "${attPath}" tidak boleh dikirim ke model.`,
+          `Secret Protection: file sensitif "${attPath}" tidak boleh dikirim ke model.`,
         );
       }
       const absPath = isAbsolute(attPath) ? resolve(attPath) : resolve(record.cwd, attPath);
@@ -557,7 +639,183 @@ export class SessionManager {
         ? { lastFallbackNotice: record.lastFallbackNotice }
         : {}),
       loopAlert: record.loopAlert ? { ...record.loopAlert } : null,
+      lastVerification: record.lastVerification ? { ...record.lastVerification } : null,
     };
+  }
+
+  /**
+   * Plan Mode -> Execute transition: ubah mode izin sesi aktif secara bersih,
+   * membawa ringkasan rencana yang sudah dibahas, dan opsional langsung jalankan prompt.
+   */
+  async setSessionPermissionMode(
+    sessionId: string,
+    permissionMode: SessionPermissionMode,
+    executePrompt?: string,
+  ): Promise<{ ok: boolean; permissionMode: SessionPermissionMode }> {
+    const record = this.getRecord(sessionId);
+    record.permissionMode = permissionMode;
+    try {
+      record.engine.stop();
+    } catch {
+      // abaikan
+    }
+    const rawCarry = this.buildCarryoverSystemPrompt(record);
+    const cleanedCarry = rawCarry
+      ? rawCarry
+          .split(PLAN_MODE_SYSTEM_INSTRUCTION)
+          .join("")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim()
+      : "";
+    const nextPromptParts: string[] = [];
+    if (permissionMode === "plan") {
+      nextPromptParts.push(PLAN_MODE_SYSTEM_INSTRUCTION);
+    }
+    if (cleanedCarry) {
+      nextPromptParts.push(cleanedCarry);
+    }
+    const nextSystemPrompt = nextPromptParts.length > 0 ? nextPromptParts.join("\n\n") : undefined;
+
+    const { systemPrompt: _prevPrompt, ...restStart } = record.startInput;
+    const nextInput: StartSessionInput = {
+      ...restStart,
+      permissionMode,
+      resumeSessionId: undefined,
+      ...(nextSystemPrompt !== undefined ? { systemPrompt: nextSystemPrompt } : {}),
+    };
+    delete record.sdkSessionId;
+    record.startInput = nextInput;
+    record.engine = this.spawnEngineForRecord(record, nextInput);
+    record.engine.start();
+    record.status = "idle";
+    record.lastActivityAt = this.now();
+
+    if (executePrompt && executePrompt.trim() !== "") {
+      await this.sendMessage(sessionId, executePrompt.trim());
+    }
+    return { ok: true, permissionMode };
+  }
+
+  /**
+   * Isolated Subagents: jalankan satu atau beberapa subagent read-only secara
+   * paralel dengan konteks terpisah; hanya ringkasan akhir yang dikembalikan
+   * (output panjang subagent tidak pernah masuk ke konteks sesi utama).
+   */
+  async runSubagents(
+    sessionId: string,
+    tasks: RunSubagentInput[],
+  ): Promise<{ results: RunSubagentResult[] }> {
+    const record = this.getRecord(sessionId);
+    const ROLE_PROMPTS: Record<RunSubagentInput["role"], string> = {
+      explorer:
+        "You are an isolated codebase explorer subagent (strictly read-only). Inspect relevant files and return a concise summary (max 10 bullet points) with exact file paths.",
+      planner:
+        "You are an isolated planning subagent (strictly read-only). Return a clear, concrete step-by-step plan (steps, files, risks) concisely.",
+      reviewer:
+        "You are an isolated code reviewer subagent (strictly read-only). Identify bugs, edge cases, and regressions concisely with file paths.",
+    };
+
+    const runOne = (task: RunSubagentInput): Promise<RunSubagentResult> =>
+      new Promise<RunSubagentResult>((resolveRun) => {
+        const t0 = Date.now();
+        let collectedText = "";
+        let settled = false;
+        let subEngine: SdkEngine | null = null;
+
+        const finish = (ok: boolean, fallbackMsg?: string) => {
+          if (settled) return;
+          settled = true;
+          try {
+            subEngine?.stop();
+          } catch {
+            // abaikan
+          }
+          const raw = (collectedText.trim() || fallbackMsg || "Tidak ada ringkasan.").trim();
+          const summary = raw.length > 1200 ? `${raw.slice(0, 1197)}…` : raw;
+          resolveRun({
+            role: task.role,
+            summary,
+            durationMs: Date.now() - t0,
+            ok,
+          });
+        };
+
+        const timer = setTimeout(() => finish(false, "Subagent timeout."), 45_000);
+
+        subEngine = this.createEngine(
+          {
+            cwd: record.cwd,
+            permissionMode: "plan",
+            ...(record.activeModel ? { model: record.activeModel } : {}),
+            systemPrompt: ROLE_PROMPTS[task.role],
+          },
+          {
+            onMessage: (rawMsg) => {
+              const ev = parseCliEvent(rawMsg);
+              if (ev.type === "stream_event" && ev.event.type === "content_block_delta" && ev.event.delta.type === "text_delta") {
+                collectedText += ev.event.delta.text;
+              } else if (ev.type === "assistant" && !collectedText) {
+                for (const b of ev.message.content) {
+                  if (b.type === "text") collectedText += b.text;
+                }
+              } else if (ev.type === "result") {
+                clearTimeout(timer);
+                finish(!ev.is_error, ev.result ?? undefined);
+              }
+            },
+            onError: (err) => {
+              clearTimeout(timer);
+              finish(false, err instanceof Error ? err.message : "Subagent error");
+            },
+            onDone: () => {
+              clearTimeout(timer);
+              finish(collectedText.trim().length > 0);
+            },
+            onPermissionRequest: (ctx, respond) => {
+              if (isPlanModeMutatingCall(ctx.toolName, ctx.input)) {
+                respond({ behavior: "deny", message: "Subagent bersifat read-only." });
+                return;
+              }
+              void this.safetyPolicies
+                .getPolicy(record.cwd)
+                .then((policy) => {
+                  const verdict = evaluateToolSafety(record.cwd, ctx.toolName, ctx.input, policy);
+                  if (verdict.decision === "deny") {
+                    respond({
+                      behavior: "deny",
+                      message: verdict.reason ?? "Diblokir oleh kebijakan keamanan proyek.",
+                    });
+                  } else {
+                    respond({ behavior: "allow" });
+                  }
+                })
+                .catch(() => {
+                  respond({ behavior: "deny", message: "Gagal mengevaluasi kebijakan keamanan." });
+                });
+            },
+            preToolUseGuard: async (toolName, input) => {
+              if (isPlanModeMutatingCall(toolName, input)) {
+                return {
+                  decision: "deny",
+                  actionClass: "write",
+                  reason: "Subagent terisolasi bersifat read-only.",
+                };
+              }
+              const policy = await this.safetyPolicies.getPolicy(record.cwd);
+              return evaluateToolSafety(record.cwd, toolName, input, policy);
+            },
+          },
+        );
+        subEngine.start();
+        subEngine.pushUserText(redactSecrets(task.prompt));
+      });
+
+    const results = await Promise.all(tasks.map((t) => runOne(t)));
+    // Hanya ringkasan singkat yang masuk ke estimasi konteks utama (bukan output tool mentah)
+    for (const r of results) {
+      record.estimatedContextTokens += estimateTokens(r.summary);
+    }
+    return { results };
   }
 
   async compactSession(sessionId: string): Promise<CompactSessionResult> {
@@ -1004,7 +1262,7 @@ export class SessionManager {
       subtype: "permission_denied",
       tool_name: "loop-detector",
       tool_use_id: `loop-${Date.now()}`,
-      message: `Loop terdeteksi (F10): ${alert.reason} ${alert.summary}`,
+      message: `Loop terdeteksi: ${alert.reason} ${alert.summary}`,
     });
   }
 
@@ -1071,10 +1329,14 @@ export class SessionManager {
           record.pendingToolInputs.set(block.id, { name: block.name, input: inp });
           record.loopDetector.recordToolUse(block.name, inp);
           if (
-            (block.name === "Edit" || block.name === "Write" || block.name === "MultiEdit") &&
+            (block.name === "Edit" ||
+              block.name === "Write" ||
+              block.name === "MultiEdit" ||
+              block.name === "NotebookEdit") &&
             typeof inp["file_path"] === "string"
           ) {
             record.modifiedFiles.add(inp["file_path"]);
+            record.turnEditedFiles.add(inp["file_path"]);
             lastDigest?.files.push(inp["file_path"]);
           }
         }
@@ -1089,6 +1351,29 @@ export class SessionManager {
         const toolMeta = record.pendingToolInputs.get(block.tool_use_id);
         record.pendingToolInputs.delete(block.tool_use_id);
         if (toolMeta) {
+          // User Hooks: after_edit dijalankan setiap kali edit/write file berhasil
+          if (
+            !block.is_error &&
+            existsSync(record.cwd) &&
+            (toolMeta.name === "Edit" ||
+              toolMeta.name === "Write" ||
+              toolMeta.name === "MultiEdit" ||
+              toolMeta.name === "NotebookEdit")
+          ) {
+            const fp =
+              typeof toolMeta.input["file_path"] === "string"
+                ? toolMeta.input["file_path"]
+                : undefined;
+            if (fp) record.turnEditedFiles.add(fp);
+            await this.qualityManager
+              .runHooks("after_edit", {
+                cwd: record.cwd,
+                toolName: toolMeta.name,
+                ...(fp !== undefined ? { filePath: fp } : {}),
+              })
+              .catch(() => undefined);
+          }
+
           const alert = record.loopDetector.recordToolResult({
             toolName: toolMeta.name,
             toolInput: toolMeta.input,
@@ -1156,6 +1441,58 @@ export class SessionManager {
         return;
       }
 
+      // User Hooks: on_finish / on_error
+      if (existsSync(record.cwd)) {
+        if (event.is_error) {
+          await this.qualityManager
+            .runHooks("on_error", {
+              cwd: record.cwd,
+              errorMessage: event.result ?? event.api_error_status ?? "Turn error",
+            })
+            .catch(() => undefined);
+        } else {
+          await this.qualityManager
+            .runHooks("on_finish", { cwd: record.cwd })
+            .catch(() => undefined);
+        }
+      }
+
+      // Auto-Verify setelah edit file (hanya bila aktif, bukan plan mode, dan ada edit di turn ini)
+      if (!event.is_error && record.permissionMode !== "plan" && record.turnEditedFiles.size > 0 && existsSync(record.cwd)) {
+        const verifyCfg = await this.qualityManager.getVerifyConfig(record.cwd);
+        record.turnEditedFiles.clear();
+        if (verifyCfg.enabled && verifyCfg.commands.length > 0) {
+          const verifyRes = await this.qualityManager.runVerification(
+            record.cwd,
+            verifyCfg.commands,
+          );
+          record.lastVerification = verifyRes;
+          if (!verifyRes.passed) {
+            const failedSummary = verifyRes.checks
+              .filter((c) => !c.ok)
+              .map((c) => `• ${c.command} (exit ${c.exitCode ?? 1}):\n${c.output.slice(0, 800)}`)
+              .join("\n\n");
+            if (record.verifyRetryCount < verifyCfg.maxRetries) {
+              record.verifyRetryCount += 1;
+              record.status = "running";
+              record.engine.pushUserText(
+                `Auto-Verify gagal (percobaan ${record.verifyRetryCount}/${verifyCfg.maxRetries}). Perbaiki error berikut dan jangan laporkan selesai sebelum semua check lulus:\n\n${failedSummary}`,
+              );
+              return;
+            }
+            this.emit(record, {
+              type: "system",
+              subtype: "permission_denied",
+              tool_name: "auto-verify",
+              tool_use_id: `verify-fail-${Date.now()}`,
+              message: `Verifikasi proyek GAGAL setelah ${verifyCfg.maxRetries} percobaan perbaikan:\n${failedSummary.slice(0, 500)}`,
+            });
+          } else {
+            record.verifyRetryCount = 0;
+          }
+        }
+      }
+
       if (record.pending.size === 0 && record.status !== "stopped") {
         record.status = "idle";
       }
@@ -1184,6 +1521,11 @@ export class SessionManager {
       this.settlePermission(record, toolUseID, deny, true);
     }
     const safeMsg = redactSecrets(rawMsg).slice(0, 400);
+    if (existsSync(record.cwd)) {
+      await this.qualityManager
+        .runHooks("on_error", { cwd: record.cwd, errorMessage: safeMsg })
+        .catch(() => undefined);
+    }
     this.emit(record, {
       type: "system",
       subtype: "permission_denied",
@@ -1208,6 +1550,20 @@ export class SessionManager {
     ctx: EnginePermissionContext,
     respond: PermissionResponder,
   ): Promise<void> {
+    if (record.permissionMode === "plan" && isPlanModeMutatingCall(ctx.toolName, ctx.input)) {
+      const reason =
+        "Mode Plan aktif (read-only): aksi pengubah file atau perintah shell mutating diblokir sampai rencana disetujui.";
+      this.emit(record, {
+        type: "system",
+        subtype: "permission_denied",
+        tool_name: ctx.toolName,
+        tool_use_id: ctx.toolUseID,
+        message: reason,
+      });
+      respond({ behavior: "deny", message: reason });
+      return;
+    }
+
     const policy = await this.safetyPolicies.getPolicy(record.cwd);
     const verdict = evaluateToolSafety(record.cwd, ctx.toolName, ctx.input, policy);
 

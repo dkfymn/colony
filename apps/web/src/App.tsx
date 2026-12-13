@@ -415,7 +415,7 @@ function CommandPalette() {
         id: "act-checkpoints",
         group: "Actions",
         label: "Open Checkpoints / Undo Timeline",
-        hint: "P0 Safety",
+        hint: "Inspector",
         icon: RotateCcw,
         run: () => s.setInspectorTab("checkpoints"),
       },
@@ -423,9 +423,41 @@ function CommandPalette() {
         id: "act-compact",
         group: "Actions",
         label: "Compact Session Context",
-        hint: "F08",
+        hint: "Context",
         icon: SlidersHorizontal,
         run: () => void s.compactActiveSession(),
+      },
+      {
+        id: "act-verify",
+        group: "Actions",
+        label: "Run Project Verification Now",
+        hint: "Verify",
+        icon: RefreshCw,
+        run: () => void s.runVerifyNow(),
+      },
+      {
+        id: "act-sub-explorer",
+        group: "Actions",
+        label: "Run Explorer Subagent (Read-Only)",
+        hint: "Subagent",
+        icon: Search,
+        run: () =>
+          void s.runSubagent(
+            "explorer",
+            "Petakan arsitektur utama dan file kunci proyek ini secara ringkas.",
+          ),
+      },
+      {
+        id: "act-sub-reviewer",
+        group: "Actions",
+        label: "Run Reviewer Subagent (Read-Only)",
+        hint: "Subagent",
+        icon: GitBranch,
+        run: () =>
+          void s.runSubagent(
+            "reviewer",
+            "Tinjau perubahan terbaru pada proyek ini dan soroti potensi bug atau edge case.",
+          ),
       },
       {
         id: "act-sidechat",

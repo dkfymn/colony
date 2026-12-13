@@ -22,20 +22,27 @@
 import {
   claudeConfigSummarySchema,
   compactSessionResultSchema,
+  contextFileEntrySchema,
   fileContentResultSchema,
   fileTreeResultSchema,
   getSessionHistoryResultSchema,
   gitDiffResultSchema,
   gitStatusResultSchema,
   listCheckpointsResultSchema,
+  listHooksResultSchema,
+  listMemoriesResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
   listWorkspacesResultSchema,
+  memoryEntrySchema,
+  projectContextFilesResultSchema,
   projectSafetyPolicySchema,
+  projectVerifyConfigSchema,
   restoreCheckpointResultSchema,
   rewindSessionResultSchema,
   routerStatusSchema,
   routingStateSchema,
+  runSubagentResultSchema,
   sendMessageResultSchema,
   sessionContextStateSchema,
   sessionEventEnvelopeSchema,
@@ -44,10 +51,12 @@ import {
   terminalEventSchema,
   updateRouterAliasesResultSchema,
   usageSummarySchema,
+  verifyRunResultSchema,
   workspaceFolderSchema,
   type BackendClient,
   type ClaudeConfigSummary,
   type CompactSessionResult,
+  type ContextFileEntry,
   type FileContentResult,
   type FileTreeResult,
   type GetSessionHistoryInput,
@@ -55,10 +64,16 @@ import {
   type GitDiffResult,
   type GitStatusResult,
   type ListCheckpointsResult,
+  type ListHooksResult,
+  type ListMemoriesResult,
   type ListModelsResult,
   type ListSessionsResult,
   type ListWorkspacesResult,
+  type MemoryEntry,
+  type MemoryScope,
+  type ProjectContextFilesResult,
   type ProjectSafetyPolicy,
+  type ProjectVerifyConfig,
   type RespondPermissionInput,
   type RestoreCheckpointResult,
   type RewindSessionInput,
@@ -66,18 +81,24 @@ import {
   type RouterStatus,
   type RoutingConfig,
   type RoutingState,
+  type RunSubagentInput,
+  type RunSubagentResult,
+  type SaveMemoryInput,
   type SaveProjectRuleInput,
+  type SaveUserHookInput,
   type SendMessageInput,
   type SendMessageResult,
   type SessionContextState,
   type SessionEventEnvelope,
   type SessionEventHandler,
+  type SessionPermissionMode,
   type StartSessionInput,
   type StartSessionResult,
   type SubscribeEventsOptions,
   type TerminalCreateResult,
   type UsageLimits,
   type UsageSummary,
+  type VerifyRunResult,
   type TerminalEvent,
   type Unsubscribe,
   type UpdateRouterAliasesInput,
@@ -657,6 +678,153 @@ export class HttpBackendClient implements BackendClient {
       `/v1/sessions/${encodeURIComponent(sessionId)}/loop/clear`,
       { method: "POST" },
       (v) => ({ ok: isRecord(v) && v.ok === true }),
+    );
+  }
+
+  async setSessionPermissionMode(
+    sessionId: string,
+    permissionMode: SessionPermissionMode,
+    executePrompt?: string,
+  ): Promise<{ ok: boolean; permissionMode: SessionPermissionMode }> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/mode`,
+      {
+        method: "POST",
+        body: {
+          permissionMode,
+          ...(executePrompt !== undefined ? { executePrompt } : {}),
+        },
+      },
+      (v) => ({
+        ok: isRecord(v) && v.ok === true,
+        permissionMode:
+          isRecord(v) && typeof v.permissionMode === "string"
+            ? (v.permissionMode as SessionPermissionMode)
+            : permissionMode,
+      }),
+    );
+  }
+
+  async getVerifyConfig(cwd: string): Promise<ProjectVerifyConfig> {
+    return this.requestJson(
+      `/v1/workspace/verify/config?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => projectVerifyConfigSchema.parse(v),
+    );
+  }
+
+  async updateVerifyConfig(input: {
+    cwd: string;
+    enabled?: boolean;
+    commands?: string[];
+    maxRetries?: number;
+  }): Promise<ProjectVerifyConfig> {
+    return this.requestJson(
+      "/v1/workspace/verify/config",
+      { method: "PATCH", body: input },
+      (v) => projectVerifyConfigSchema.parse(v),
+    );
+  }
+
+  async runVerifyNow(cwd: string, commands?: string[]): Promise<VerifyRunResult> {
+    return this.requestJson(
+      "/v1/workspace/verify/run",
+      { method: "POST", body: { cwd, ...(commands !== undefined ? { commands } : {}) } },
+      (v) => verifyRunResultSchema.parse(v),
+    );
+  }
+
+  async getProjectContextFiles(cwd: string): Promise<ProjectContextFilesResult> {
+    return this.requestJson(
+      `/v1/workspace/context-files?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => projectContextFilesResultSchema.parse(v),
+    );
+  }
+
+  async generateContextFile(input: {
+    cwd: string;
+    fileName?: "CLAUDE.md" | "AGENTS.md";
+    overwrite?: boolean;
+  }): Promise<ContextFileEntry> {
+    return this.requestJson(
+      "/v1/workspace/context-files/generate",
+      { method: "POST", body: input },
+      (v) => contextFileEntrySchema.parse(v),
+    );
+  }
+
+  async saveContextFile(input: {
+    cwd: string;
+    fileName: "CLAUDE.md" | "AGENTS.md";
+    content: string;
+  }): Promise<ContextFileEntry> {
+    return this.requestJson(
+      "/v1/workspace/context-files",
+      { method: "PUT", body: input },
+      (v) => contextFileEntrySchema.parse(v),
+    );
+  }
+
+  async listMemories(cwd?: string): Promise<ListMemoriesResult> {
+    const suffix = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/memory${suffix}`, { method: "GET" }, (v) =>
+      listMemoriesResultSchema.parse(v),
+    );
+  }
+
+  async saveMemory(input: SaveMemoryInput): Promise<MemoryEntry> {
+    return this.requestJson("/v1/memory", { method: "POST", body: input }, (v) =>
+      memoryEntrySchema.parse(v),
+    );
+  }
+
+  async deleteMemory(input: {
+    id: string;
+    scope: MemoryScope;
+    cwd?: string;
+  }): Promise<{ deleted: boolean }> {
+    const qs = new URLSearchParams({ scope: input.scope });
+    if (input.cwd) qs.set("cwd", input.cwd);
+    return this.requestJson(
+      `/v1/memory/${encodeURIComponent(input.id)}?${qs.toString()}`,
+      { method: "DELETE" },
+      (v) => ({ deleted: isRecord(v) && v.deleted === true }),
+    );
+  }
+
+  async listHooks(cwd?: string): Promise<ListHooksResult> {
+    const suffix = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/hooks${suffix}`, { method: "GET" }, (v) =>
+      listHooksResultSchema.parse(v),
+    );
+  }
+
+  async saveHook(input: SaveUserHookInput): Promise<ListHooksResult> {
+    return this.requestJson("/v1/hooks", { method: "POST", body: input }, (v) =>
+      listHooksResultSchema.parse(v),
+    );
+  }
+
+  async deleteHook(hookId: string): Promise<ListHooksResult> {
+    return this.requestJson(
+      `/v1/hooks/${encodeURIComponent(hookId)}`,
+      { method: "DELETE" },
+      (v) => listHooksResultSchema.parse(v),
+    );
+  }
+
+  async runSubagents(
+    sessionId: string,
+    tasks: RunSubagentInput[],
+  ): Promise<{ results: RunSubagentResult[] }> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/subagents`,
+      { method: "POST", body: { tasks } },
+      (v) => {
+        if (!isRecord(v) || !Array.isArray(v.results)) throw new Error("Invalid subagents response");
+        return { results: v.results.map((r) => runSubagentResultSchema.parse(r)) };
+      },
     );
   }
 

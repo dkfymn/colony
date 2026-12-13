@@ -289,6 +289,9 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
     }
 
     const verdict = await hooks.preToolUseGuard(hookInput.tool_name, effectiveInput);
+    const contextPatch = verdict.additionalContext
+      ? { additionalContext: verdict.additionalContext }
+      : {};
     if (verdict.decision === "deny") {
       return {
         continue: true,
@@ -307,6 +310,7 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
           permissionDecision: "ask",
           permissionDecisionReason: verdict.reason ?? "Explicit confirmation required",
           ...updatedPatch,
+          ...contextPatch,
         },
       };
     }
@@ -318,15 +322,17 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
           permissionDecision: "allow",
           permissionDecisionReason: verdict.reason ?? "Allowed by project rule",
           ...updatedPatch,
+          ...contextPatch,
         },
       };
     }
-    return validation.repaired
+    return validation.repaired || verdict.additionalContext
       ? {
           continue: true,
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
             ...updatedPatch,
+            ...contextPatch,
           },
         }
       : { continue: true };

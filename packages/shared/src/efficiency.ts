@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { verifyRunResultSchema } from "./quality.js";
 
 /**
  * Kontrak P1 — Cost & Token Efficiency (F06, F07, F07b, F08, F09, F10).
@@ -116,6 +117,7 @@ export const sessionContextStateSchema = z.object({
   activeModel: z.string().optional(),
   lastFallbackNotice: z.string().optional(),
   loopAlert: loopAlertSchema.nullable(),
+  lastVerification: verifyRunResultSchema.nullable().optional(),
 });
 export type SessionContextState = z.infer<typeof sessionContextStateSchema>;
 

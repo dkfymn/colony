@@ -233,7 +233,7 @@ export function Composer() {
                 type="button"
                 disabled={compacting || isStreaming}
                 onClick={() => void compactActiveSession()}
-                title="Ringkas konteks sesi lama sekarang (F08)"
+                title="Ringkas konteks sesi lama sekarang"
                 className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-0.5 text-[11px] text-ink2 transition-colors hover:border-primary-border hover:text-primary disabled:opacity-50"
               >
                 <Minimize2 size={10} strokeWidth={1.6} />
@@ -246,7 +246,7 @@ export function Composer() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              title="Lihat detail pemakaian kuota & token hari ini (F06)"
+              title="Lihat detail pemakaian kuota & token hari ini"
               className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] transition-colors ${
                 usageSummary.hardLimitReached
                   ? "border border-danger bg-danger-bg font-semibold text-danger"

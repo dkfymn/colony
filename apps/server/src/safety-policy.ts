@@ -216,6 +216,7 @@ export interface SafetyEvaluation {
   reason?: string;
   forceAsk?: boolean;
   suppressAlwaysAllow?: boolean;
+  additionalContext?: string;
 }
 
 function ruleMatches(
@@ -262,7 +263,7 @@ export function evaluateToolSafety(
           decision: "deny",
           actionClass,
           risk: "outside_workspace",
-          reason: `Workspace Sandbox (F05): akses ke "${p}" di luar folder proyek "${workspaceCwd}" diblokir.`,
+          reason: `Workspace Sandbox: akses ke "${p}" di luar folder proyek "${workspaceCwd}" diblokir.`,
           suppressAlwaysAllow: true,
         };
       }
@@ -277,7 +278,7 @@ export function evaluateToolSafety(
           decision: "deny",
           actionClass,
           risk: "secret",
-          reason: `Secret Protection (F04): akses ke file sensitif "${p}" diblokir secara default.`,
+          reason: `Secret Protection: akses ke file sensitif "${p}" diblokir secara default.`,
           suppressAlwaysAllow: true,
         };
       }

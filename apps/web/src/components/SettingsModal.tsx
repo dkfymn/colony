@@ -3,11 +3,14 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  BookOpen,
   Check,
+  CheckCircle2,
   FileText,
   Gauge,
   Loader2,
   Moon,
+  Play,
   Plug,
   Plus,
   RefreshCw,
@@ -24,13 +27,15 @@ import { useStore } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type {
   ActionClass,
+  HookEventType,
+  MemoryScope,
   ProjectPermissionBehavior,
   RouterAliases,
   SessionEffort,
   SessionPermissionMode,
 } from "../lib/transport/types";
 
-type Rail = "general" | "router" | "usage" | "permissions" | "mcp";
+type Rail = "general" | "router" | "usage" | "verify" | "memory" | "permissions" | "mcp";
 
 const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Router }> = [
   {
@@ -52,9 +57,21 @@ const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Rou
     icon: Gauge,
   },
   {
+    id: "verify",
+    label: "Verify & Hooks",
+    subtitle: "Verifikasi otomatis setelah edit (test/lint/build) serta hooks skrip kustom.",
+    icon: CheckCircle2,
+  },
+  {
+    id: "memory",
+    label: "Context & Memory",
+    subtitle: "File instruksi CLAUDE.md / AGENTS.md dan memori lintas sesi (global & proyek).",
+    icon: BookOpen,
+  },
+  {
     id: "permissions",
     label: "Permissions & Safety",
-    subtitle: "Mode izin default sesi dan aturan keamanan proyek (F03–F05).",
+    subtitle: "Mode izin default sesi dan aturan keamanan proyek.",
     icon: Shield,
   },
   {
@@ -131,6 +148,25 @@ export function SettingsModal() {
   const routingState = useStore((s) => s.routingState);
   const refreshRoutingState = useStore((s) => s.refreshRoutingState);
   const updateRoutingConfig = useStore((s) => s.updateRoutingConfig);
+  const verifyConfig = useStore((s) => s.verifyConfig);
+  const lastVerifyRun = useStore((s) => s.lastVerifyRun);
+  const verifyRunning = useStore((s) => s.verifyRunning);
+  const refreshVerifyConfig = useStore((s) => s.refreshVerifyConfig);
+  const updateVerifyConfig = useStore((s) => s.updateVerifyConfig);
+  const runVerifyNow = useStore((s) => s.runVerifyNow);
+  const contextFiles = useStore((s) => s.contextFiles);
+  const refreshContextFiles = useStore((s) => s.refreshContextFiles);
+  const generateContextFile = useStore((s) => s.generateContextFile);
+  const saveContextFile = useStore((s) => s.saveContextFile);
+  const memories = useStore((s) => s.memories);
+  const refreshMemories = useStore((s) => s.refreshMemories);
+  const saveMemory = useStore((s) => s.saveMemory);
+  const deleteMemory = useStore((s) => s.deleteMemory);
+  const hooks = useStore((s) => s.hooks);
+  const hookRuns = useStore((s) => s.hookRuns);
+  const refreshHooks = useStore((s) => s.refreshHooks);
+  const saveHook = useStore((s) => s.saveHook);
+  const deleteHook = useStore((s) => s.deleteHook);
 
   const [rail, setRail] = useState<Rail>("router");
   const [draft, setDraft] = useState<AliasDraft>(draftFrom(routerStatus?.aliases));
@@ -147,15 +183,44 @@ export function SettingsModal() {
   const [softReqDraft, setSoftReqDraft] = useState("");
   const [hardReqDraft, setHardReqDraft] = useState("");
   const [limitsSaved, setLimitsSaved] = useState(false);
+  const [verifyCmdsText, setVerifyCmdsText] = useState("");
+  const [verifySaved, setVerifySaved] = useState(false);
+  const [newHookName, setNewHookName] = useState("");
+  const [newHookEvent, setNewHookEvent] = useState<HookEventType>("after_edit");
+  const [newHookMatcher, setNewHookMatcher] = useState("");
+  const [newHookCmd, setNewHookCmd] = useState("");
+  const [newMemScope, setNewMemScope] = useState<MemoryScope>("project");
+  const [newMemTitle, setNewMemTitle] = useState("");
+  const [newMemContent, setNewMemContent] = useState("");
+  const [editingCtxName, setEditingCtxName] = useState<"CLAUDE.md" | "AGENTS.md" | null>(null);
+  const [editingCtxBody, setEditingCtxBody] = useState("");
 
-  // Muat konfigurasi lokal, kebijakan keamanan, usage, & routing saat modal dibuka.
+  // Muat konfigurasi lokal, kebijakan keamanan, usage, routing, verify, context, memory & hooks.
   useEffect(() => {
     if (resolveBackendMode() === "mock") return;
     void refreshClaudeConfig();
     void refreshProjectSafetyPolicy();
     void refreshUsageSummary();
     void refreshRoutingState();
-  }, [refreshClaudeConfig, refreshProjectSafetyPolicy, refreshUsageSummary, refreshRoutingState]);
+    void refreshVerifyConfig();
+    void refreshContextFiles();
+    void refreshMemories();
+    void refreshHooks();
+  }, [
+    refreshClaudeConfig,
+    refreshProjectSafetyPolicy,
+    refreshUsageSummary,
+    refreshRoutingState,
+    refreshVerifyConfig,
+    refreshContextFiles,
+    refreshMemories,
+    refreshHooks,
+  ]);
+
+  useEffect(() => {
+    if (!verifyConfig) return;
+    setVerifyCmdsText(verifyConfig.commands.join("\n"));
+  }, [verifyConfig]);
 
   useEffect(() => {
     if (!usageSummary) return;
@@ -659,7 +724,7 @@ export function SettingsModal() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-[12px] font-semibold text-ink">
-                      Combo Fallback & Efisiensi Konteks (F07–F10)
+                      Combo Fallback & Efisiensi Konteks
                     </h3>
                     <p className="text-[11px] text-ink3">
                       Budget konteks aktif:{" "}
@@ -772,7 +837,7 @@ export function SettingsModal() {
                 <div className="mt-4 space-y-2 text-[12px]">
                   <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
                     <div>
-                      <div className="font-medium text-ink">Auto-Fallback on 429 / 5xx / Timeout (F07)</div>
+                      <div className="font-medium text-ink">Auto-Fallback on 429 / 5xx / Timeout</div>
                       <div className="text-[11px] text-ink3">
                         Otomatis pindah ke model sehat berikutnya di combo saat provider terkena limit.
                       </div>
@@ -786,7 +851,7 @@ export function SettingsModal() {
                   </label>
                   <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
                     <div>
-                      <div className="font-medium text-ink">Task-Type Routing (F07)</div>
+                      <div className="font-medium text-ink">Task-Type Routing</div>
                       <div className="text-[11px] text-ink3">
                         Rename/format/ringkas → model cepat; refactor/debug/arsitektur → model terkuat di combo.
                       </div>
@@ -800,7 +865,7 @@ export function SettingsModal() {
                   </label>
                   <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
                     <div>
-                      <div className="font-medium text-ink">Lean Context Mode (F09)</div>
+                      <div className="font-medium text-ink">Lean Context Mode</div>
                       <div className="text-[11px] text-ink3">
                         Gunakan context window terkecil di combo sebagai budget & pangkas output tool panjang.
                       </div>
@@ -816,7 +881,7 @@ export function SettingsModal() {
 
                 <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
                   <label className="space-y-1">
-                    <span className="text-ink3">Auto-Compact Threshold (%) — F08</span>
+                    <span className="text-ink3">Auto-Compact Threshold (%)</span>
                     <input
                       type="number"
                       min={50}
@@ -830,7 +895,7 @@ export function SettingsModal() {
                     />
                   </label>
                   <label className="space-y-1">
-                    <span className="text-ink3">Loop Pause Repeats — F10</span>
+                    <span className="text-ink3">Loop Pause Repeats</span>
                     <input
                       type="number"
                       min={2}
@@ -844,6 +909,450 @@ export function SettingsModal() {
                     />
                   </label>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {rail === "verify" && (
+            <div className="mt-4 space-y-5">
+              {/* Auto-Verify */}
+              <div className="rounded-xl border border-line bg-well p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[12px] font-semibold text-ink">Auto-Verify Setelah Edit</h3>
+                    <p className="font-mono text-[10px] text-ink3">
+                      {verifyConfig?.cwd || "Pilih proyek untuk mengatur perintah verifikasi"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={verifyRunning}
+                    onClick={() => void runVerifyNow()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-[12px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
+                  >
+                    <Play size={11} strokeWidth={1.8} />
+                    {verifyRunning ? "Menjalankan…" : "Jalankan Sekarang"}
+                  </button>
+                </div>
+
+                <label className="mt-3 flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2 text-[12px]">
+                  <div>
+                    <div className="font-medium text-ink">Aktifkan Verifikasi Otomatis</div>
+                    <div className="text-[11px] text-ink3">
+                      Jalankan check setelah perubahan kode dan minta agent memperbaiki error secara otomatis.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={verifyConfig?.enabled ?? false}
+                    onChange={(e) => void updateVerifyConfig({ enabled: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--primary)]"
+                  />
+                </label>
+
+                <div className="mt-3">
+                  <label className="mb-1 block text-[11px] font-medium text-ink2">
+                    Perintah Verifikasi (satu per baris)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={verifyCmdsText}
+                    onChange={(e) => {
+                      setVerifyCmdsText(e.target.value);
+                      setVerifySaved(false);
+                    }}
+                    placeholder={"npm run typecheck\nnpm run test"}
+                    className="w-full rounded-lg border border-line bg-surface p-2 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+                  />
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const cmds = verifyCmdsText
+                          .split("\n")
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        await updateVerifyConfig({ commands: cmds });
+                        setVerifySaved(true);
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-elev px-3 text-[12px] font-medium text-ink hover:border-primary-border"
+                    >
+                      <Check size={12} />
+                      Simpan Perintah
+                    </button>
+                    <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-ink3">
+                      Max auto-fix retry:
+                      <input
+                        type="number"
+                        min={0}
+                        max={5}
+                        value={verifyConfig?.maxRetries ?? 2}
+                        onChange={(e) =>
+                          void updateVerifyConfig({ maxRetries: Number(e.target.value) || 0 })
+                        }
+                        className="h-7 w-14 rounded border border-line bg-surface px-2 font-mono text-ink"
+                      />
+                    </label>
+                    {verifySaved && <span className="text-[11px] text-success">Tersimpan.</span>}
+                  </div>
+                </div>
+
+                {lastVerifyRun && (
+                  <div className="mt-3 space-y-1.5 border-t border-line pt-3">
+                    <div
+                      className={`text-[11px] font-semibold ${lastVerifyRun.passed ? "text-success" : "text-danger"}`}
+                    >
+                      Hasil Terakhir: {lastVerifyRun.passed ? "Semua Lulus" : "Ada Kegagalan"}
+                    </div>
+                    {lastVerifyRun.checks.map((c, idx) => (
+                      <div key={idx} className="rounded-lg border border-line bg-surface p-2 font-mono text-[11px]">
+                        <div className="flex items-center gap-2">
+                          <span className={c.ok ? "text-success" : "text-danger"}>
+                            {c.ok ? "PASS" : `FAIL (${c.exitCode ?? 1})`}
+                          </span>
+                          <span className="flex-1 truncate text-ink">{c.command}</span>
+                          <span className="text-[10px] text-ink3">{(c.durationMs / 1000).toFixed(1)}s</span>
+                        </div>
+                        {!c.ok && c.output && (
+                          <pre className="mt-1.5 max-h-28 overflow-auto whitespace-pre-wrap text-[10px] text-danger">
+                            {c.output}
+                          </pre>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* User Hooks */}
+              <div className="rounded-xl border border-line bg-well p-4">
+                <h3 className="text-[12px] font-semibold text-ink">Hooks Otomatis ({hooks.length})</h3>
+                <p className="mt-0.5 text-[11px] text-ink3">
+                  Jalankan skrip pada event <code className="font-mono">before_tool</code> (exit non-zero memblokir),{" "}
+                  <code className="font-mono">after_edit</code> (mis. formatter),{" "}
+                  <code className="font-mono">on_finish</code>, atau <code className="font-mono">on_error</code>.
+                </p>
+
+                <div className="mt-3 space-y-1.5">
+                  {hooks.map((h) => (
+                    <div
+                      key={h.id}
+                      className="flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-[11px]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={h.enabled}
+                        onChange={(e) =>
+                          void saveHook({
+                            id: h.id,
+                            name: h.name,
+                            event: h.event,
+                            command: h.command,
+                            matcher: h.matcher,
+                            enabled: e.target.checked,
+                            projectScoped: Boolean(h.cwd),
+                          })
+                        }
+                        className="h-3.5 w-3.5 accent-[var(--primary)]"
+                      />
+                      <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-primary">
+                        {h.event}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-ink">
+                          {h.name} {h.matcher ? <span className="font-mono text-[10px] text-ink3">({h.matcher})</span> : null}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-ink3">{h.command}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void deleteHook(h.id)}
+                        aria-label={`Hapus hook ${h.name}`}
+                        className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  ))}
+                  {hooks.length === 0 && (
+                    <p className="text-[11px] text-ink3">Belum ada hook kustom terdaftar.</p>
+                  )}
+                </div>
+
+                <form
+                  className="mt-3 grid gap-2 border-t border-line pt-3 sm:grid-cols-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!newHookName.trim() || !newHookCmd.trim()) return;
+                    void saveHook({
+                      name: newHookName.trim(),
+                      event: newHookEvent,
+                      command: newHookCmd.trim(),
+                      ...(newHookMatcher.trim() ? { matcher: newHookMatcher.trim() } : {}),
+                      enabled: true,
+                      projectScoped: true,
+                    });
+                    setNewHookName("");
+                    setNewHookMatcher("");
+                    setNewHookCmd("");
+                  }}
+                >
+                  <input
+                    value={newHookName}
+                    onChange={(e) => setNewHookName(e.target.value)}
+                    placeholder="Nama hook (mis. Auto Prettier)"
+                    className="h-8 rounded-md border border-line bg-surface px-2.5 text-[11px] text-ink outline-none focus:border-primary"
+                  />
+                  <select
+                    value={newHookEvent}
+                    onChange={(e) => setNewHookEvent(e.target.value as HookEventType)}
+                    className="h-8 rounded-md border border-line bg-surface px-2 text-[11px] text-ink outline-none focus:border-primary"
+                  >
+                    <option value="after_edit">after_edit</option>
+                    <option value="before_tool">before_tool</option>
+                    <option value="on_finish">on_finish</option>
+                    <option value="on_error">on_error</option>
+                  </select>
+                  <input
+                    value={newHookMatcher}
+                    onChange={(e) => setNewHookMatcher(e.target.value)}
+                    placeholder="Matcher opsional (mis. *.ts, Bash, *)"
+                    className="h-8 rounded-md border border-line bg-surface px-2.5 font-mono text-[11px] text-ink outline-none focus:border-primary"
+                  />
+                  <input
+                    value={newHookCmd}
+                    onChange={(e) => setNewHookCmd(e.target.value)}
+                    placeholder="Perintah shell (mis. npx prettier --write $CLAUDE_HOOK_FILE)"
+                    className="h-8 rounded-md border border-line bg-surface px-2.5 font-mono text-[11px] text-ink outline-none focus:border-primary"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newHookName.trim() || !newHookCmd.trim()}
+                    className="inline-flex h-8 items-center justify-center gap-1 rounded-md bg-primary px-3 text-[11px] font-medium text-on-primary hover:bg-primary-hover disabled:bg-elev disabled:text-ink3 sm:col-span-2"
+                  >
+                    <Plus size={12} />
+                    Tambah Hook Proyek
+                  </button>
+                </form>
+
+                {hookRuns.length > 0 && (
+                  <div className="mt-3 border-t border-line pt-2.5">
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-ink3">
+                      Eksekusi Terbaru
+                    </div>
+                    <div className="max-h-28 space-y-1 overflow-y-auto font-mono text-[10px]">
+                      {hookRuns.slice(0, 6).map((r, i) => (
+                        <div key={i} className="flex items-center gap-2 text-ink2">
+                          <span className={r.ok ? "text-success" : "text-danger"}>
+                            {r.ok ? "OK" : "BLOCKED"}
+                          </span>
+                          <span>{r.hookName}</span>
+                          <span className="text-ink3">({r.event})</span>
+                          <span className="ml-auto truncate text-ink3">{r.output || "—"}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {rail === "memory" && (
+            <div className="mt-4 space-y-5">
+              {/* Project Context Files (CLAUDE.md & AGENTS.md) */}
+              <div className="rounded-xl border border-line bg-well p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[12px] font-semibold text-ink">
+                      File Instruksi Proyek (CLAUDE.md & AGENTS.md)
+                    </h3>
+                    <p className="text-[11px] text-ink3">
+                      Dimuat otomatis dari folder proyek, parent folder, dan ~/.claude/ di setiap sesi baru.
+                    </p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void generateContextFile("CLAUDE.md", false)}
+                      className="h-7 rounded-md border border-line2 bg-elev px-2 text-[11px] text-ink hover:border-primary-border"
+                    >
+                      Generate CLAUDE.md
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void generateContextFile("AGENTS.md", false)}
+                      className="h-7 rounded-md border border-line2 bg-elev px-2 text-[11px] text-ink hover:border-primary-border"
+                    >
+                      Generate AGENTS.md
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-3 space-y-1.5">
+                  {contextFiles.map((f) => (
+                    <div
+                      key={f.path}
+                      className="flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-[11px]"
+                    >
+                      <FileText size={13} className="shrink-0 text-primary" />
+                      <span className="font-mono font-medium text-ink">{f.name}</span>
+                      <span className="rounded bg-elev px-1.5 py-0.5 text-[10px] text-ink3">{f.scope}</span>
+                      <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink3">{f.path}</span>
+                      {f.scope === "project" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCtxName(f.name);
+                            setEditingCtxBody(f.content);
+                          }}
+                          className="rounded border border-line2 bg-elev px-2 py-0.5 text-[10px] text-ink2 hover:text-primary"
+                        >
+                          Edit
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {contextFiles.length === 0 && (
+                    <p className="text-[11px] text-ink3">
+                      Belum ada CLAUDE.md atau AGENTS.md ditemukan. Klik Generate untuk membuat draf awal.
+                    </p>
+                  )}
+                </div>
+
+                {editingCtxName && (
+                  <div className="mt-3 rounded-lg border border-line2 bg-surface p-3">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-ink">
+                      <span>Edit {editingCtxName}</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingCtxName(null)}
+                        className="text-ink3 hover:text-ink"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <textarea
+                      rows={6}
+                      value={editingCtxBody}
+                      onChange={(e) => setEditingCtxBody(e.target.value)}
+                      className="w-full rounded-md border border-line bg-well p-2 font-mono text-[11px] text-ink outline-none focus:border-primary"
+                    />
+                    <div className="mt-2 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingCtxName(null)}
+                        className="rounded-md px-2.5 py-1 text-[11px] text-ink3 hover:text-ink"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await saveContextFile(editingCtxName, editingCtxBody);
+                          if (ok) setEditingCtxName(null);
+                        }}
+                        className="rounded-md bg-primary px-3 py-1 text-[11px] font-medium text-on-primary hover:bg-primary-hover"
+                      >
+                        Simpan {editingCtxName}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Cross-Session Memory */}
+              <div className="rounded-xl border border-line bg-well p-4">
+                <h3 className="text-[12px] font-semibold text-ink">
+                  Cross-Session Memory ({memories.length})
+                </h3>
+                <p className="mt-0.5 text-[11px] text-ink3">
+                  Preferensi user & keputusan proyek disimpan sebagai file markdown ringan dan otomatis diterapkan di
+                  sesi berikutnya.
+                </p>
+
+                <div className="mt-3 max-h-[180px] space-y-1.5 overflow-y-auto">
+                  {memories.map((m) => (
+                    <div
+                      key={`${m.scope}:${m.id}`}
+                      className="rounded-lg border border-line bg-surface p-2.5 text-[11px]"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            m.scope === "global"
+                              ? "bg-info-bg text-info"
+                              : "bg-primary-subtle text-primary"
+                          }`}
+                        >
+                          {m.scope}
+                        </span>
+                        <span className="flex-1 truncate font-medium text-ink">{m.title}</span>
+                        <button
+                          type="button"
+                          onClick={() => void deleteMemory(m.id, m.scope)}
+                          aria-label={`Hapus memory ${m.title}`}
+                          className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                      <p className="mt-1 whitespace-pre-wrap text-ink2">{m.content}</p>
+                    </div>
+                  ))}
+                  {memories.length === 0 && (
+                    <p className="text-[11px] text-ink3">Belum ada catatan memory tersimpan.</p>
+                  )}
+                </div>
+
+                <form
+                  className="mt-3 space-y-2 border-t border-line pt-3"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!newMemTitle.trim() || !newMemContent.trim()) return;
+                    const ok = await saveMemory({
+                      scope: newMemScope,
+                      title: newMemTitle.trim(),
+                      content: newMemContent.trim(),
+                    });
+                    if (ok) {
+                      setNewMemTitle("");
+                      setNewMemContent("");
+                    }
+                  }}
+                >
+                  <div className="flex gap-2">
+                    <select
+                      value={newMemScope}
+                      onChange={(e) => setNewMemScope(e.target.value as MemoryScope)}
+                      className="h-8 rounded-md border border-line bg-surface px-2 text-[11px] text-ink outline-none focus:border-primary"
+                    >
+                      <option value="project">Proyek ini</option>
+                      <option value="global">Global (semua proyek)</option>
+                    </select>
+                    <input
+                      value={newMemTitle}
+                      onChange={(e) => setNewMemTitle(e.target.value)}
+                      placeholder="Judul preferensi / keputusan…"
+                      className="h-8 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[11px] text-ink outline-none focus:border-primary"
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={newMemContent}
+                    onChange={(e) => setNewMemContent(e.target.value)}
+                    placeholder="Isi aturan atau keputusan (mis. Selalu gunakan Bahasa Indonesia & pnpm)…"
+                    className="w-full rounded-md border border-line bg-surface p-2 text-[11px] text-ink outline-none focus:border-primary"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newMemTitle.trim() || !newMemContent.trim()}
+                    className="inline-flex h-8 items-center gap-1 rounded-md bg-primary px-3 text-[11px] font-medium text-on-primary hover:bg-primary-hover disabled:bg-elev disabled:text-ink3"
+                  >
+                    <Plus size={12} />
+                    Simpan Memory
+                  </button>
+                </form>
               </div>
             </div>
           )}
@@ -957,7 +1466,7 @@ export function SettingsModal() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <span className="block text-[12px] font-semibold text-ink">
-                      P0 Safety Guardrails & Aturan Proyek
+                      Safety Guardrails & Aturan Proyek
                     </span>
                     <span className="block font-mono text-[10px] text-ink3">
                       {projectSafetyPolicy?.cwd || "Pilih proyek untuk mengatur kebijakan"}
@@ -968,7 +1477,7 @@ export function SettingsModal() {
                 <div className="mt-3 space-y-2 text-[12px]">
                   <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
                     <div>
-                      <div className="font-medium text-ink">Secret Protection (F04)</div>
+                      <div className="font-medium text-ink">Secret Protection</div>
                       <div className="text-[11px] text-ink3">
                         Blokir akses file .env*, *.pem, id_rsa*, credentials & redaksi API key otomatis.
                       </div>
@@ -984,7 +1493,7 @@ export function SettingsModal() {
                   </label>
                   <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
                     <div>
-                      <div className="font-medium text-ink">Workspace Sandbox (F05)</div>
+                      <div className="font-medium text-ink">Workspace Sandbox</div>
                       <div className="text-[11px] text-ink3">
                         Blokir path traversal (../), symlink escape, dan tulis file di luar folder proyek.
                       </div>

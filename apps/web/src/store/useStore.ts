@@ -8,31 +8,42 @@ import type {
   ActionClass,
   CheckpointSummary,
   ClaudeConfigSummary,
+  ContextFileEntry,
   FileContentResult,
   FileTreeResult,
   GitDiffResult,
   GitStatusResult,
+  HookExecutionLog,
   JsonObject,
   ListModelsResult,
+  MemoryEntry,
+  MemoryScope,
   PermissionDecision,
   PermissionDenial,
   PermissionRequestPayload,
   ProjectPermissionBehavior,
   ProjectSafetyPolicy,
+  ProjectVerifyConfig,
   RewindMode,
   RouterStatus,
   RoutingConfig,
   RoutingState,
+  RunSubagentResult,
+  SaveMemoryInput,
+  SaveUserHookInput,
   SessionContextState,
   SessionEffort,
   SessionEventEnvelope,
   SessionPermissionMode,
   SessionSummary,
+  SubagentRole,
   UiEvent,
   UiSession,
   UpdateRouterAliasesInput,
   UsageLimits,
   UsageSummary,
+  UserHook,
+  VerifyRunResult,
   WorkspaceFolder,
 } from "../lib/transport/types";
 
@@ -398,6 +409,17 @@ interface StoreState {
   compacting: boolean;
   messageModelOverride?: string;
 
+  /* Kualitas Hasil: Auto-Verify, Context Files, Cross-Session Memory, Hooks, Subagents. */
+  verifyConfig: ProjectVerifyConfig | null;
+  lastVerifyRun: VerifyRunResult | null;
+  verifyRunning: boolean;
+  contextFiles: ContextFileEntry[];
+  memories: MemoryEntry[];
+  hooks: UserHook[];
+  hookRuns: HookExecutionLog[];
+  subagentRunning: boolean;
+  subagentResults: RunSubagentResult[];
+
   setActiveSession(id: string): void;
   newSession(cwdOverride?: string): Promise<string | null>;
   deleteSession(sessionId: string): Promise<void>;
@@ -440,6 +462,27 @@ interface StoreState {
   compactActiveSession(): Promise<boolean>;
   clearLoopAlert(): Promise<void>;
   setMessageModelOverride(model?: string): void;
+  approvePlanAndExecute(targetMode?: "manual" | "acceptEdits"): Promise<boolean>;
+  refreshVerifyConfig(cwdOverride?: string): Promise<void>;
+  updateVerifyConfig(
+    patch: { enabled?: boolean; commands?: string[]; maxRetries?: number },
+    cwdOverride?: string,
+  ): Promise<void>;
+  runVerifyNow(cwdOverride?: string): Promise<VerifyRunResult | null>;
+  refreshContextFiles(cwdOverride?: string): Promise<void>;
+  generateContextFile(
+    fileName: "CLAUDE.md" | "AGENTS.md",
+    overwrite?: boolean,
+  ): Promise<boolean>;
+  saveContextFile(fileName: "CLAUDE.md" | "AGENTS.md", content: string): Promise<boolean>;
+  refreshMemories(cwdOverride?: string): Promise<void>;
+  saveMemory(input: Omit<SaveMemoryInput, "cwd">): Promise<boolean>;
+  deleteMemory(id: string, scope: MemoryScope): Promise<void>;
+  refreshHooks(cwdOverride?: string): Promise<void>;
+  saveHook(input: Omit<SaveUserHookInput, "cwd"> & { projectScoped?: boolean }): Promise<void>;
+  deleteHook(hookId: string): Promise<void>;
+  runSubagent(role: SubagentRole, prompt: string): Promise<void>;
+  clearSubagentResults(): void;
   refreshRouterStatus(): Promise<RouterStatus | null>;
   refreshModels(refresh?: boolean): Promise<void>;
   saveAliases(input: UpdateRouterAliasesInput): Promise<boolean>;
@@ -596,6 +639,16 @@ export const useStore = create<StoreState>()((set, get) => ({
   sessionContext: null,
   compacting: false,
   messageModelOverride: undefined,
+
+  verifyConfig: null,
+  lastVerifyRun: null,
+  verifyRunning: false,
+  contextFiles: [],
+  memories: [],
+  hooks: [],
+  hookRuns: [],
+  subagentRunning: false,
+  subagentResults: [],
 
   setActiveSession(id) {
     set({ activeSessionId: id, ...closeMobileDrawers() });
@@ -1230,6 +1283,221 @@ export const useStore = create<StoreState>()((set, get) => ({
     set({ messageModelOverride: model && model.trim() !== "" ? model.trim() : undefined });
   },
 
+  async approvePlanAndExecute(targetMode = "manual") {
+    if (typeof client.setSessionPermissionMode !== "function") return false;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return false;
+    try {
+      const execPrompt =
+        "Rencana disetujui. Silakan eksekusi langkah-langkah tersebut sekarang secara berurutan.";
+      await client.setSessionPermissionMode(sid, targetMode, execPrompt);
+      set((s) => ({
+        sessions: s.sessions.map((x) =>
+          x.sessionId === sid ? { ...x, permissionMode: targetMode, status: "running" as const } : x,
+        ),
+        timelines: {
+          ...s.timelines,
+          [sid]: [
+            ...(s.timelines[sid] ?? []),
+            { kind: "user", id: uid("u"), text: execPrompt },
+          ],
+        },
+        lastRestoreNotice:
+          targetMode === "acceptEdits"
+            ? "Rencana disetujui — sesi beralih ke mode Accept Edits."
+            : "Rencana disetujui — sesi beralih ke mode Ask.",
+      }));
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyetujui rencana" });
+      return false;
+    }
+  },
+
+  async refreshVerifyConfig(cwdOverride) {
+    if (typeof client.getVerifyConfig !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const cfg = await client.getVerifyConfig(cwd);
+      set({ verifyConfig: cfg });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async updateVerifyConfig(patch, cwdOverride) {
+    if (typeof client.updateVerifyConfig !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const cfg = await client.updateVerifyConfig({ cwd, ...patch });
+      set({ verifyConfig: cfg });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan konfigurasi verifikasi" });
+    }
+  },
+
+  async runVerifyNow(cwdOverride) {
+    if (typeof client.runVerifyNow !== "function") return null;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return null;
+    set({ verifyRunning: true });
+    try {
+      const res = await client.runVerifyNow(cwd);
+      set({ lastVerifyRun: res, verifyRunning: false });
+      return res;
+    } catch (err) {
+      set({
+        verifyRunning: false,
+        actionError: err instanceof Error ? err.message : "Verifikasi gagal dijalankan",
+      });
+      return null;
+    }
+  },
+
+  async refreshContextFiles(cwdOverride) {
+    if (typeof client.getProjectContextFiles !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const res = await client.getProjectContextFiles(cwd);
+      set({ contextFiles: res.files });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async generateContextFile(fileName, overwrite = false) {
+    if (typeof client.generateContextFile !== "function") return false;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return false;
+    try {
+      await client.generateContextFile({ cwd, fileName, overwrite });
+      await get().refreshContextFiles(cwd);
+      set({ lastRestoreNotice: `${fileName} berhasil dibuat di proyek aktif.` });
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : `Gagal membuat ${fileName}` });
+      return false;
+    }
+  },
+
+  async saveContextFile(fileName, content) {
+    if (typeof client.saveContextFile !== "function") return false;
+    const cwd = activeCwdOf(get()).trim();
+    if (!cwd) return false;
+    try {
+      await client.saveContextFile({ cwd, fileName, content });
+      await get().refreshContextFiles(cwd);
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : `Gagal menyimpan ${fileName}` });
+      return false;
+    }
+  },
+
+  async refreshMemories(cwdOverride) {
+    if (typeof client.listMemories !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    try {
+      const res = await client.listMemories(cwd || undefined);
+      set({ memories: res.memories });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async saveMemory(input) {
+    if (typeof client.saveMemory !== "function") return false;
+    const cwd = activeCwdOf(get()).trim();
+    try {
+      await client.saveMemory({
+        ...input,
+        ...(input.scope === "project" && cwd ? { cwd } : {}),
+      });
+      await get().refreshMemories(cwd);
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan memory" });
+      return false;
+    }
+  },
+
+  async deleteMemory(id, scope) {
+    if (typeof client.deleteMemory !== "function") return;
+    const cwd = activeCwdOf(get()).trim();
+    try {
+      await client.deleteMemory({ id, scope, ...(scope === "project" && cwd ? { cwd } : {}) });
+      await get().refreshMemories(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menghapus memory" });
+    }
+  },
+
+  async refreshHooks(cwdOverride) {
+    if (typeof client.listHooks !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    try {
+      const res = await client.listHooks(cwd || undefined);
+      set({ hooks: res.hooks, hookRuns: res.recentRuns });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async saveHook(input) {
+    if (typeof client.saveHook !== "function") return;
+    const cwd = activeCwdOf(get()).trim();
+    try {
+      const { projectScoped, ...rest } = input;
+      const res = await client.saveHook({
+        ...rest,
+        ...(projectScoped && cwd ? { cwd } : {}),
+      });
+      set({ hooks: res.hooks, hookRuns: res.recentRuns });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan hook" });
+    }
+  },
+
+  async deleteHook(hookId) {
+    if (typeof client.deleteHook !== "function") return;
+    try {
+      const res = await client.deleteHook(hookId);
+      set({ hooks: res.hooks, hookRuns: res.recentRuns });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menghapus hook" });
+    }
+  },
+
+  async runSubagent(role, prompt) {
+    if (typeof client.runSubagents !== "function") return;
+    let sid = get().activeSessionId.trim();
+    if (!sid) {
+      const created = await get().newSession();
+      if (!created) return;
+      sid = created;
+    }
+    set({ subagentRunning: true });
+    try {
+      const res = await client.runSubagents(sid, [{ role, prompt }]);
+      set((s) => ({
+        subagentRunning: false,
+        subagentResults: [...res.results, ...s.subagentResults].slice(0, 8),
+      }));
+    } catch (err) {
+      set({
+        subagentRunning: false,
+        actionError: err instanceof Error ? err.message : "Subagent gagal dijalankan",
+      });
+    }
+  },
+
+  clearSubagentResults() {
+    set({ subagentResults: [] });
+  },
+
   async refreshRouterStatus() {
     set({ routerLoading: true });
     try {
@@ -1516,6 +1784,10 @@ export const useStore = create<StoreState>()((set, get) => ({
       void get().refreshProjectSafetyPolicy();
       void get().refreshUsageSummary();
       void get().refreshRoutingState();
+      void get().refreshVerifyConfig();
+      void get().refreshContextFiles();
+      void get().refreshMemories();
+      void get().refreshHooks();
     }
   },
   setSideChatOpen(open) {

@@ -33,6 +33,20 @@ import type {
   UsageLimits,
   UsageSummary,
 } from "./efficiency.js";
+import type {
+  ContextFileEntry,
+  ListHooksResult,
+  ListMemoriesResult,
+  MemoryEntry,
+  MemoryScope,
+  ProjectContextFilesResult,
+  ProjectVerifyConfig,
+  RunSubagentInput,
+  RunSubagentResult,
+  SaveMemoryInput,
+  SaveUserHookInput,
+  VerifyRunResult,
+} from "./quality.js";
 import { jsonObjectSchema } from "./json.js";
 import {
   permissionDecisionSchema,
@@ -342,4 +356,39 @@ export interface BackendClient {
   getSessionContextState?(sessionId: string): Promise<SessionContextState>;
   compactSession?(sessionId: string): Promise<CompactSessionResult>;
   clearLoopAlert?(sessionId: string): Promise<{ ok: boolean }>;
+  /** P2: Plan mode transition, Auto-Verify, Context Files, Memory, Hooks, Subagents. */
+  setSessionPermissionMode?(
+    sessionId: string,
+    permissionMode: SessionPermissionMode,
+    executePrompt?: string,
+  ): Promise<{ ok: boolean; permissionMode: SessionPermissionMode }>;
+  getVerifyConfig?(cwd: string): Promise<ProjectVerifyConfig>;
+  updateVerifyConfig?(input: {
+    cwd: string;
+    enabled?: boolean;
+    commands?: string[];
+    maxRetries?: number;
+  }): Promise<ProjectVerifyConfig>;
+  runVerifyNow?(cwd: string, commands?: string[]): Promise<VerifyRunResult>;
+  getProjectContextFiles?(cwd: string): Promise<ProjectContextFilesResult>;
+  generateContextFile?(input: {
+    cwd: string;
+    fileName?: "CLAUDE.md" | "AGENTS.md";
+    overwrite?: boolean;
+  }): Promise<ContextFileEntry>;
+  saveContextFile?(input: {
+    cwd: string;
+    fileName: "CLAUDE.md" | "AGENTS.md";
+    content: string;
+  }): Promise<ContextFileEntry>;
+  listMemories?(cwd?: string): Promise<ListMemoriesResult>;
+  saveMemory?(input: SaveMemoryInput): Promise<MemoryEntry>;
+  deleteMemory?(input: { id: string; scope: MemoryScope; cwd?: string }): Promise<{ deleted: boolean }>;
+  listHooks?(cwd?: string): Promise<ListHooksResult>;
+  saveHook?(input: SaveUserHookInput): Promise<ListHooksResult>;
+  deleteHook?(hookId: string): Promise<ListHooksResult>;
+  runSubagents?(
+    sessionId: string,
+    tasks: RunSubagentInput[],
+  ): Promise<{ results: RunSubagentResult[] }>;
 }

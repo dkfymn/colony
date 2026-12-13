@@ -19,8 +19,11 @@ import {
   GitFork,
   History,
   Paperclip,
+  Play,
+  RefreshCw,
   RotateCcw,
   Settings,
+  Sparkles,
   X,
 } from "lucide-react";
 import { useStore, type TextItem, type ThinkingItem, type TimelineItem } from "../store/useStore";
@@ -158,13 +161,26 @@ export function Timeline() {
   const sessionContext = useStore((s) => s.sessionContext);
   const clearLoopAlert = useStore((s) => s.clearLoopAlert);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
+  const approvePlanAndExecute = useStore((s) => s.approvePlanAndExecute);
+  const lastVerifyRun = useStore((s) => s.lastVerifyRun);
+  const verifyRunning = useStore((s) => s.verifyRunning);
+  const runVerifyNow = useStore((s) => s.runVerifyNow);
+  const subagentRunning = useStore((s) => s.subagentRunning);
+  const subagentResults = useStore((s) => s.subagentResults);
+  const clearSubagentResults = useStore((s) => s.clearSubagentResults);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const isRunning = activeSession?.status === "running" || activeSession?.status === "waiting_approval";
   const modelLabel = activeSession?.model || sessionContext?.activeModel || preferredModel || "9router";
+  const isRealBackend = resolveBackendMode() !== "mock";
+  const effectiveVerify = lastVerifyRun ?? sessionContext?.lastVerification ?? null;
+  const showPlanApprove =
+    isRealBackend &&
+    activeSession?.permissionMode === "plan" &&
+    !isRunning &&
+    items.some((x) => x.kind === "text");
   const [rewindMenuId, setRewindMenuId] = useState<string | null>(null);
   const [rewinding, setRewinding] = useState(false);
-  const isRealBackend = resolveBackendMode() !== "mock";
 
   const handleRewind = async (turnIndex: number, mode: RewindMode) => {
     setRewinding(true);
@@ -231,7 +247,7 @@ export function Timeline() {
           >
             <div className="flex items-center gap-2 font-semibold text-warning">
               <AlertTriangle size={15} strokeWidth={1.6} className="shrink-0" />
-              <span>Loop Terdeteksi — Sesi Dijeda (F10)</span>
+              <span>Loop Terdeteksi — Sesi Dijeda</span>
             </div>
             <p className="mt-1 text-ink">{sessionContext.loopAlert.reason}</p>
             <p className="mt-1 font-mono text-[11px] text-ink2">{sessionContext.loopAlert.summary}</p>
@@ -496,6 +512,119 @@ export function Timeline() {
             </div>
           );
         })}
+
+        {showPlanApprove && (
+          <div className="rounded-xl border border-primary-border bg-primary-subtle/50 px-4 py-3 text-[12px]">
+            <div className="flex items-center gap-2 font-semibold text-ink">
+              <Play size={14} strokeWidth={1.6} className="text-primary" />
+              <span>Mode Plan (Read-Only) — Menunggu Persetujuan</span>
+            </div>
+            <p className="mt-1 text-ink2">
+              Tidak ada file yang diubah selama mode Plan. Tinjau rencana di atas, lalu klik setujui untuk mulai
+              eksekusi.
+            </p>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void approvePlanAndExecute("manual")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-[12px] font-medium text-on-primary hover:bg-primary-hover"
+              >
+                <Play size={12} strokeWidth={1.8} />
+                Setujui & Jalankan (Ask)
+              </button>
+              <button
+                type="button"
+                onClick={() => void approvePlanAndExecute("acceptEdits")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line2 bg-surface px-3 py-1.5 text-[12px] text-ink hover:border-primary-border"
+              >
+                Setujui & Accept Edits
+              </button>
+            </div>
+          </div>
+        )}
+
+        {effectiveVerify && effectiveVerify.checks.length > 0 && (
+          <div
+            className={`rounded-xl border px-3.5 py-2.5 text-[12px] ${
+              effectiveVerify.passed
+                ? "border-success bg-success-bg/50"
+                : "border-danger bg-danger-bg/60"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {effectiveVerify.passed ? (
+                <CheckCircle2 size={14} strokeWidth={1.6} className="shrink-0 text-success" />
+              ) : (
+                <AlertCircle size={14} strokeWidth={1.6} className="shrink-0 text-danger" />
+              )}
+              <span className={`font-semibold ${effectiveVerify.passed ? "text-success" : "text-danger"}`}>
+                {effectiveVerify.passed ? "Verifikasi Proyek Lulus" : "Verifikasi Proyek Gagal"}
+              </span>
+              <span className="font-mono text-[10px] text-ink3">
+                {effectiveVerify.checks.filter((c) => c.ok).length}/{effectiveVerify.checks.length} lulus
+              </span>
+              <button
+                type="button"
+                disabled={verifyRunning}
+                onClick={() => void runVerifyNow()}
+                className="ml-auto inline-flex items-center gap-1 rounded-md border border-line2 bg-surface px-2 py-0.5 text-[11px] text-ink2 hover:text-ink disabled:opacity-50"
+              >
+                <RefreshCw size={10} className={verifyRunning ? "animate-spin" : undefined} />
+                Jalankan Ulang
+              </button>
+            </div>
+            <div className="mt-2 space-y-1 font-mono text-[11px]">
+              {effectiveVerify.checks.map((chk, idx) => (
+                <div key={idx} className="flex items-center gap-2 text-ink2">
+                  <span className={chk.ok ? "text-success" : "text-danger"}>{chk.ok ? "PASS" : "FAIL"}</span>
+                  <span className="min-w-0 flex-1 truncate">{chk.command}</span>
+                  <span className="text-[10px] text-ink3">{(chk.durationMs / 1000).toFixed(1)}s</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {(subagentRunning || subagentResults.length > 0) && (
+          <div className="rounded-xl border border-line2 bg-surface px-3.5 py-3 text-[12px]">
+            <div className="flex items-center gap-2">
+              <Sparkles size={14} strokeWidth={1.5} className="text-primary" />
+              <span className="font-semibold text-ink">
+                {subagentRunning ? "Menjalankan Subagent Terisolasi…" : "Ringkasan Subagent"}
+              </span>
+              {subagentResults.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearSubagentResults}
+                  aria-label="Tutup ringkasan subagent"
+                  className="ml-auto grid h-5 w-5 place-items-center rounded text-ink3 hover:bg-hov hover:text-ink"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+            {subagentResults.map((res, idx) => (
+              <div key={idx} className="mt-2 rounded-lg border border-line bg-well p-2.5">
+                <div className="mb-1 flex items-center gap-2">
+                  <span className="rounded bg-primary-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-primary">
+                    {res.role}
+                  </span>
+                  <span className="font-mono text-[10px] text-ink3">
+                    {(res.durationMs / 1000).toFixed(1)}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDraft(activeSessionId || "__welcome__", res.summary)}
+                    className="ml-auto rounded border border-line2 bg-surface px-2 py-0.5 text-[10px] text-ink2 hover:text-primary"
+                  >
+                    Pakai di Chat
+                  </button>
+                </div>
+                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-ink2">{res.summary}</p>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

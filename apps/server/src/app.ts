@@ -28,15 +28,22 @@ import {
 import {
   claudeConfigSummarySchema,
   compactSessionResultSchema,
+  contextFileEntrySchema,
   fileContentResultSchema,
   fileTreeResultSchema,
   gitDiffResultSchema,
   gitStatusResultSchema,
   listCheckpointsResultSchema,
+  listHooksResultSchema,
+  listMemoriesResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
   listWorkspacesResultSchema,
+  memoryEntrySchema,
+  memoryScopeSchema,
+  projectContextFilesResultSchema,
   projectSafetyPolicySchema,
+  projectVerifyConfigSchema,
   respondPermissionInputSchema,
   restoreCheckpointResultSchema,
   rewindModeSchema,
@@ -44,9 +51,14 @@ import {
   routerStatusSchema,
   routingConfigSchema,
   routingStateSchema,
+  runSubagentInputSchema,
+  runSubagentResultSchema,
+  saveMemoryInputSchema,
   saveProjectRuleInputSchema,
+  saveUserHookInputSchema,
   sendMessageInputSchema,
   sessionContextStateSchema,
+  sessionPermissionModeSchema,
   startSessionInputSchema,
   stopSessionInputSchema,
   terminalCreateResultSchema,
@@ -54,6 +66,7 @@ import {
   updateRouterAliasesResultSchema,
   usageLimitsSchema,
   usageSummarySchema,
+  verifyRunResultSchema,
   workspaceFolderSchema,
   type SessionEventEnvelope,
   type TerminalEvent,
@@ -291,6 +304,217 @@ export function createApp(deps: AppDeps): Hono {
   app.post("/v1/sessions/:id/loop/clear", (c) => {
     const sessionId = c.req.param("id");
     return c.json(deps.sessions.clearLoopAlert(sessionId));
+  });
+
+  /* ---- Quality of Results: Plan Mode, Auto-Verify, Context Files, Memory, Hooks, Subagents ---- */
+
+  app.post("/v1/sessions/:id/mode", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        permissionMode: sessionPermissionModeSchema,
+        executePrompt: z.string().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body mode sesi tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await deps.sessions.setSessionPermissionMode(
+      sessionId,
+      parsed.data.permissionMode,
+      parsed.data.executePrompt,
+    );
+    return c.json(res);
+  });
+
+  app.post("/v1/sessions/:id/subagents", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({ tasks: z.array(runSubagentInputSchema).min(1).max(6) })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body subagents tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await deps.sessions.runSubagents(sessionId, parsed.data.tasks);
+    return c.json({ results: res.results.map((r) => runSubagentResultSchema.parse(r)) });
+  });
+
+  app.get("/v1/workspace/verify/config", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const cfg = await deps.sessions.qualityManager.getVerifyConfig(safeCwd);
+    return c.json(projectVerifyConfigSchema.parse(cfg));
+  });
+
+  app.patch("/v1/workspace/verify/config", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        cwd: z.string().min(1),
+        enabled: z.boolean().optional(),
+        commands: z.array(z.string()).optional(),
+        maxRetries: z.number().int().min(0).max(5).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body verify config tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const cfg = await deps.sessions.qualityManager.updateVerifyConfig({
+      cwd: safeCwd,
+      ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+      ...(parsed.data.commands !== undefined ? { commands: parsed.data.commands } : {}),
+      ...(parsed.data.maxRetries !== undefined ? { maxRetries: parsed.data.maxRetries } : {}),
+    });
+    return c.json(projectVerifyConfigSchema.parse(cfg));
+  });
+
+  app.post("/v1/workspace/verify/run", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        cwd: z.string().min(1),
+        commands: z.array(z.string()).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body verify run tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const result = await deps.sessions.qualityManager.runVerification(
+      safeCwd,
+      parsed.data.commands,
+    );
+    return c.json(verifyRunResultSchema.parse(result));
+  });
+
+  app.get("/v1/workspace/context-files", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const res = await deps.sessions.qualityManager.loadProjectContextFiles(safeCwd);
+    return c.json(projectContextFilesResultSchema.parse(res));
+  });
+
+  app.post("/v1/workspace/context-files/generate", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        cwd: z.string().min(1),
+        fileName: z.enum(["CLAUDE.md", "AGENTS.md"]).optional(),
+        overwrite: z.boolean().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body generate context file tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const entry = await deps.sessions.qualityManager.generateProjectContextFile({
+      cwd: safeCwd,
+      ...(parsed.data.fileName !== undefined ? { fileName: parsed.data.fileName } : {}),
+      ...(parsed.data.overwrite !== undefined ? { overwrite: parsed.data.overwrite } : {}),
+    });
+    return c.json(contextFileEntrySchema.parse(entry));
+  });
+
+  app.put("/v1/workspace/context-files", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        cwd: z.string().min(1),
+        fileName: z.enum(["CLAUDE.md", "AGENTS.md"]),
+        content: z.string(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body save context file tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const entry = await deps.sessions.qualityManager.saveProjectContextFile({
+      cwd: safeCwd,
+      fileName: parsed.data.fileName,
+      content: parsed.data.content,
+    });
+    return c.json(contextFileEntrySchema.parse(entry));
+  });
+
+  app.get("/v1/memory", async (c) => {
+    const cwd = c.req.query("cwd")?.trim();
+    const safeCwd = cwd ? await deps.sessions.assertCwdAllowed(cwd) : undefined;
+    const memories = await deps.sessions.qualityManager.listMemories(safeCwd);
+    return c.json(listMemoriesResultSchema.parse({ memories }));
+  });
+
+  app.post("/v1/memory", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = saveMemoryInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body memory tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd =
+      parsed.data.scope === "project" && parsed.data.cwd
+        ? await deps.sessions.assertCwdAllowed(parsed.data.cwd)
+        : undefined;
+    const entry = await deps.sessions.qualityManager.saveMemory({
+      ...(parsed.data.id !== undefined ? { id: parsed.data.id } : {}),
+      scope: parsed.data.scope,
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
+      title: parsed.data.title,
+      content: parsed.data.content,
+    });
+    return c.json(memoryEntrySchema.parse(entry));
+  });
+
+  app.delete("/v1/memory/:id", async (c) => {
+    const id = c.req.param("id");
+    const scopeParsed = memoryScopeSchema.safeParse(c.req.query("scope") ?? "project");
+    if (!scopeParsed.success) throw validationError("Query scope memory tidak valid");
+    const cwd = c.req.query("cwd")?.trim();
+    const safeCwd =
+      scopeParsed.data === "project" && cwd ? await deps.sessions.assertCwdAllowed(cwd) : undefined;
+    const res = await deps.sessions.qualityManager.deleteMemory({
+      id,
+      scope: scopeParsed.data,
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
+    });
+    return c.json(res);
+  });
+
+  app.get("/v1/hooks", async (c) => {
+    const cwd = c.req.query("cwd")?.trim();
+    const safeCwd = cwd ? await deps.sessions.assertCwdAllowed(cwd) : undefined;
+    const res = await deps.sessions.qualityManager.listHooks(safeCwd);
+    return c.json(listHooksResultSchema.parse(res));
+  });
+
+  app.post("/v1/hooks", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = saveUserHookInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body hook tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = parsed.data.cwd
+      ? await deps.sessions.assertCwdAllowed(parsed.data.cwd)
+      : undefined;
+    const res = await deps.sessions.qualityManager.saveHook({
+      ...(parsed.data.id !== undefined ? { id: parsed.data.id } : {}),
+      name: parsed.data.name,
+      event: parsed.data.event,
+      command: parsed.data.command,
+      enabled: parsed.data.enabled,
+      ...(parsed.data.matcher !== undefined ? { matcher: parsed.data.matcher } : {}),
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
+    });
+    return c.json(listHooksResultSchema.parse(res));
+  });
+
+  app.delete("/v1/hooks/:id", async (c) => {
+    const id = c.req.param("id");
+    const res = await deps.sessions.qualityManager.deleteHook(id);
+    return c.json(listHooksResultSchema.parse(res));
   });
 
   /* ---- P0 (F01/F02): Checkpoints & Rewind ---- */
