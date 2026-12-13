@@ -1,0 +1,71 @@
+{
+  "name": "@claude-gui/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && cp src/preload.cjs dist/preload.cjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder",
+    "prepack": "npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server && npm run build --workspace=@claude-gui/web && npm run build --workspace=@claude-gui/desktop",
+    "predist": "npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server && npm run build --workspace=@claude-gui/web && npm run build --workspace=@claude-gui/desktop"
+  },
+  "dependencies": {
+    "@claude-gui/server": "*",
+    "@claude-gui/shared": "*"
+  },
+  "devDependencies": {
+    "electron": "^43.0.0",
+    "electron-builder": "^26.0.0",
+    "typescript": "^5.9.3",
+    "@types/node": "^22.20.8",
+    "vitest": "^3.2.4"
+  },
+  "build": {
+    "appId": "ai.claudecode.gui",
+    "productName": "Claude GUI",
+    "files": [
+      "dist/**",
+      "build/icon.png",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web-dist"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "../server/dist",
+        "to": "server/dist"
+      },
+      {
+        "from": "../server/package.json",
+        "to": "server/package.json"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development",
+      "icon": "build/icon.png",
+      "syncDesktopName": true
+    },
+    "asar": true,
+    "npmRebuild": false,
+    "electronVersion": "43.9.2",
+    "executableName": "claude-code-gui"
+  },
+  "description": "Claude GUI desktop (Electron) \u2014 launcher lokal server SDK 9Router",
+  "author": "Claude GUI"
+}

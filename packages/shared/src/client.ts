@@ -1,0 +1,265 @@
+import { z } from "zod";
+import { cliEventSchema, type CliEvent } from "./events.js";
+import type {
+  ListModelsResult,
+  RouterStatus,
+  UpdateRouterAliasesInput,
+  UpdateRouterAliasesResult,
+} from "./router.js";
+import { jsonObjectSchema } from "./json.js";
+import {
+  permissionDecisionSchema,
+  permissionRequestPayloadSchema,
+  permissionRequestedEventSchema,
+  permissionResolvedEventSchema,
+  type PermissionRequestedEvent,
+  type PermissionResolvedEvent,
+} from "./permission.js";
+
+/**
+ * Batas frontend <-> backend (BackendClient). Seluruh bentuk di sini adalah
+ * JSON polos agar implementasi dapat diganti transport mana pun tanpa
+ * mengubah komponen UI. File ini sengaja tidak bergantung pada transport
+ * atau stack backend apa pun.
+ */
+
+/** Mode izin sesi. Nilai mengikuti permissionMode CLI ("manual" di UI = default CLI). */
+export type SessionPermissionMode =
+  | "manual"
+  | "acceptEdits"
+  | "plan"
+  | "auto"
+  | "dontAsk"
+  | "default";
+
+export const sessionPermissionModeSchema = z.enum([
+  "manual",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "default",
+]);
+
+/** Tingkat effort reasoning per sesi/turn. */
+export type SessionEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export const sessionEffortSchema = z.enum([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export const startSessionInputSchema = z.object({
+  cwd: z.string(),
+  model: z.string().optional(),
+  effort: sessionEffortSchema.optional(),
+  permissionMode: sessionPermissionModeSchema.optional(),
+  resumeSessionId: z.string().optional(),
+  forkSession: z.boolean().optional(),
+  worktree: z.string().optional(),
+  name: z.string().optional(),
+  systemPrompt: z.string().optional(),
+});
+export type StartSessionInput = z.infer<typeof startSessionInputSchema>;
+
+export const startSessionResultSchema = z.object({
+  sessionId: z.string(),
+  cwd: z.string(),
+});
+export type StartSessionResult = z.infer<typeof startSessionResultSchema>;
+
+export const sendMessageInputSchema = z.object({
+  sessionId: z.string(),
+  text: z.string(),
+  attachments: z.array(z.string()).optional(),
+});
+export type SendMessageInput = z.infer<typeof sendMessageInputSchema>;
+
+export const sendMessageResultSchema = z.object({
+  accepted: z.boolean(),
+  queued: z.boolean().optional(),
+});
+export type SendMessageResult = z.infer<typeof sendMessageResultSchema>;
+
+export const respondPermissionInputSchema = z.object({
+  sessionId: z.string(),
+  toolUseID: z.string(),
+  decision: permissionDecisionSchema,
+});
+export type RespondPermissionInput = z.infer<typeof respondPermissionInputSchema>;
+
+export const stopSessionInputSchema = z.object({
+  sessionId: z.string(),
+});
+export type StopSessionInput = z.infer<typeof stopSessionInputSchema>;
+
+/** Status hidup sebuah sesi aktif di backend. */
+export type SessionStatus =
+  | "idle"
+  | "running"
+  | "waiting_approval"
+  | "stopped"
+  | "error";
+
+export const sessionStatusSchema = z.enum([
+  "idle",
+  "running",
+  "waiting_approval",
+  "stopped",
+  "error",
+]);
+
+export const sessionSummarySchema = z.object({
+  sessionId: z.string(),
+  cwd: z.string(),
+  title: z.string().optional(),
+  model: z.string().optional(),
+  permissionMode: sessionPermissionModeSchema.optional(),
+  status: sessionStatusSchema,
+  lastActivityAt: z.string().optional(),
+  gitBranch: z.string().optional(),
+  pendingPermission: permissionRequestPayloadSchema.optional(),
+});
+export type SessionSummary = z.infer<typeof sessionSummarySchema>;
+
+export const listSessionsResultSchema = z.object({
+  sessions: z.array(sessionSummarySchema),
+});
+export type ListSessionsResult = z.infer<typeof listSessionsResultSchema>;
+
+/**
+ * Satu entri riwayat sesi (transkrip JSONL yang dipindai backend).
+ *
+ * Mapping kind dikunci dari spike JSONL nyata Fase 0b (8 file
+ * `~/.claude/projects/<encoded-cwd>/*.jsonl`, 292 baris; lihat
+ * spike/SPIKE-JSONL.md):
+ *  - "user"      : type "user" dengan message.role === "user" (tool results
+ *                 ikut di sini: type "user" + toolUseResult + blok tool_result)
+ *  - "assistant" : type "assistant" dengan message.role === "assistant"
+ *  - "system"    : type "system" (punya subtype, TANPA message)
+ *  - "summary"   : type "ai-title" (field aiTitle) — di sampel nyata tidak
+ *                 ada type "summary"; ai-title adalah wujudnya
+ *  - "other"     : sisanya (attachment, api-request*, atis-latch,
+ *                 last-prompt, queue-operation, tools-used, cost-state)
+ *
+ * `message` selalu objek JSON: untuk user/assistant berisi field message
+ * mentah dari baris; untuk kind lain {} (informasi lengkap tetap di `raw`).
+ * `raw` adalah baris JSONL apa adanya. `timestamp`/`uuid` diambil dari field
+ * baris bila ada; baris tanpa keduanya tetap valid dengan field opsional
+ * absen. Urutan riwayat = urutan baris file.
+ * Pemetaan baris mentah menjadi entri: parseSessionHistoryLine(s) di parser.ts.
+ */
+export const sessionHistoryEntrySchema = z.object({
+  kind: z.enum(["user", "assistant", "system", "summary", "other"]),
+  timestamp: z.string().optional(),
+  uuid: z.string().optional(),
+  message: jsonObjectSchema,
+  raw: jsonObjectSchema,
+});
+export type SessionHistoryEntry = z.infer<typeof sessionHistoryEntrySchema>;
+
+export const getSessionHistoryInputSchema = z.object({
+  sessionId: z.string(),
+});
+export type GetSessionHistoryInput = z.infer<
+  typeof getSessionHistoryInputSchema
+>;
+
+export const getSessionHistoryResultSchema = z.object({
+  sessionId: z.string(),
+  entries: z.array(sessionHistoryEntrySchema),
+});
+export type GetSessionHistoryResult = z.infer<
+  typeof getSessionHistoryResultSchema
+>;
+
+/**
+ * Isi envelope event sesi: event NDJSON CLI (CliEvent, termasuk fallback
+ * unknown), kartu izin live (PermissionRequestedEvent dari callback
+ * canUseTool SDK), dan penutup terminalnya (PermissionResolvedEvent).
+ * Ketiganya berbagi seq yang sama agar tidak ada kanal terpisah dan
+ * replay/afterSeq mencakup semuanya.
+ *
+ * Alur izin di FE: permission_requested membuka kartu; permission_resolved
+ * menandainya selesai secara KANONIS — dipakai FE untuk menutup kartu bukan
+ * hanya dari respons lokal respondPermission, tetapi juga bila kartu itu
+ * dijawab dari sesi/perangkat lain yang berlangganan sesi yang sama.
+ *
+ * CATATAN KOMPATIBILITAS (breaking untuk consumer union): menambah
+ * PermissionResolvedEvent memperluas SessionEventPayload, sehingga switch
+ * eksaustif atas payload yang ditulis sebelum perubahan ini (mis. FE yang
+ * menangani permission_requested dengan resolved-locally) gagal compile
+ * sampai cabang permission_resolved ditambahkan. Itulah perilaku yang
+ * diinginkan: tidak ada resolusi izin yang boleh diam-diam terlewat.
+ */
+export type SessionEventPayload =
+  | CliEvent
+  | PermissionRequestedEvent
+  | PermissionResolvedEvent;
+
+/**
+ * Envelope satu event yang dikirim ke frontend.
+ * `seq` adalah nomor urut monoton naik PER SESI (mulai dari 1) yang
+ * ditetapkan backend. Frontend menyimpan seq terakhir dan mengirimnya
+ * sebagai `afterSeq` saat reconnect; server me-replay event yang hilang
+ * dan frontend membuang seq yang sudah dilihat (dedupe).
+ */
+export interface SessionEventEnvelope {
+  sessionId: string;
+  seq: number;
+  event: SessionEventPayload;
+}
+
+export const sessionEventEnvelopeSchema = z.object({
+  sessionId: z.string(),
+  seq: z.number().int().nonnegative(),
+  event: z.union([
+    permissionRequestedEventSchema,
+    permissionResolvedEventSchema,
+    cliEventSchema,
+  ]),
+});
+export type SessionEventEnvelopeInput = z.infer<
+  typeof sessionEventEnvelopeSchema
+>;
+
+export interface SubscribeEventsOptions {
+  /** Replay event dengan seq > afterSeq sebelum mengirim event live. */
+  afterSeq?: number;
+}
+
+export type SessionEventHandler = (envelope: SessionEventEnvelope) => void;
+
+/** Batalkan langganan event. */
+export type Unsubscribe = () => void;
+
+/**
+ * Kontrak pemanggilan backend dari frontend.
+ * Setiap method hanya memakai tipe JSON bersama di paket ini.
+ */
+export interface BackendClient {
+  startSession(input: StartSessionInput): Promise<StartSessionResult>;
+  sendMessage(input: SendMessageInput): Promise<SendMessageResult>;
+  respondPermission(
+    input: RespondPermissionInput,
+  ): Promise<{ accepted: boolean }>;
+  stopSession(input: StopSessionInput): Promise<{ stopped: boolean }>;
+  listSessions(): Promise<ListSessionsResult>;
+  getSessionHistory?(
+    input: GetSessionHistoryInput,
+  ): Promise<GetSessionHistoryResult>;
+  subscribeEvents(
+    sessionId: string,
+    handler: SessionEventHandler,
+    options?: SubscribeEventsOptions,
+  ): Unsubscribe;
+  /** Status koneksi 9Router (online/latency/alias). Token tidak pernah ikut. */
+  getRouterStatus(): Promise<RouterStatus>;
+  /** Daftar model router; `refresh:true` memaksa fetch ulang melewati cache 30s server. */
+  listModels(refresh?: boolean): Promise<ListModelsResult>;
+  /** Perbarui sebagian alias model di settings.json; hanya field yang diberikan berubah. */
+  updateRouterAliases(input: UpdateRouterAliasesInput): Promise<UpdateRouterAliasesResult>;
+}

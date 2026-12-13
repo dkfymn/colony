@@ -1,0 +1,421 @@
+/**
+ * HttpBackendClient — implementasi `BackendClient` kontrak bersama
+ * `@claude-gui/shared` untuk server nyata `apps/server` (HTTP + SSE).
+ *
+ * Token: HANYA token HTTP per-launch server (header
+ * `X-Claude-Gui-Token`), dari provider yang diberikan konstruktor atau
+ * env `VITE_CLAUDE_GUI_TOKEN` yang diisi launcher. TIDAK ADA token
+ * placeholder/fallback: tanpa token, setiap method gagal eksplisit
+ * (`MissingBackendTokenError`) SEBELUM fetch, dan subscribeEvents tidak
+ * membuka koneksi sama sekali. Browser tidak membaca
+ * `~/.claude-gui/server-token`; token service/9Router TIDAK PERNAH
+ * dibaca client-side karena token itu milik server. Tidak ada token yang
+ * di-log; pesan error hanya memuat status HTTP + pesan server, tanpa
+ * header/token/stack.
+ *
+ * subscribeEvents memakai fetch streaming (`response.body` reader), bukan
+ * EventSource: EventSource browser tidak bisa mengirim header token,
+ * sedangkan server mewajibkan header itu di semua route. Dengan reader,
+ * header token terkirim dan frame SSE `data:` di-parse client-side;
+ * komentar heartbeat (`: ping`) dan frame kosong diabaikan.
+ */
+import {
+  getSessionHistoryResultSchema,
+  listModelsResultSchema,
+  listSessionsResultSchema,
+  routerStatusSchema,
+  sendMessageResultSchema,
+  sessionEventEnvelopeSchema,
+  startSessionResultSchema,
+  updateRouterAliasesResultSchema,
+  type BackendClient,
+  type GetSessionHistoryInput,
+  type GetSessionHistoryResult,
+  type ListModelsResult,
+  type ListSessionsResult,
+  type RespondPermissionInput,
+  type RouterStatus,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionEventEnvelope,
+  type SessionEventHandler,
+  type StartSessionInput,
+  type StartSessionResult,
+  type SubscribeEventsOptions,
+  type Unsubscribe,
+  type UpdateRouterAliasesInput,
+  type UpdateRouterAliasesResult,
+} from "@claude-gui/shared";
+
+export const DEFAULT_BACKEND_BASE_URL = "http://127.0.0.1:4317";
+
+export type TokenProvider = string | (() => string);
+
+export interface HttpBackendClientOptions {
+  baseUrl?: string;
+  token?: TokenProvider;
+  fetchFn?: typeof fetch;
+}
+
+export class HttpBackendError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = "HttpBackendError";
+    this.status = status;
+    if (code !== undefined) this.code = code;
+  }
+}
+
+/**
+ * Token backend tidak tersedia. Status 0 menandai kegagalan sebelum
+ * request dikirim (bukan respons HTTP). Pesan menyebut env yang harus
+ * diisi launcher, tanpa memuat nilai token apa pun.
+ */
+export class MissingBackendTokenError extends HttpBackendError {
+  constructor() {
+    super(
+      0,
+      "Token backend tidak tersedia: set VITE_CLAUDE_GUI_TOKEN dari launcher server; request tidak dikirim",
+      "MISSING_TOKEN",
+    );
+    this.name = "MissingBackendTokenError";
+  }
+}
+
+function envValue(key: string): string | undefined {
+  try {
+    const value = (import.meta.env as Record<string, unknown> | undefined)?.[key];
+    return typeof value === "string" && value !== "" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseAccepted(value: unknown): { accepted: boolean } {
+  if (isRecord(value) && typeof value.accepted === "boolean") {
+    return { accepted: value.accepted };
+  }
+  throw new Error("bentuk respons tidak valid");
+}
+
+function parseStopped(value: unknown): { stopped: boolean } {
+  if (isRecord(value) && typeof value.stopped === "boolean") {
+    return { stopped: value.stopped };
+  }
+  throw new Error("bentuk respons tidak valid");
+}
+
+interface ServerErrorBody {
+  code?: string;
+  message?: string;
+}
+
+function serverErrorOf(value: unknown): ServerErrorBody {
+  if (!isRecord(value) || !isRecord(value.error)) return {};
+  const code = typeof value.error.code === "string" ? value.error.code : undefined;
+  const message = typeof value.error.message === "string" ? value.error.message : undefined;
+  return {
+    ...(code !== undefined ? { code } : {}),
+    ...(message !== undefined ? { message } : {}),
+  };
+}
+
+export class HttpBackendClient implements BackendClient {
+  private readonly baseUrl: string;
+  private readonly token: TokenProvider;
+  private readonly fetchFn?: typeof fetch;
+
+  constructor(
+    baseUrlOrOptions?: string | HttpBackendClientOptions,
+    token?: TokenProvider,
+    fetchFn?: typeof fetch,
+  ) {
+    const options: HttpBackendClientOptions =
+      typeof baseUrlOrOptions === "object" && baseUrlOrOptions !== null
+        ? baseUrlOrOptions
+        : { baseUrl: baseUrlOrOptions, token, fetchFn };
+    this.baseUrl = (options.baseUrl ?? envValue("VITE_API_BASE_URL") ?? DEFAULT_BACKEND_BASE_URL)
+      .replace(/\/+$/, "");
+    this.token = options.token ?? envValue("VITE_CLAUDE_GUI_TOKEN") ?? "";
+    this.fetchFn = options.fetchFn;
+  }
+
+  private resolveToken(): string | undefined {
+    const value = typeof this.token === "function" ? this.token() : this.token;
+    return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  }
+
+  private headers(hasBody: boolean): Record<string, string> {
+    const token = this.resolveToken();
+    // Tanpa token: jangan pernah mengirim request anonim ke server yang
+    // mewajibkan header token.
+    if (token === undefined) throw new MissingBackendTokenError();
+    const headers: Record<string, string> = { "X-Claude-Gui-Token": token };
+    if (hasBody) headers["content-type"] = "application/json";
+    // Origin TIDAK diset manual: browser mengirimnya sendiri dan server
+    // punya allowlist dev (5173).
+    return headers;
+  }
+
+  private async doFetch(input: string, init: RequestInit): Promise<Response> {
+    try {
+      const fetchFn = this.fetchFn ?? globalThis.fetch;
+      return await fetchFn(input, init);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") throw err;
+      const detail = err instanceof Error ? err.message : "network error";
+      throw new HttpBackendError(0, `Request gagal (${input.replace(this.baseUrl, "")}): ${detail}`);
+    }
+  }
+
+  private async readBody(response: Response): Promise<unknown> {
+    const candidate = response as unknown as {
+      json?: () => Promise<unknown>;
+      text?: () => Promise<string>;
+    };
+    if (typeof candidate.json === "function") {
+      try {
+        return await candidate.json();
+      } catch {
+        // Body kosong/non-JSON: lanjut ke text() bila tersedia.
+      }
+    }
+    if (typeof candidate.text === "function") {
+      try {
+        const text = await candidate.text();
+        return text.trim() === "" ? null : (JSON.parse(text) as unknown);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init: { method: string; body?: unknown },
+    parse: (value: unknown) => T,
+  ): Promise<T> {
+    const hasBody = init.body !== undefined;
+    const url = `${this.baseUrl}${path}`;
+    const response = await this.doFetch(url, {
+      method: init.method,
+      headers: this.headers(hasBody),
+      ...(hasBody ? { body: JSON.stringify(init.body) } : {}),
+    });
+    const data = await this.readBody(response);
+    if (!response.ok) {
+      const serverError = serverErrorOf(data);
+      const message = `HTTP ${response.status}${serverError.message ? `: ${serverError.message}` : ""}`;
+      throw new HttpBackendError(response.status, message, serverError.code);
+    }
+    try {
+      return parse(data);
+    } catch {
+      throw new HttpBackendError(
+        response.status,
+        `Respons backend tidak valid untuk ${path}`,
+      );
+    }
+  }
+
+  async startSession(input: StartSessionInput): Promise<StartSessionResult> {
+    return this.requestJson("/v1/sessions", { method: "POST", body: input }, (value) =>
+      startSessionResultSchema.parse(value),
+    );
+  }
+
+  async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
+    const body: { text: string; attachments?: string[] } = { text: input.text };
+    if (input.attachments !== undefined) body.attachments = input.attachments;
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}/messages`,
+      { method: "POST", body },
+      (value) => sendMessageResultSchema.parse(value),
+    );
+  }
+
+  async respondPermission(
+    input: RespondPermissionInput,
+  ): Promise<{ accepted: boolean }> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}/permissions/${encodeURIComponent(input.toolUseID)}/respond`,
+      { method: "POST", body: { decision: input.decision } },
+      parseAccepted,
+    );
+  }
+
+  async stopSession(input: { sessionId: string }): Promise<{ stopped: boolean }> {
+    // Body kosong boleh di server; tidak ada body berarti tanpa content-type.
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}/stop`,
+      { method: "POST" },
+      parseStopped,
+    );
+  }
+
+  async listSessions(): Promise<ListSessionsResult> {
+    return this.requestJson("/v1/sessions", { method: "GET" }, (value) =>
+      listSessionsResultSchema.parse(value),
+    );
+  }
+
+  async getSessionHistory(
+    input: GetSessionHistoryInput,
+  ): Promise<GetSessionHistoryResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}/history`,
+      { method: "GET" },
+      (value) => getSessionHistoryResultSchema.parse(value),
+    );
+  }
+
+  /* ---------------- Fase 2A: status & model 9Router ---------------- */
+
+  async getRouterStatus(): Promise<RouterStatus> {
+    return this.requestJson("/v1/router/status", { method: "GET" }, (value) =>
+      routerStatusSchema.parse(value),
+    );
+  }
+
+  async listModels(refresh?: boolean): Promise<ListModelsResult> {
+    // refresh===true -> ?refresh=1 (melewati cache 30s server); selain itu
+    // URL polos tanpa query agar cache server tetap berlaku.
+    const suffix = refresh === true ? "?refresh=1" : "";
+    return this.requestJson(`/v1/models${suffix}`, { method: "GET" }, (value) =>
+      listModelsResultSchema.parse(value),
+    );
+  }
+
+  async updateRouterAliases(
+    input: UpdateRouterAliasesInput,
+  ): Promise<UpdateRouterAliasesResult> {
+    // Partial dikirim apa adanya: field yang tidak ada berarti "jangan
+    // ubah". Validasi nilai (non-kosong) tetap milik schema server.
+    return this.requestJson(
+      "/v1/router/aliases",
+      { method: "PUT", body: input },
+      (value) => updateRouterAliasesResultSchema.parse(value),
+    );
+  }
+
+  subscribeEvents(
+    sessionId: string,
+    handler: SessionEventHandler,
+    options?: SubscribeEventsOptions,
+  ): Unsubscribe {
+    // Tanpa token: tidak boleh ada fetch sama sekali; unsubscribe no-op.
+    if (this.resolveToken() === undefined) {
+      return () => undefined;
+    }
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let cancelled = false;
+
+    const processFrame = (frame: string): void => {
+      const dataLines: string[] = [];
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice("data:".length).replace(/^ /, ""));
+        }
+        // Baris komentar heartbeat (`: ping`, `: connected`) dan baris SSE
+        // lain diabaikan.
+      }
+      const payload = dataLines.join("\n").trim();
+      if (payload === "") return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(payload) as unknown;
+      } catch {
+        return; // JSON rusak: abaikan tanpa crash.
+      }
+      const envelope = sessionEventEnvelopeSchema.safeParse(parsed);
+      if (!envelope.success) return; // Envelope tidak valid: abaikan.
+      handler(envelope.data as SessionEventEnvelope);
+    };
+
+    const run = async (): Promise<void> => {
+      const afterSeq = options?.afterSeq ?? 0;
+      const path = `/v1/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`;
+      let response: Response;
+      try {
+        response = await this.doFetch(`${this.baseUrl}${path}`, {
+          method: "GET",
+          headers: this.headers(false),
+          signal: controller.signal,
+        });
+      } catch {
+        // Abort / jaringan gagal / HTTP stream tidak terbuka: langganan
+        // berakhir diam-diam (handler hanya menerima envelope valid).
+        return;
+      }
+      if (!response.ok || response.body === null) {
+        // Mis. 401 bila token tidak diterima server, atau 404 sesi tidak
+        // dikenal: tidak ada event yang bisa diantarkan.
+        return;
+      }
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const drainFrames = (flushRemainder: boolean): void => {
+        buffer = buffer.replace(/\r\n/g, "\n");
+        let idx = buffer.indexOf("\n\n");
+        while (idx >= 0) {
+          processFrame(buffer.slice(0, idx));
+          buffer = buffer.slice(idx + 2);
+          idx = buffer.indexOf("\n\n");
+        }
+        if (flushRemainder && buffer.trim() !== "") {
+          processFrame(buffer);
+          buffer = "";
+        }
+      };
+
+      try {
+        const body = response.body as unknown as
+          | ReadableStream<Uint8Array>
+          | AsyncIterable<Uint8Array | string>;
+        if (typeof (body as ReadableStream<Uint8Array>).getReader === "function") {
+          reader = (body as ReadableStream<Uint8Array>).getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value !== undefined) {
+              buffer += decoder.decode(value, { stream: true });
+              drainFrames(false);
+            }
+            if (cancelled) break;
+          }
+          buffer += decoder.decode();
+          drainFrames(true);
+        } else if (Symbol.asyncIterator in Object(body)) {
+          for await (const chunk of body as AsyncIterable<Uint8Array | string>) {
+            buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+            drainFrames(false);
+            if (cancelled) break;
+          }
+          buffer += decoder.decode();
+          drainFrames(true);
+        }
+      } catch {
+        // Stream putus/abort: berhenti tanpa crash.
+      }
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (reader !== undefined) {
+        void reader.cancel().catch(() => undefined);
+      }
+    };
+  }
+}

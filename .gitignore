@@ -1,0 +1,6 @@
+node_modules/
+packages/shared/dist/
+apps/server/dist/
+apps/web/dist/
+apps/desktop/release/
+apps/desktop/dist/

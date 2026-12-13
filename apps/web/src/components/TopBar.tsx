@@ -1,0 +1,135 @@
+import {
+  ChevronDown,
+  FolderGit2,
+  GitBranch,
+  Layers,
+  MessageSquarePlus,
+  PanelLeft,
+  Settings,
+} from "lucide-react";
+import { useStore, type InspectorTab } from "../store/useStore";
+import { Starburst } from "./Starburst";
+
+const CHANGED_FILE_COUNT = 4;
+
+const DENSITY_LABEL: Record<string, string> = {
+  summary: "Summary",
+  normal: "Normal",
+  verbose: "Verbose",
+};
+
+const INSPECTOR_TABS: Array<{ id: InspectorTab; label: string }> = [
+  { id: "diff", label: "Diff" },
+  { id: "files", label: "Files" },
+  { id: "terminal", label: "Terminal" },
+];
+
+export function TopBar() {
+  const toggleSidebar = useStore((s) => s.toggleSidebar);
+  const density = useStore((s) => s.density);
+  const cycleDensity = useStore((s) => s.cycleDensity);
+  const inspectorTab = useStore((s) => s.inspectorTab);
+  const inspectorOpen = useStore((s) => s.inspectorOpen);
+  const setInspectorTab = useStore((s) => s.setInspectorTab);
+  const setSettingsOpen = useStore((s) => s.setSettingsOpen);
+  const sideChatOpen = useStore((s) => s.sideChatOpen);
+  const setSideChatOpen = useStore((s) => s.setSideChatOpen);
+
+  return (
+    <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-side px-3">
+      {/* Zona kiri */}
+      <button
+        type="button"
+        onClick={toggleSidebar}
+        title="Toggle sidebar (Ctrl+B)"
+        aria-label="Toggle sidebar"
+        className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+      >
+        <PanelLeft size={16} strokeWidth={1.5} />
+      </button>
+      <span className="flex shrink-0 items-center gap-2">
+        <Starburst size={18} className="text-primary" />
+        <span className="text-[13px] font-semibold text-ink">Claude Code</span>
+      </span>
+      <span className="hidden items-center gap-1.5 sm:flex" aria-label="Workspace my-app">
+        <span className="text-ink3">/</span>
+        <span className="text-[13px] text-ink2">my-app</span>
+        <span className="inline-flex items-center gap-1 rounded-full border border-line bg-elev px-2 py-0.5 font-mono text-[11px] text-info">
+          <GitBranch size={11} strokeWidth={1.5} />
+          main
+        </span>
+        <span className="hidden items-center gap-1 rounded-full border border-primary-border bg-primary-subtle px-2 py-0.5 font-mono text-[11px] text-primary lg:inline-flex">
+          <FolderGit2 size={11} strokeWidth={1.5} />
+          WT: fix-auth
+        </span>
+      </span>
+
+      <div className="flex-1" />
+
+      {/* Zona kanan */}
+      <button
+        type="button"
+        onClick={cycleDensity}
+        title="View density — klik untuk cycle (Ctrl+O)"
+        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line bg-elev px-2.5 text-[12px] text-ink2 transition-colors hover:text-ink"
+      >
+        <Layers size={13} strokeWidth={1.5} className="text-ink3" />
+        <span className="hidden md:inline">{DENSITY_LABEL[density]}</span>
+        <ChevronDown size={12} strokeWidth={1.5} className="text-ink3" />
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setSideChatOpen(!sideChatOpen)}
+        title="Side Chat (Ctrl+;)"
+        aria-pressed={sideChatOpen}
+        aria-label="Side Chat"
+        className={`grid h-7 w-7 shrink-0 place-items-center rounded-md transition-colors ${
+          sideChatOpen ? "bg-elev text-primary" : "text-ink2 hover:bg-hov hover:text-ink"
+        }`}
+      >
+        <MessageSquarePlus size={15} strokeWidth={1.5} />
+      </button>
+
+      <div
+        className="flex shrink-0 items-center rounded-lg border border-line bg-elev p-0.5"
+        role="tablist"
+        aria-label="Inspector"
+      >
+        {INSPECTOR_TABS.map((tab) => {
+          const active = inspectorOpen && inspectorTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setInspectorTab(tab.id)}
+              title={tab.id === "terminal" ? "Terminal (Ctrl+J)" : undefined}
+              className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 text-[12px] transition-colors ${
+                active ? "bg-surface font-semibold text-ink shadow-sm" : "text-ink3 hover:text-ink2"
+              }`}
+            >
+              {tab.label}
+              {tab.id === "diff" && CHANGED_FILE_COUNT > 0 && (
+                <span className="rounded-full bg-primary px-1.5 py-px font-mono text-[10px] font-semibold leading-4 text-on-primary">
+                  {CHANGED_FILE_COUNT}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <button
+        type="button"
+        onClick={() => setSettingsOpen(true)}
+        title="Settings (Ctrl+,)"
+        aria-label="Settings"
+        className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+      >
+        <Settings size={15} strokeWidth={1.5} />
+      </button>
+    </header>
+  );
+}

@@ -1,0 +1,446 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { BackendClient, PermissionDecision } from "@claude-gui/shared";
+import {
+  client,
+  handleEnvelope,
+  resetRouterFailureStreak,
+  ROUTER_OFFLINE_STREAK,
+  routerStatusAfterFailure,
+  useStore,
+  type PermissionItem,
+} from "./useStore";
+import type { RouterStatus, UiSession } from "../lib/transport/types";
+
+const ALLOW: PermissionDecision = { behavior: "allow" };
+const DENY: PermissionDecision = { behavior: "deny", message: "Jangan jalankan" };
+const TOOL_USE_ID = "toolu_bash_auth";
+
+// lastSeqBySession bersifat module-level (dedupe replay), jadi seq harus
+// monoton naik lintas test dalam file ini agar envelope tidak dibuang.
+let envelopeSeq = 0;
+
+function emitResolved(
+  sessionId: string,
+  toolUseID: string,
+  decision: PermissionDecision,
+): void {
+  envelopeSeq += 1;
+  handleEnvelope({
+    sessionId,
+    seq: envelopeSeq,
+    event: { type: "permission_resolved", toolUseID, decision },
+  });
+}
+
+function makeSessions(): UiSession[] {
+  return [
+    {
+      sessionId: "s-auth",
+      cwd: "/home/dkaary/my-app",
+      title: "Fix auth token refresh",
+      status: "waiting_approval",
+      updatedLabel: "now",
+    },
+    {
+      sessionId: "s-oauth",
+      cwd: "/home/dkaary/my-app",
+      title: "Add OAuth login",
+      status: "idle",
+      updatedLabel: "2m",
+    },
+  ];
+}
+
+function makePermissionItem(toolUseId: string = TOOL_USE_ID): PermissionItem {
+  return {
+    kind: "permission",
+    id: `perm-${toolUseId}`,
+    sessionId: "s-auth",
+    toolUseId,
+    status: "pending",
+    request: {
+      toolName: "Bash",
+      input: { command: "npm test -- auth.spec.ts" },
+      toolUseID: toolUseId,
+      suggestions: [],
+    },
+  };
+}
+
+function resetState(): void {
+  useStore.setState({
+    sessions: makeSessions(),
+    timelines: { "s-auth": [makePermissionItem()], "s-oauth": [] },
+    activeSessionId: "s-auth",
+  });
+}
+
+function permissionItem(): PermissionItem {
+  const item = (useStore.getState().timelines["s-auth"] ?? []).find((i) => i.kind === "permission");
+  if (!item || item.kind !== "permission") throw new Error("permission item hilang");
+  return item;
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  resetState();
+});
+
+describe("store.respondPermission otorisasi", () => {
+  it("wrong-session adalah no-op false tanpa memanggil client", async () => {
+    const spy = vi.spyOn(client, "respondPermission").mockResolvedValue({ accepted: true });
+    const ok = await useStore.getState().respondPermission("s-oauth", TOOL_USE_ID, ALLOW);
+    expect(ok).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    expect(permissionItem().status).toBe("pending");
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-oauth")?.status).toBe("idle");
+  });
+
+  it("toolUseID tidak dikenal pada sesi waiting_approval adalah no-op false", async () => {
+    const spy = vi.spyOn(client, "respondPermission").mockResolvedValue({ accepted: true });
+    const ok = await useStore.getState().respondPermission("s-auth", "toolu_unknown", ALLOW);
+    expect(ok).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    expect(permissionItem().status).toBe("pending");
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe(
+      "waiting_approval",
+    );
+  });
+
+  it("sesi tidak ada adalah no-op false", async () => {
+    const spy = vi.spyOn(client, "respondPermission").mockResolvedValue({ accepted: true });
+    const ok = await useStore.getState().respondPermission("s-nope", TOOL_USE_ID, ALLOW);
+    expect(ok).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("respons pertama diterima TIDAK langsung resolved; respons kedua saat responding ditolak tanpa panggilan client tambahan", async () => {
+    const spy = vi.spyOn(client, "respondPermission").mockResolvedValue({ accepted: true });
+    const first = await useStore.getState().respondPermission("s-auth", TOOL_USE_ID, ALLOW);
+    expect(first).toBe(true);
+    // Resolusi hanya dari event terminal: sebelum permission_resolved tiba,
+    // kartu tetap pending (guard responding terpasang), tanpa decision,
+    // dan sesi tetap waiting_approval.
+    expect(permissionItem().status).toBe("pending");
+    expect(permissionItem().responding).toBe(true);
+    expect(permissionItem().resolvedDecision).toBeUndefined();
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe(
+      "waiting_approval",
+    );
+
+    const second = await useStore.getState().respondPermission("s-auth", TOOL_USE_ID, ALLOW);
+    expect(second).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("client menolak mengembalikan kartu ke pending tanpa guard dan sesi ke waiting_approval", async () => {
+    vi.spyOn(client, "respondPermission").mockRejectedValue(new Error("ditolak mock"));
+    const ok = await useStore.getState().respondPermission("s-auth", TOOL_USE_ID, ALLOW);
+    expect(ok).toBe(false);
+    expect(permissionItem().status).toBe("pending");
+    expect(permissionItem().responding).toBe(false);
+    expect(permissionItem().resolvedDecision).toBeUndefined();
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe(
+      "waiting_approval",
+    );
+  });
+
+  it("client tidak accepted mengembalikan kartu ke pending tanpa guard", async () => {
+    vi.spyOn(client, "respondPermission").mockResolvedValue({ accepted: false });
+    const ok = await useStore.getState().respondPermission("s-auth", TOOL_USE_ID, ALLOW);
+    expect(ok).toBe(false);
+    expect(permissionItem().status).toBe("pending");
+    expect(permissionItem().responding).toBe(false);
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe(
+      "waiting_approval",
+    );
+  });
+});
+
+describe("store permission_resolved (resolusi kanonis)", () => {
+  it("menandai item resolved kanonis dengan decision DARI EVENT dan sesi waiting_approval menjadi running", () => {
+    const decision: PermissionDecision = {
+      behavior: "allow",
+      updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }],
+    };
+    emitResolved("s-auth", TOOL_USE_ID, decision);
+    expect(permissionItem().status).toBe("resolved");
+    expect(permissionItem().resolvedDecision).toEqual(decision);
+    expect(permissionItem().responding).toBe(false);
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe("running");
+  });
+
+  it("toolUseID tak dikenal diabaikan: tidak crash, item lain tidak berubah", () => {
+    const before = permissionItem();
+    expect(() => emitResolved("s-auth", "toolu_unknown", DENY)).not.toThrow();
+    expect(permissionItem()).toStrictEqual(before);
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe(
+      "waiting_approval",
+    );
+  });
+
+  it("permission_resolved duplikat idempoten: decision pertama dipertahankan", () => {
+    emitResolved("s-auth", TOOL_USE_ID, DENY);
+    expect(permissionItem().status).toBe("resolved");
+    expect(permissionItem().resolvedDecision).toEqual(DENY);
+
+    emitResolved("s-auth", TOOL_USE_ID, ALLOW);
+    expect(permissionItem().status).toBe("resolved");
+    expect(permissionItem().resolvedDecision).toEqual(DENY);
+  });
+
+  it("jalur lokal: guard responding dilepas event terminal, bukan oleh accepted client", async () => {
+    vi.spyOn(client, "respondPermission").mockResolvedValue({ accepted: true });
+    const ok = await useStore.getState().respondPermission("s-auth", TOOL_USE_ID, ALLOW);
+    expect(ok).toBe(true);
+    expect(permissionItem().status).toBe("pending");
+    expect(permissionItem().responding).toBe(true);
+
+    emitResolved("s-auth", TOOL_USE_ID, DENY);
+    expect(permissionItem().status).toBe("resolved");
+    expect(permissionItem().responding).toBe(false);
+    expect(permissionItem().resolvedDecision).toEqual(DENY);
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe("running");
+  });
+
+  it("multi-pending: resolved pertama tetap waiting_approval, resolved kedua menjadi running", () => {
+    useStore.setState({
+      timelines: {
+        "s-auth": [makePermissionItem("toolu_first"), makePermissionItem("toolu_second")],
+        "s-oauth": [],
+      },
+    });
+
+    emitResolved("s-auth", "toolu_first", ALLOW);
+    const items = (useStore.getState().timelines["s-auth"] ?? []).filter(
+      (i) => i.kind === "permission",
+    );
+    expect(items[0]).toMatchObject({ toolUseId: "toolu_first", status: "resolved" });
+    expect(items[1]).toMatchObject({ toolUseId: "toolu_second", status: "pending" });
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe(
+      "waiting_approval",
+    );
+
+    emitResolved("s-auth", "toolu_second", DENY);
+    const itemsAfter = (useStore.getState().timelines["s-auth"] ?? []).filter(
+      (i) => i.kind === "permission",
+    );
+    expect(itemsAfter[1]).toMatchObject({ toolUseId: "toolu_second", status: "resolved" });
+    expect(itemsAfter[1]).toMatchObject({ resolvedDecision: DENY });
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-auth")?.status).toBe("running");
+  });
+});
+
+describe("store.initializeFromBackend", () => {
+  it("server kosong mempertahankan seed persis", async () => {
+    vi.spyOn(client, "listSessions").mockResolvedValue({ sessions: [] });
+    const before = useStore.getState().sessions;
+    await useStore.getState().initializeFromBackend();
+    expect(useStore.getState().sessions).toStrictEqual(before);
+  });
+
+  it("listSessions gagal mempertahankan seed tanpa crash", async () => {
+    vi.spyOn(client, "listSessions").mockRejectedValue(new Error("server mati"));
+    const before = useStore.getState().sessions;
+    await expect(useStore.getState().initializeFromBackend()).resolves.toBeUndefined();
+    expect(useStore.getState().sessions).toStrictEqual(before);
+  });
+
+  it("merge sesi server: sesi baru masuk, pendingPermission menjadi kartu pending, history gagal ditoleransi", async () => {
+    vi.spyOn(client, "listSessions").mockResolvedValue({
+      sessions: [
+        {
+          sessionId: "srv-1",
+          cwd: "/home/dkaary/my-app",
+          status: "waiting_approval",
+          title: "Sesi server",
+          pendingPermission: {
+            toolName: "Bash",
+            input: { command: "npm test" },
+            toolUseID: "toolu_srv",
+            suggestions: [],
+          },
+        },
+      ],
+    });
+    vi.spyOn(
+      client as { getSessionHistory: NonNullable<BackendClient["getSessionHistory"]> },
+      "getSessionHistory",
+    ).mockRejectedValue(new Error("404 history"));
+    // subscribeEvents Mock untuk srv-1 tidak relevan; jangan sampai crash.
+    await useStore.getState().initializeFromBackend();
+
+    const session = useStore.getState().sessions.find((s) => s.sessionId === "srv-1");
+    expect(session?.title).toBe("Sesi server");
+    expect(session?.status).toBe("waiting_approval");
+    const item = (useStore.getState().timelines["srv-1"] ?? []).find(
+      (i) => i.kind === "permission",
+    );
+    expect(item).toMatchObject({ toolUseId: "toolu_srv", status: "pending" });
+  });
+});
+
+describe("store router Fase 2A", () => {
+  const STATUS: RouterStatus = {
+    online: true,
+    baseUrl: "http://127.0.0.1:20128/v1",
+    latencyMs: 12,
+    tokenConfigured: true,
+    aliases: { opus: "m-opus", sonnet: "m-sonnet", haiku: "m-haiku", fable: "m-fable" },
+  };
+
+  beforeEach(() => {
+    resetRouterFailureStreak();
+    useStore.setState({
+      routerStatus: null,
+      routerModels: null,
+      routerLoading: false,
+      routerError: null,
+      newSessionOptions: { cwd: "/home/dkaary/my-app" },
+    });
+  });
+
+  function setOnlineStatus(): void {
+    useStore.setState({ routerStatus: { ...STATUS, aliases: { ...STATUS.aliases } } });
+  }
+
+  it("refreshRouterStatus sukses memperbarui state dan mengembalikan status", async () => {
+    vi.spyOn(client, "getRouterStatus").mockResolvedValue(STATUS);
+    const result = await useStore.getState().refreshRouterStatus();
+    expect(result).toEqual(STATUS);
+    const state = useStore.getState();
+    expect(state.routerStatus).toEqual(STATUS);
+    expect(state.routerError).toBeNull();
+    expect(state.routerLoading).toBe(false);
+  });
+
+  it("refreshModels meneruskan argumen refresh dan memperbarui routerModels", async () => {
+    const body = {
+      aliases: STATUS.aliases,
+      models: [{ id: "m-opus", ownedBy: "9router" }],
+      fetchedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const spy = vi.spyOn(client, "listModels").mockResolvedValue(body);
+    await useStore.getState().refreshModels(true);
+    expect(spy).toHaveBeenCalledWith(true);
+    expect(useStore.getState().routerModels).toEqual(body);
+    expect(useStore.getState().routerError).toBeNull();
+  });
+
+  it("saveAliases hanya mengirim field berubah dan memperbarui aliases di status+models", async () => {
+    setOnlineStatus();
+    useStore.setState({
+      routerModels: {
+        aliases: { ...STATUS.aliases },
+        models: [],
+        fetchedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+    const finalAliases = { ...STATUS.aliases, opus: "m-opus-baru" };
+    const spy = vi
+      .spyOn(client, "updateRouterAliases")
+      .mockResolvedValue({ aliases: finalAliases });
+
+    const ok = await useStore.getState().saveAliases({ opus: "m-opus-baru" });
+
+    expect(ok).toBe(true);
+    expect(spy).toHaveBeenCalledWith({ opus: "m-opus-baru" });
+    const state = useStore.getState();
+    expect(state.routerStatus?.aliases).toEqual(finalAliases);
+    expect(state.routerModels?.aliases).toEqual(finalAliases);
+    expect(state.routerError).toBeNull();
+  });
+
+  it("saveAliases gagal mengembalikan false, error generik tanpa detail token, aliases tetap", async () => {
+    setOnlineStatus();
+    vi.spyOn(client, "updateRouterAliases").mockRejectedValue(
+      new Error("synthetic failure tok-sintetis"),
+    );
+    const ok = await useStore.getState().saveAliases({ opus: "m-baru" });
+    expect(ok).toBe(false);
+    const state = useStore.getState();
+    expect(state.routerError).toBeTruthy();
+    expect(state.routerError).not.toContain("tok-sintetis");
+    expect(state.routerStatus?.aliases).toEqual(STATUS.aliases);
+  });
+
+  it("polling: kegagalan pertama tidak menandai offline; kedua menandai offline mempertahankan data terakhir", async () => {
+    setOnlineStatus();
+    vi.spyOn(client, "getRouterStatus").mockRejectedValue(new Error("synthetic down"));
+
+    await useStore.getState().refreshRouterStatus();
+    let state = useStore.getState();
+    expect(state.routerStatus?.online).toBe(true);
+    expect(state.routerStatus?.aliases).toEqual(STATUS.aliases);
+    expect(state.routerError).toBeTruthy();
+    expect(state.routerLoading).toBe(false);
+
+    await useStore.getState().refreshRouterStatus();
+    state = useStore.getState();
+    expect(state.routerStatus?.online).toBe(false);
+    expect(state.routerStatus?.latencyMs).toBeNull();
+    expect(state.routerStatus?.baseUrl).toBe(STATUS.baseUrl);
+    expect(state.routerStatus?.aliases).toEqual(STATUS.aliases);
+  });
+
+  it("routerStatusAfterFailure langsung: streak < ambang mempertahankan previous persis", () => {
+    expect(ROUTER_OFFLINE_STREAK).toBe(2);
+    expect(routerStatusAfterFailure(STATUS, 1)).toBe(STATUS);
+    const offline = routerStatusAfterFailure(STATUS, ROUTER_OFFLINE_STREAK);
+    expect(offline?.online).toBe(false);
+    expect(offline?.baseUrl).toBe(STATUS.baseUrl);
+    expect(routerStatusAfterFailure(null, 1)).toBeNull();
+    expect(routerStatusAfterFailure(null, ROUTER_OFFLINE_STREAK)?.online).toBe(false);
+  });
+
+  it("newSession meneruskan cwd/model/effort/permissionMode ke client.startSession", async () => {
+    const spy = vi
+      .spyOn(client, "startSession")
+      .mockResolvedValue({ sessionId: "s-new", cwd: "/tmp/proj-x" });
+    useStore.getState().setNewSessionOptions({
+      cwd: "/tmp/proj-x",
+      model: "m-opus",
+      effort: "high",
+      permissionMode: "manual",
+    });
+
+    await useStore.getState().newSession();
+
+    expect(spy).toHaveBeenCalledWith({
+      cwd: "/tmp/proj-x",
+      model: "m-opus",
+      effort: "high",
+      permissionMode: "manual",
+    });
+    const session = useStore.getState().sessions.find((s) => s.sessionId === "s-new");
+    expect(session).toMatchObject({
+      cwd: "/tmp/proj-x",
+      model: "m-opus",
+      permissionMode: "manual",
+    });
+    expect(useStore.getState().activeSessionId).toBe("s-new");
+  });
+
+  it("newSession hanya dengan cwd terpilih tidak mengirim model/effort/permissionMode", async () => {
+    const spy = vi
+      .spyOn(client, "startSession")
+      .mockResolvedValue({ sessionId: "s-cwd", cwd: "/tmp/only-cwd" });
+    useStore.setState({ newSessionOptions: { cwd: "/tmp/only-cwd" } });
+
+    await useStore.getState().newSession();
+
+    expect(spy).toHaveBeenCalledWith({ cwd: "/tmp/only-cwd" });
+    expect(Object.keys(spy.mock.calls[0]?.[0] ?? {})).toEqual(["cwd"]);
+  });
+
+  it("cwd kosong tidak valid: setter mempertahankan cwd lama; newSession tidak memanggil client", async () => {
+    useStore.getState().setNewSessionOptions({ cwd: "/tmp/keep" });
+    useStore.getState().setNewSessionOptions({ cwd: "   " });
+    expect(useStore.getState().newSessionOptions.cwd).toBe("/tmp/keep");
+
+    const spy = vi.spyOn(client, "startSession");
+    useStore.setState({ newSessionOptions: { cwd: "" } });
+    await useStore.getState().newSession();
+    expect(spy).not.toHaveBeenCalled();
+  });
+});
