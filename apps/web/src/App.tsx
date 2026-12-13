@@ -412,6 +412,14 @@ function CommandPalette() {
         run: () => s.setInspectorTab("terminal"),
       },
       {
+        id: "act-checkpoints",
+        group: "Actions",
+        label: "Open Checkpoints / Undo Timeline",
+        hint: "P0 Safety",
+        icon: RotateCcw,
+        run: () => s.setInspectorTab("checkpoints"),
+      },
+      {
         id: "act-sidechat",
         group: "Actions",
         label: "Toggle Side Chat",

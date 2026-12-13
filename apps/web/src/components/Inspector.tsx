@@ -11,6 +11,7 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
+  History,
   Loader2,
   Minus,
   Paperclip,
@@ -1109,6 +1110,180 @@ function TerminalTab() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Tab Checkpoints (F01: Undo / Shadow-Git Snapshots)                  */
+/* ------------------------------------------------------------------ */
+
+function CheckpointsTab() {
+  const activeSessionId = useStore((s) => s.activeSessionId);
+  const checkpoints = useStore((s) => s.checkpoints);
+  const checkpointsLoading = useStore((s) => s.checkpointsLoading);
+  const refreshCheckpoints = useStore((s) => s.refreshCheckpoints);
+  const restoreCheckpoint = useStore((s) => s.restoreCheckpoint);
+  const lastRestoreNotice = useStore((s) => s.lastRestoreNotice);
+  const clearRestoreNotice = useStore((s) => s.clearRestoreNotice);
+
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activeSessionId || resolveBackendMode() === "mock") return;
+    void refreshCheckpoints(activeSessionId);
+  }, [activeSessionId, refreshCheckpoints]);
+
+  const ordered = useMemo(() => [...checkpoints].reverse(), [checkpoints]);
+
+  const handleRestore = async (checkpointId: string) => {
+    setRestoringId(checkpointId);
+    setConfirmId(null);
+    try {
+      await restoreCheckpoint(checkpointId);
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  if (!activeSessionId) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-[12px] text-ink3">
+        <History size={24} strokeWidth={1.4} className="mb-2 text-ink3" />
+        <p>Mulai percakapan untuk membuat checkpoint otomatis sebelum tiap giliran agent.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+        <History size={13} strokeWidth={1.5} className="shrink-0 text-primary" />
+        <span className="flex-1 text-[11px] font-medium text-ink2">
+          Auto-Checkpoints ({checkpoints.length})
+        </span>
+        <button
+          type="button"
+          onClick={() => void refreshCheckpoints(activeSessionId)}
+          title="Refresh checkpoints"
+          aria-label="Refresh checkpoints"
+          className="grid h-7 w-7 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
+        >
+          <RefreshCw size={12} strokeWidth={1.5} className={checkpointsLoading ? "animate-spin" : undefined} />
+        </button>
+      </div>
+
+      {lastRestoreNotice && (
+        <div className="mx-3 mt-2.5 flex items-center gap-2 rounded-lg border border-success bg-success-bg px-2.5 py-2 text-[11px] text-success">
+          <Check size={12} strokeWidth={2} className="shrink-0" />
+          <span className="min-w-0 flex-1">{lastRestoreNotice}</span>
+          <button
+            type="button"
+            onClick={clearRestoreNotice}
+            aria-label="Tutup pesan restore"
+            className="grid h-5 w-5 place-items-center rounded hover:bg-black/10"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+
+      <p className="border-b border-line px-3 py-2 text-[11px] leading-relaxed text-ink3">
+        Snapshot dibuat otomatis sebelum tiap turn (bekerja di folder Git maupun non-Git). Perubahan manualmu
+        otomatis di-backup sebelum restore.
+      </p>
+
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+        {ordered.length === 0 ? (
+          <div className="py-8 text-center text-[12px] text-ink3">
+            {checkpointsLoading
+              ? "Memuat daftar checkpoint…"
+              : "Belum ada checkpoint di sesi ini. Kirim pesan pertama untuk membuat snapshot otomatis."}
+          </div>
+        ) : (
+          ordered.map((cp) => {
+            const isBackup = cp.restoredFrom !== undefined;
+            const isRestoring = restoringId === cp.checkpointId;
+            return (
+              <div
+                key={cp.checkpointId}
+                className="rounded-xl border border-line bg-surface p-3 transition-colors hover:border-line2"
+              >
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      isBackup
+                        ? "bg-info-bg text-info"
+                        : "bg-primary-subtle text-primary"
+                    }`}
+                  >
+                    {isBackup ? "Auto-backup" : `Turn #${cp.turnIndex + 1}`}
+                  </span>
+                  <span className="font-mono text-[10px] text-ink3">
+                    {new Date(cp.timestamp).toLocaleTimeString()}
+                  </span>
+                  <div className="flex-1" />
+                  {confirmId === cp.checkpointId ? (
+                    <span className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={isRestoring}
+                        onClick={() => void handleRestore(cp.checkpointId)}
+                        className="rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-on-primary hover:bg-primary-hover"
+                      >
+                        {isRestoring ? "Restoring…" : "Konfirmasi"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmId(null)}
+                        className="rounded-md px-1.5 py-1 text-[11px] text-ink3 hover:text-ink"
+                      >
+                        Batal
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={restoringId !== null}
+                      onClick={() => setConfirmId(cp.checkpointId)}
+                      className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-1 text-[11px] font-medium text-ink2 transition-colors hover:border-primary-border hover:text-primary disabled:opacity-50"
+                    >
+                      <RotateCcw size={11} strokeWidth={1.5} />
+                      Restore
+                    </button>
+                  )}
+                </div>
+
+                <p className="mt-1.5 line-clamp-2 text-[12px] leading-snug text-ink">
+                  {cp.prompt || "(tanpa teks prompt)"}
+                </p>
+
+                {cp.changedFiles.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {cp.changedFiles.slice(0, 6).map((f) => (
+                      <span
+                        key={f}
+                        className="max-w-full truncate rounded bg-well px-1.5 py-0.5 font-mono text-[10px] text-ink2"
+                        title={f}
+                      >
+                        {f}
+                      </span>
+                    ))}
+                    {cp.changedFiles.length > 6 && (
+                      <span className="rounded bg-well px-1.5 py-0.5 font-mono text-[10px] text-ink3">
+                        +{cp.changedFiles.length - 6} file
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-[10px] text-ink3">Belum ada perbedaan file dari snapshot ini.</p>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Inspector shell                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -1116,6 +1291,7 @@ const TABS: Array<{ id: InspectorTab; label: string }> = [
   { id: "diff", label: "Diff" },
   { id: "files", label: "Files" },
   { id: "terminal", label: "Terminal" },
+  { id: "checkpoints", label: "Undo" },
 ];
 
 export function Inspector() {
@@ -1123,6 +1299,7 @@ export function Inspector() {
   const setTab = useStore((s) => s.setInspectorTab);
   const setInspectorOpen = useStore((s) => s.setInspectorOpen);
   const changedCount = useStore((s) => s.gitStatus?.files.length ?? 0);
+  const checkpointCount = useStore((s) => s.checkpoints.length);
   const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
 
   return (
@@ -1146,6 +1323,11 @@ export function Inspector() {
                 {t.id === "diff" && changedCount > 0 && (
                   <span className="ml-1 rounded-full bg-primary px-1.5 py-px font-mono text-[10px] font-semibold leading-4 text-on-primary">
                     {changedCount}
+                  </span>
+                )}
+                {t.id === "checkpoints" && checkpointCount > 0 && (
+                  <span className="ml-1 rounded-full bg-elev px-1.5 py-px font-mono text-[10px] font-semibold leading-4 text-ink2">
+                    {checkpointCount}
                   </span>
                 )}
                 {active && <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-primary" />}
@@ -1185,6 +1367,7 @@ export function Inspector() {
       {tab === "diff" && <DiffTab mode={diffMode} />}
       {tab === "files" && <FilesTab />}
       {tab === "terminal" && <TerminalTab />}
+      {tab === "checkpoints" && <CheckpointsTab />}
     </div>
   );
 }

@@ -21,6 +21,7 @@ const INSPECTOR_TABS: Array<{ id: InspectorTab; label: string }> = [
   { id: "diff", label: "Diff" },
   { id: "files", label: "Files" },
   { id: "terminal", label: "Terminal" },
+  { id: "checkpoints", label: "Undo" },
 ];
 
 export function TopBar() {

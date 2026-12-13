@@ -26,9 +26,13 @@ import {
   getSessionHistoryResultSchema,
   gitDiffResultSchema,
   gitStatusResultSchema,
+  listCheckpointsResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
   listWorkspacesResultSchema,
+  projectSafetyPolicySchema,
+  restoreCheckpointResultSchema,
+  rewindSessionResultSchema,
   routerStatusSchema,
   sendMessageResultSchema,
   sessionEventEnvelopeSchema,
@@ -45,11 +49,17 @@ import {
   type GetSessionHistoryResult,
   type GitDiffResult,
   type GitStatusResult,
+  type ListCheckpointsResult,
   type ListModelsResult,
   type ListSessionsResult,
   type ListWorkspacesResult,
+  type ProjectSafetyPolicy,
   type RespondPermissionInput,
+  type RestoreCheckpointResult,
+  type RewindSessionInput,
+  type RewindSessionResult,
   type RouterStatus,
+  type SaveProjectRuleInput,
   type SendMessageInput,
   type SendMessageResult,
   type SessionEventEnvelope,
@@ -518,6 +528,76 @@ export class HttpBackendClient implements BackendClient {
       `/v1/terminals/${encodeURIComponent(terminalId)}`,
       { method: "DELETE" },
       (v) => ({ closed: isRecord(v) && v.closed === true }),
+    );
+  }
+
+  async listCheckpoints(sessionId: string): Promise<ListCheckpointsResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+      { method: "GET" },
+      (v) => listCheckpointsResultSchema.parse(v),
+    );
+  }
+
+  async restoreCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+  ): Promise<RestoreCheckpointResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+      { method: "POST" },
+      (v) => restoreCheckpointResultSchema.parse(v),
+    );
+  }
+
+  async rewindSession(input: RewindSessionInput): Promise<RewindSessionResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(input.sessionId)}/rewind`,
+      {
+        method: "POST",
+        body: {
+          turnIndex: input.turnIndex,
+          mode: input.mode,
+          ...(input.checkpointId !== undefined ? { checkpointId: input.checkpointId } : {}),
+        },
+      },
+      (v) => rewindSessionResultSchema.parse(v),
+    );
+  }
+
+  async getProjectSafetyPolicy(cwd: string): Promise<ProjectSafetyPolicy> {
+    return this.requestJson(
+      `/v1/workspace/safety?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => projectSafetyPolicySchema.parse(v),
+    );
+  }
+
+  async addProjectSafetyRule(input: SaveProjectRuleInput): Promise<ProjectSafetyPolicy> {
+    return this.requestJson(
+      "/v1/workspace/safety/rules",
+      { method: "POST", body: input },
+      (v) => projectSafetyPolicySchema.parse(v),
+    );
+  }
+
+  async deleteProjectSafetyRule(cwd: string, ruleId: string): Promise<ProjectSafetyPolicy> {
+    return this.requestJson(
+      `/v1/workspace/safety/rules/${encodeURIComponent(ruleId)}?cwd=${encodeURIComponent(cwd)}`,
+      { method: "DELETE" },
+      (v) => projectSafetyPolicySchema.parse(v),
+    );
+  }
+
+  async updateProjectSafetyFlags(input: {
+    cwd: string;
+    allowSecretFiles?: boolean;
+    allowOutsideWorkspace?: boolean;
+  }): Promise<ProjectSafetyPolicy> {
+    return this.requestJson(
+      "/v1/workspace/safety/flags",
+      { method: "PATCH", body: input },
+      (v) => projectSafetyPolicySchema.parse(v),
     );
   }
 

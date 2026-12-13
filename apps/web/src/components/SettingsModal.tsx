@@ -6,6 +6,7 @@ import {
   Loader2,
   Moon,
   Plug,
+  Plus,
   RefreshCw,
   Router,
   Search,
@@ -13,11 +14,18 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Trash2,
   X,
 } from "lucide-react";
 import { useStore } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
-import type { RouterAliases, SessionEffort, SessionPermissionMode } from "../lib/transport/types";
+import type {
+  ActionClass,
+  ProjectPermissionBehavior,
+  RouterAliases,
+  SessionEffort,
+  SessionPermissionMode,
+} from "../lib/transport/types";
 
 type Rail = "general" | "router" | "permissions" | "mcp";
 
@@ -100,6 +108,11 @@ export function SettingsModal() {
   const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
   const claudeConfig = useStore((s) => s.claudeConfig);
   const refreshClaudeConfig = useStore((s) => s.refreshClaudeConfig);
+  const projectSafetyPolicy = useStore((s) => s.projectSafetyPolicy);
+  const refreshProjectSafetyPolicy = useStore((s) => s.refreshProjectSafetyPolicy);
+  const addProjectSafetyRule = useStore((s) => s.addProjectSafetyRule);
+  const deleteProjectSafetyRule = useStore((s) => s.deleteProjectSafetyRule);
+  const updateProjectSafetyFlags = useStore((s) => s.updateProjectSafetyFlags);
   const refreshRouterStatus = useStore((s) => s.refreshRouterStatus);
   const refreshModels = useStore((s) => s.refreshModels);
   const saveAliases = useStore((s) => s.saveAliases);
@@ -110,12 +123,16 @@ export function SettingsModal() {
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [modelFilter, setModelFilter] = useState("");
   const [configRefreshing, setConfigRefreshing] = useState(false);
+  const [newRuleClass, setNewRuleClass] = useState<ActionClass>("shell");
+  const [newRulePattern, setNewRulePattern] = useState("");
+  const [newRuleBehavior, setNewRuleBehavior] = useState<ProjectPermissionBehavior>("always_allow");
 
-  // Muat konfigurasi Claude lokal saat modal dibuka (mode nyata).
+  // Muat konfigurasi Claude lokal & kebijakan keamanan proyek saat modal dibuka.
   useEffect(() => {
     if (resolveBackendMode() === "mock") return;
     void refreshClaudeConfig();
-  }, [refreshClaudeConfig]);
+    void refreshProjectSafetyPolicy();
+  }, [refreshClaudeConfig, refreshProjectSafetyPolicy]);
 
   // Sinkronkan field yang belum diedit lokal dari alias server; field
   // kotor (sedang diketik user) tidak tertimpa hasil polling.
@@ -543,6 +560,150 @@ export function SettingsModal() {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line bg-well p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="block text-[12px] font-semibold text-ink">
+                      P0 Safety Guardrails & Aturan Proyek
+                    </span>
+                    <span className="block font-mono text-[10px] text-ink3">
+                      {projectSafetyPolicy?.cwd || "Pilih proyek untuk mengatur kebijakan"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="mt-3 space-y-2 text-[12px]">
+                  <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
+                    <div>
+                      <div className="font-medium text-ink">Secret Protection (F04)</div>
+                      <div className="text-[11px] text-ink3">
+                        Blokir akses file .env*, *.pem, id_rsa*, credentials & redaksi API key otomatis.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!(projectSafetyPolicy?.allowSecretFiles ?? false)}
+                      onChange={(e) =>
+                        void updateProjectSafetyFlags({ allowSecretFiles: !e.target.checked })
+                      }
+                      className="h-4 w-4 accent-[var(--primary)]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
+                    <div>
+                      <div className="font-medium text-ink">Workspace Sandbox (F05)</div>
+                      <div className="text-[11px] text-ink3">
+                        Blokir path traversal (../), symlink escape, dan tulis file di luar folder proyek.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!(projectSafetyPolicy?.allowOutsideWorkspace ?? false)}
+                      onChange={(e) =>
+                        void updateProjectSafetyFlags({ allowOutsideWorkspace: !e.target.checked })
+                      }
+                      className="h-4 w-4 accent-[var(--primary)]"
+                    />
+                  </label>
+                </div>
+
+                <p className="mt-2.5 text-[11px] text-warning">
+                  Perintah berbahaya (<code className="font-mono">rm -rf</code>,{" "}
+                  <code className="font-mono">git push --force</code>,{" "}
+                  <code className="font-mono">DROP TABLE</code>,{" "}
+                  <code className="font-mono">curl | sh</code>) selalu meminta konfirmasi eksplisit walau ada aturan
+                  Always Allow.
+                </p>
+
+                <div className="mt-3 border-t border-line pt-3">
+                  <div className="mb-2 text-[11px] font-semibold text-ink2">
+                    Aturan Persisten Proyek ({projectSafetyPolicy?.rules.length ?? 0})
+                  </div>
+                  {projectSafetyPolicy && projectSafetyPolicy.rules.length > 0 ? (
+                    <div className="mb-3 max-h-[140px] space-y-1 overflow-y-auto">
+                      {projectSafetyPolicy.rules.map((r) => (
+                        <div
+                          key={r.id}
+                          className="flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11px]"
+                        >
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              r.behavior === "deny"
+                                ? "bg-danger-bg text-danger"
+                                : "bg-success-bg text-success"
+                            }`}
+                          >
+                            {r.behavior === "deny" ? "DENY" : "ALLOW"}
+                          </span>
+                          <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3">
+                            {r.actionClass}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate font-mono text-ink">{r.pattern}</span>
+                          <button
+                            type="button"
+                            onClick={() => void deleteProjectSafetyRule(r.id)}
+                            aria-label={`Hapus aturan ${r.pattern}`}
+                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                          >
+                            <Trash2 size={11} strokeWidth={1.5} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="mb-3 text-[11px] text-ink3">Belum ada aturan persisten khusus untuk proyek ini.</p>
+                  )}
+
+                  <form
+                    className="flex flex-wrap items-center gap-1.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const pat = newRulePattern.trim();
+                      if (!pat) return;
+                      void addProjectSafetyRule(newRuleClass, pat, newRuleBehavior);
+                      setNewRulePattern("");
+                    }}
+                  >
+                    <select
+                      aria-label="Kelas aksi"
+                      value={newRuleClass}
+                      onChange={(e) => setNewRuleClass(e.target.value as ActionClass)}
+                      className="h-8 rounded-md border border-line bg-surface px-2 text-[11px] text-ink outline-none focus:border-primary"
+                    >
+                      <option value="read">read</option>
+                      <option value="write">write</option>
+                      <option value="shell">shell</option>
+                      <option value="network">network</option>
+                      <option value="delete">delete</option>
+                    </select>
+                    <input
+                      value={newRulePattern}
+                      onChange={(e) => setNewRulePattern(e.target.value)}
+                      placeholder="Pola (mis. Bash:npm test, Edit, *)"
+                      aria-label="Pola aturan"
+                      className="h-8 min-w-[140px] flex-1 rounded-md border border-line bg-surface px-2 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+                    />
+                    <select
+                      aria-label="Perilaku aturan"
+                      value={newRuleBehavior}
+                      onChange={(e) => setNewRuleBehavior(e.target.value as ProjectPermissionBehavior)}
+                      className="h-8 rounded-md border border-line bg-surface px-2 text-[11px] text-ink outline-none focus:border-primary"
+                    >
+                      <option value="always_allow">Always Allow</option>
+                      <option value="deny">Deny</option>
+                    </select>
+                    <button
+                      type="submit"
+                      disabled={!newRulePattern.trim()}
+                      className="inline-flex h-8 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-on-primary hover:bg-primary-hover disabled:bg-elev disabled:text-ink3"
+                    >
+                      <Plus size={12} strokeWidth={1.8} />
+                      Tambah
+                    </button>
+                  </form>
                 </div>
               </div>
 

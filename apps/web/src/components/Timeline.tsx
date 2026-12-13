@@ -16,10 +16,14 @@ import {
   ChevronRight,
   Copy,
   GitFork,
+  History,
   Paperclip,
   RotateCcw,
+  X,
 } from "lucide-react";
 import { useStore, type TextItem, type ThinkingItem, type TimelineItem } from "../store/useStore";
+import { resolveBackendMode } from "../lib/transport/createBackendClient";
+import type { RewindMode } from "../lib/transport/types";
 import { PermissionCard } from "./PermissionCard";
 import { Starburst } from "./Starburst";
 import { ToolCard } from "./ToolCard";
@@ -146,10 +150,26 @@ export function Timeline() {
   const sendMessage = useStore((s) => s.sendMessage);
   const newSession = useStore((s) => s.newSession);
   const setDraft = useStore((s) => s.setDraft);
+  const rewindSession = useStore((s) => s.rewindSession);
+  const lastRestoreNotice = useStore((s) => s.lastRestoreNotice);
+  const clearRestoreNotice = useStore((s) => s.clearRestoreNotice);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const isRunning = activeSession?.status === "running" || activeSession?.status === "waiting_approval";
   const modelLabel = activeSession?.model || preferredModel || "9router";
+  const [rewindMenuId, setRewindMenuId] = useState<string | null>(null);
+  const [rewinding, setRewinding] = useState(false);
+  const isRealBackend = resolveBackendMode() !== "mock";
+
+  const handleRewind = async (turnIndex: number, mode: RewindMode) => {
+    setRewinding(true);
+    setRewindMenuId(null);
+    try {
+      await rewindSession(turnIndex, mode);
+    } finally {
+      setRewinding(false);
+    }
+  };
 
   useEffect(() => {
     stickRef.current = true;
@@ -173,12 +193,33 @@ export function Timeline() {
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-[820px] flex-col gap-5 px-4 py-5 sm:px-6">
+        {lastRestoreNotice && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-success bg-success-bg px-3 py-2 text-[12px] text-success"
+          >
+            <History size={14} strokeWidth={1.6} className="shrink-0" />
+            <span className="min-w-0 flex-1">{lastRestoreNotice}</span>
+            <button
+              type="button"
+              onClick={clearRestoreNotice}
+              aria-label="Tutup notifikasi"
+              className="grid h-5 w-5 shrink-0 place-items-center rounded hover:bg-black/10"
+            >
+              <X size={12} strokeWidth={1.6} />
+            </button>
+          </div>
+        )}
         {items.map((item, i) => {
           const prev = items[i - 1];
           const isAssistant = item.kind !== "user";
           const showHeader =
             isAssistant &&
             (i === 0 || prev === undefined || prev.kind === "user" || prev.kind === "result" || prev.kind === "error");
+          const userTurnIndex =
+            item.kind === "user"
+              ? items.slice(0, i).filter((x) => x.kind === "user").length
+              : -1;
 
           return (
             <div key={item.id} className="flex flex-col gap-3">
@@ -191,7 +232,7 @@ export function Timeline() {
               )}
 
               {item.kind === "user" && (
-                <div className="ml-auto w-fit max-w-[85%]">
+                <div className="group relative ml-auto w-fit max-w-[85%]">
                   <div className="rounded-[14px] border border-line2 bg-elev px-4 py-3">
                     {item.attachments && item.attachments.length > 0 && (
                       <div className="mb-2 flex flex-wrap gap-1.5">
@@ -208,6 +249,51 @@ export function Timeline() {
                     )}
                     <p className="whitespace-pre-wrap text-[14px] leading-[1.6] text-ink">{item.text}</p>
                   </div>
+                  {isRealBackend && (
+                    <div className="mt-1 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={rewinding}
+                        onClick={() => setRewindMenuId((cur) => (cur === item.id ? null : item.id))}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink3 opacity-70 transition-all hover:bg-hov hover:text-ink group-hover:opacity-100"
+                        title="Rewind percakapan atau kode ke titik sebelum pesan ini"
+                      >
+                        <History size={11} strokeWidth={1.5} />
+                        Rewind
+                      </button>
+                    </div>
+                  )}
+                  {rewindMenuId === item.id && (
+                    <div className="absolute right-0 z-20 mt-1 w-[220px] rounded-xl border border-line2 bg-surface p-1.5 shadow-xl">
+                      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-ink3">
+                        Rewind ke sebelum pesan #{userTurnIndex + 1}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRewind(userTurnIndex, "both")}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink transition-colors hover:bg-primary-subtle hover:text-primary"
+                      >
+                        <span>Chat + Code</span>
+                        <span className="text-[10px] text-ink3">Both</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRewind(userTurnIndex, "code")}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                      >
+                        <span>Code Only</span>
+                        <span className="text-[10px] text-ink3">Restore file</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRewind(userTurnIndex, "chat")}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                      >
+                        <span>Chat Only</span>
+                        <span className="text-[10px] text-ink3">File utuh</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

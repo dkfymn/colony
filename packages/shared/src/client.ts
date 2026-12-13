@@ -17,6 +17,14 @@ import type {
   TerminalEvent,
   WorkspaceFolder,
 } from "./workspace.js";
+import type {
+  ListCheckpointsResult,
+  ProjectSafetyPolicy,
+  RestoreCheckpointResult,
+  RewindSessionInput,
+  RewindSessionResult,
+  SaveProjectRuleInput,
+} from "./safety.js";
 import { jsonObjectSchema } from "./json.js";
 import {
   permissionDecisionSchema,
@@ -301,4 +309,17 @@ export interface BackendClient {
   sendTerminalInput?(terminalId: string, data: string): Promise<{ ok: boolean }>;
   resizeTerminal?(terminalId: string, cols: number, rows: number): Promise<{ ok: boolean }>;
   closeTerminal?(terminalId: string): Promise<{ closed: boolean }>;
+  /** P0 (F01/F02): Checkpoints & Rewind (chat / code / both). */
+  listCheckpoints?(sessionId: string): Promise<ListCheckpointsResult>;
+  restoreCheckpoint?(sessionId: string, checkpointId: string): Promise<RestoreCheckpointResult>;
+  rewindSession?(input: RewindSessionInput): Promise<RewindSessionResult>;
+  /** P0 (F03–F05): Kebijakan keamanan & aturan izin persisten per proyek. */
+  getProjectSafetyPolicy?(cwd: string): Promise<ProjectSafetyPolicy>;
+  addProjectSafetyRule?(input: SaveProjectRuleInput): Promise<ProjectSafetyPolicy>;
+  deleteProjectSafetyRule?(cwd: string, ruleId: string): Promise<ProjectSafetyPolicy>;
+  updateProjectSafetyFlags?(input: {
+    cwd: string;
+    allowSecretFiles?: boolean;
+    allowOutsideWorkspace?: boolean;
+  }): Promise<ProjectSafetyPolicy>;
 }

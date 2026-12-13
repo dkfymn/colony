@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { jsonObjectSchema } from "./json.js";
+import { actionClassSchema, safetyRiskSchema } from "./safety.js";
 
 /**
  * Permission — hanya jalur SDK (query() + callback canUseTool), BUKAN
@@ -86,6 +87,9 @@ export const permissionRequestPayloadSchema = z.looseObject(
     decisionReason: z.string().optional(),
     agentID: z.string().optional(),
     requestId: z.string().optional(),
+    actionClass: actionClassSchema.optional(),
+    safetyRisk: safetyRiskSchema.optional(),
+    safetyReason: z.string().optional(),
   },
 );
 export type PermissionRequestPayload = z.infer<

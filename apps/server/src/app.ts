@@ -31,11 +31,17 @@ import {
   fileTreeResultSchema,
   gitDiffResultSchema,
   gitStatusResultSchema,
+  listCheckpointsResultSchema,
   listModelsResultSchema,
   listSessionsResultSchema,
   listWorkspacesResultSchema,
+  projectSafetyPolicySchema,
   respondPermissionInputSchema,
+  restoreCheckpointResultSchema,
+  rewindModeSchema,
+  rewindSessionResultSchema,
   routerStatusSchema,
+  saveProjectRuleInputSchema,
   sendMessageInputSchema,
   startSessionInputSchema,
   stopSessionInputSchema,
@@ -191,8 +197,109 @@ export function createApp(deps: AppDeps): Hono {
       ? deps.sessions.getSessionCwd(sessionId)
       : process.cwd();
     assertAttachmentsAllowed(parsed.data.attachments, deps.config.allowedRoots, baseCwd);
-    const result = deps.sessions.sendMessage(sessionId, parsed.data.text, parsed.data.attachments);
+    const result = await deps.sessions.sendMessage(
+      sessionId,
+      parsed.data.text,
+      parsed.data.attachments,
+    );
     return c.json(result);
+  });
+
+  /* ---- P0 (F01/F02): Checkpoints & Rewind ---- */
+
+  app.get("/v1/sessions/:id/checkpoints", async (c) => {
+    const sessionId = c.req.param("id");
+    const checkpoints = await deps.sessions.listCheckpoints(sessionId);
+    return c.json(listCheckpointsResultSchema.parse({ checkpoints }));
+  });
+
+  app.post("/v1/sessions/:id/checkpoints/:checkpointId/restore", async (c) => {
+    const sessionId = c.req.param("id");
+    const checkpointId = c.req.param("checkpointId");
+    const result = await deps.sessions.restoreCheckpoint(sessionId, checkpointId);
+    return c.json(restoreCheckpointResultSchema.parse(result));
+  });
+
+  app.post("/v1/sessions/:id/rewind", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        turnIndex: z.number().int().nonnegative(),
+        mode: rewindModeSchema,
+        checkpointId: z.string().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body rewind tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const result = await deps.sessions.rewindSession({
+      sessionId,
+      turnIndex: parsed.data.turnIndex,
+      mode: parsed.data.mode,
+      ...(parsed.data.checkpointId !== undefined ? { checkpointId: parsed.data.checkpointId } : {}),
+    });
+    return c.json(rewindSessionResultSchema.parse(result));
+  });
+
+  /* ---- P0 (F03–F05): Project Safety Policy & Persisted Rules ---- */
+
+  app.get("/v1/workspace/safety", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const policy = await deps.sessions.safetyPolicies.getPolicy(safeCwd);
+    return c.json(projectSafetyPolicySchema.parse(policy));
+  });
+
+  app.post("/v1/workspace/safety/rules", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = saveProjectRuleInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body safety rule tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const policy = await deps.sessions.safetyPolicies.addRule({
+      cwd: safeCwd,
+      actionClass: parsed.data.actionClass,
+      pattern: parsed.data.pattern,
+      behavior: parsed.data.behavior,
+    });
+    return c.json(projectSafetyPolicySchema.parse(policy));
+  });
+
+  app.delete("/v1/workspace/safety/rules/:ruleId", async (c) => {
+    const ruleId = c.req.param("ruleId");
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const policy = await deps.sessions.safetyPolicies.deleteRule(safeCwd, ruleId);
+    return c.json(projectSafetyPolicySchema.parse(policy));
+  });
+
+  app.patch("/v1/workspace/safety/flags", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = z
+      .object({
+        cwd: z.string().min(1),
+        allowSecretFiles: z.boolean().optional(),
+        allowOutsideWorkspace: z.boolean().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body safety flags tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const policy = await deps.sessions.safetyPolicies.updateFlags({
+      cwd: safeCwd,
+      ...(parsed.data.allowSecretFiles !== undefined
+        ? { allowSecretFiles: parsed.data.allowSecretFiles }
+        : {}),
+      ...(parsed.data.allowOutsideWorkspace !== undefined
+        ? { allowOutsideWorkspace: parsed.data.allowOutsideWorkspace }
+        : {}),
+    });
+    return c.json(projectSafetyPolicySchema.parse(policy));
   });
 
   app.patch("/v1/sessions/:id", async (c) => {

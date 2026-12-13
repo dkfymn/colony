@@ -13,6 +13,7 @@ import type {
   SessionEffort,
   SessionPermissionMode,
 } from "@claude-gui/shared";
+import type { SafetyEvaluation } from "./safety-policy.js";
 
 /**
  * Mesin satu sesi di atas Agent SDK query().
@@ -146,7 +147,6 @@ export function toSdkUserMessage(text: string): SDKUserMessage {
   } as SDKUserMessage;
 }
 
-const dummyPreToolUseHook: HookCallback = async () => ({ continue: true });
 
 /**
  * Bentuk suggestion SDK (PermissionUpdate varian setMode/addRules/
@@ -198,6 +198,11 @@ export interface EngineHooks {
   onError(error: unknown): void;
   onDone(): void;
   onPermissionRequest(ctx: EnginePermissionContext, respond: PermissionResponder): void;
+  /** F03/F04/F05 PreToolUse guard (opsional). */
+  preToolUseGuard?(
+    toolName: string,
+    input: Record<string, unknown>,
+  ): Promise<SafetyEvaluation>;
 }
 
 /**
@@ -251,6 +256,47 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
     });
   };
 
+  const preToolUseHook: HookCallback = async (hookInput) => {
+    if (!hooks.preToolUseGuard) return { continue: true };
+    if (hookInput.hook_event_name !== "PreToolUse") return { continue: true };
+    const toolInput =
+      hookInput.tool_input && typeof hookInput.tool_input === "object"
+        ? (hookInput.tool_input as Record<string, unknown>)
+        : {};
+    const verdict = await hooks.preToolUseGuard(hookInput.tool_name, toolInput);
+    if (verdict.decision === "deny") {
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: verdict.reason ?? "Blocked by safety policy",
+        },
+      };
+    }
+    if (verdict.decision === "ask") {
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "ask",
+          permissionDecisionReason: verdict.reason ?? "Explicit confirmation required",
+        },
+      };
+    }
+    if (verdict.decision === "allow") {
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          permissionDecisionReason: verdict.reason ?? "Allowed by project rule",
+        },
+      };
+    }
+    return { continue: true };
+  };
+
   return {
     start() {
       if (started) return;
@@ -260,7 +306,7 @@ export function createSdkEngine(options: SdkEngineOptions, hooks: EngineHooks): 
         options: {
           cwd: options.cwd,
           canUseTool,
-          hooks: { PreToolUse: [{ hooks: [dummyPreToolUseHook] }] },
+          hooks: { PreToolUse: [{ hooks: [preToolUseHook] }] },
           includePartialMessages: true,
           permissionMode: toSdkPermissionMode(options.permissionMode),
           abortController,

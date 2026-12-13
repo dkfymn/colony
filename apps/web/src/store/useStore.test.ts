@@ -553,4 +553,36 @@ describe("store router Fase 2A", () => {
       .map((x) => x.text);
     expect(texts).toEqual(["Balasan satu", "Balasan dua"]);
   });
+
+  it("rewindSession mode both memotong timeline persis sebelum turn target dan mengembalikan prompt ke draft", async () => {
+    const rewindMock = vi.fn().mockResolvedValue({
+      ok: true,
+      mode: "both",
+      turnIndex: 1,
+      checkpointId: "cp-1",
+      restoredFiles: ["app.ts"],
+    });
+    (client as { rewindSession?: typeof rewindMock }).rewindSession = rewindMock;
+
+    useStore.setState({
+      sessions: [{ sessionId: "s-rw", cwd: "/tmp/proj", title: "Test", status: "idle", updatedLabel: "now" }],
+      activeSessionId: "s-rw",
+      timelines: {
+        "s-rw": [
+          { kind: "user", id: "u0", text: "Pesan pertama" },
+          { kind: "text", id: "t0", text: "Balasan pertama" },
+          { kind: "user", id: "u1", text: "Pesan kedua" },
+          { kind: "text", id: "t1", text: "Balasan kedua" },
+        ],
+      },
+      drafts: {},
+    });
+
+    const ok = await useStore.getState().rewindSession(1, "both");
+    expect(ok).toBe(true);
+    expect(rewindMock).toHaveBeenCalledWith({ sessionId: "s-rw", turnIndex: 1, mode: "both" });
+    expect(useStore.getState().timelines["s-rw"]?.map((x) => x.id)).toEqual(["u0", "t0"]);
+    expect(useStore.getState().drafts["s-rw"]).toBe("Pesan kedua");
+    delete (client as { rewindSession?: typeof rewindMock }).rewindSession;
+  });
 });

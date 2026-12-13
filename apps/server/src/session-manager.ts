@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import {
   parseCliEvent,
   permissionRequestPayloadSchema,
+  type CheckpointSummary,
   type PermissionDecision,
   type PermissionRequestPayload,
+  type RestoreCheckpointResult,
+  type RewindMode,
+  type RewindSessionResult,
   type SessionEventEnvelope,
   type SessionEventHandler,
   type SessionHistoryEntry,
@@ -11,10 +18,20 @@ import {
   type SessionSummary,
   type StartSessionInput,
 } from "@claude-gui/shared";
+import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
 import { conflictError, forbiddenCwdError, notFoundError, validationError } from "./errors.js";
 import { readSessionHistory } from "./history.js";
+import {
+  evaluateToolSafety,
+  isPathInsideWorkspace,
+  isSecretFilePath,
+  redactDeep,
+  redactSecrets,
+  SafetyPolicyStore,
+  type SafetyEvaluation,
+} from "./safety-policy.js";
 import {
   createSdkEngine,
   toJsonObject,
@@ -30,7 +47,7 @@ import {
  * dari history/stat harness, bukan replay), dan pending permissions.
  *
  * Tidak ada state global antar-sesi: setiap SessionRecord membawa seq,
- * log, listener, pending, dan engine sendiri.
+ * log, listener, pending, checkpoint turn, dan engine sendiri.
  */
 
 export interface pendingPermissionRecord {
@@ -39,14 +56,14 @@ export interface pendingPermissionRecord {
   settled: boolean;
 }
 
-/**
- * Model A (gate perbaikan probe): `sessionId` adalah ID PUBLIK stabil —
- * UUID lokal sejak start (atau resumeSessionId bila diminta resume) — dan
- * tidak pernah berubah. `sdkSessionId` dari system/init SDK hanya INTERNAL:
- * nama file JSONL history dan identitas sesi di sisi CLI. Satu record per
- * sesi fisik; listSessions tidak pernah menampilkan dua baris untuk sesi
- * yang sama. FE memakai sessionId publik dari StartSessionResult.
- */
+interface TurnMarker {
+  turnIndex: number;
+  prompt: string;
+  checkpointId?: string;
+  /** Panjang record.log tepat sebelum turn ini dimulai (untuk rewind chat). */
+  logStartLength: number;
+}
+
 export interface SessionRecord {
   sessionId: string;
   /** ID sesi versi SDK (dari system/init), bila sudah teramati. Internal saja. */
@@ -55,6 +72,7 @@ export interface SessionRecord {
   title?: string;
   model?: string;
   permissionMode?: SessionSummary["permissionMode"];
+  startInput: StartSessionInput;
   status: SessionStatus;
   lastActivityAt: string;
   seq: number;
@@ -64,6 +82,10 @@ export interface SessionRecord {
   engine: SdkEngine;
   /** true setelah first message dari engine selesai dihubungkan. */
   running: boolean;
+  /** Jumlah turn yang sudah dikirim pada sesi ini (untuk F01/F02). */
+  turnCount: number;
+  activeCheckpointId?: string;
+  turns: TurnMarker[];
 }
 
 export type EngineFactory = (
@@ -73,6 +95,10 @@ export type EngineFactory = (
     onError(error: unknown): void;
     onDone(): void;
     onPermissionRequest(ctx: EnginePermissionContext, respond: PermissionResponder): void;
+    preToolUseGuard?(
+      toolName: string,
+      input: Record<string, unknown>,
+    ): Promise<SafetyEvaluation>;
   },
 ) => SdkEngine;
 
@@ -82,6 +108,8 @@ export interface SessionManagerDeps {
   /** Resolver direktori untuk validasi cwd (stat). Default fs nyata. */
   cwdExists?: (cwd: string) => Promise<boolean>;
   now?: () => string;
+  checkpoints?: CheckpointManager;
+  safetyPolicies?: SafetyPolicyStore;
 }
 
 const defaultEngineFactory = (
@@ -106,6 +134,9 @@ const defaultEngineFactory = (
       onError: (error) => hooks.onError(error),
       onDone: () => hooks.onDone(),
       onPermissionRequest: (ctx, respond) => hooks.onPermissionRequest(ctx, respond),
+      ...(hooks.preToolUseGuard !== undefined
+        ? { preToolUseGuard: hooks.preToolUseGuard }
+        : {}),
     },
   );
 
@@ -119,6 +150,8 @@ export class SessionManager {
   private readonly createEngine: EngineFactory;
   private readonly cwdExists: (cwd: string) => Promise<boolean>;
   private readonly now: () => string;
+  readonly checkpoints: CheckpointManager;
+  readonly safetyPolicies: SafetyPolicyStore;
 
   constructor(deps: SessionManagerDeps) {
     this.config = deps.config;
@@ -126,7 +159,6 @@ export class SessionManager {
     this.cwdExists =
       deps.cwdExists ??
       (async (cwd) => {
-        const { stat } = await import("node:fs/promises");
         try {
           return (await stat(cwd)).isDirectory();
         } catch {
@@ -134,6 +166,8 @@ export class SessionManager {
         }
       });
     this.now = deps.now ?? isoNow;
+    this.checkpoints = deps.checkpoints ?? new CheckpointManager();
+    this.safetyPolicies = deps.safetyPolicies ?? new SafetyPolicyStore();
   }
 
   /** Validasi cwd startSession: wajib ada, direktori, di dalam allowed roots. */
@@ -146,8 +180,6 @@ export class SessionManager {
       return parts;
     }, []);
     const resolved = `/${normalized.join("/")}`;
-    // Urutan: traversal/keluar root ditolak 403 SEBELUM cek keberadaan,
-    // sehingga path di luar root tidak membocorkan info fs (ada/tidak).
     if (!isPathUnderRoots(resolved, this.config.allowedRoots)) {
       throw forbiddenCwdError(`cwd di luar allowed roots: ${cwd}`);
     }
@@ -157,13 +189,41 @@ export class SessionManager {
     return resolved;
   }
 
+  private spawnEngineForRecord(
+    record: SessionRecord,
+    inputOverride?: StartSessionInput,
+  ): SdkEngine {
+    const baseInput = inputOverride ?? record.startInput;
+    const engine = this.createEngine(
+      { ...baseInput, cwd: record.cwd },
+      {
+        onMessage: (message) => this.handleSdkMessage(record, message),
+        onError: (error) => this.handleEngineError(record, error),
+        onDone: () => this.handleEngineDone(record),
+        onPermissionRequest: (ctx, respond) => {
+          void this.handlePermissionRequest(record, ctx, respond);
+        },
+        preToolUseGuard: async (toolName, input) => {
+          const policy = await this.safetyPolicies.getPolicy(record.cwd);
+          const verdict = evaluateToolSafety(record.cwd, toolName, input, policy);
+          if (verdict.decision === "deny") {
+            this.emit(record, {
+              type: "system",
+              subtype: "permission_denied",
+              tool_name: toolName,
+              tool_use_id: `guard-${Date.now()}`,
+              message: verdict.reason ?? "Diblokir oleh kebijakan keamanan proyek.",
+            });
+          }
+          return verdict;
+        },
+      },
+    );
+    return engine;
+  }
+
   async startSession(input: StartSessionInput): Promise<{ sessionId: string; cwd: string }> {
     const cwd = await this.assertCwdAllowed(input.cwd);
-
-    // Model A: sessionId publik = UUID lokal stabil sejak start (resume
-    // memakai resumeSessionId apa adanya). sdkSessionId SDK disimpan
-    // terpisah di record.sdkSessionId saat system/init tiba — tidak pernah
-    // menjadi kunci registry kedua.
     const sessionId = input.resumeSessionId ?? randomUUID();
 
     const record: SessionRecord = {
@@ -172,6 +232,7 @@ export class SessionManager {
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
       ...(input.name !== undefined ? { title: input.name } : {}),
+      startInput: { ...input, cwd },
       status: "idle",
       lastActivityAt: this.now(),
       seq: 0,
@@ -180,17 +241,11 @@ export class SessionManager {
       pending: new Map<string, pendingPermissionRecord>(),
       engine: undefined as unknown as SdkEngine,
       running: false,
+      turnCount: 0,
+      turns: [],
     };
 
-    const engine = this.createEngine(
-      { ...input, cwd },
-      {
-        onMessage: (message) => this.handleSdkMessage(record, message),
-        onError: (error) => this.handleEngineError(record, error),
-        onDone: () => this.handleEngineDone(record),
-        onPermissionRequest: (ctx, respond) => this.handlePermissionRequest(record, ctx, respond),
-      },
-    );
+    const engine = this.spawnEngineForRecord(record);
     record.engine = engine;
     this.sessions.set(sessionId, record);
     engine.start();
@@ -198,31 +253,235 @@ export class SessionManager {
     return { sessionId, cwd };
   }
 
-  sendMessage(
+  async sendMessage(
     sessionId: string,
     text: string,
     attachments?: string[],
-  ): { accepted: boolean; queued?: boolean } {
+  ): Promise<{ accepted: boolean; queued?: boolean; checkpointId?: string }> {
     const record = this.getRecord(sessionId);
     if (record.status === "stopped" || record.status === "error") {
       throw conflictError(`Sesi tidak aktif (status=${record.status})`);
     }
     const busy = record.status === "running" || record.status === "waiting_approval";
+
+    // F04/F05: validasi lampiran & redaksi secret sebelum payload keluar ke model/SDK.
+    const policy = await this.safetyPolicies.getPolicy(record.cwd);
     const cleanAttachments = (attachments ?? []).map((a) => a.trim()).filter(Boolean);
-    const promptText =
-      cleanAttachments.length > 0
-        ? `[Referenced files: ${cleanAttachments.join(", ")}]\n\n${text}`
-        : text;
+    const safeRefPaths: string[] = [];
+    const redactedInlineBlocks: string[] = [];
+
+    for (const rawAtt of cleanAttachments) {
+      const attPath = rawAtt.startsWith("@") ? rawAtt.slice(1).trim() : rawAtt;
+      if (!attPath) continue;
+      if (!policy.allowOutsideWorkspace && !isPathInsideWorkspace(record.cwd, attPath)) {
+        throw validationError(
+          `Workspace Sandbox (F05): lampiran "${attPath}" berada di luar folder proyek.`,
+        );
+      }
+      if (!policy.allowSecretFiles && isSecretFilePath(attPath)) {
+        throw validationError(
+          `Secret Protection (F04): file sensitif "${attPath}" tidak boleh dikirim ke model.`,
+        );
+      }
+      // Jika file nyata ada dan mengandung pola API key, inline versi yang sudah direduksi
+      // agar key tidak ikut terkirim mentah saat agent membacanya.
+      const absPath = isAbsolute(attPath) ? resolve(attPath) : resolve(record.cwd, attPath);
+      let inlinedRedacted = false;
+      if (existsSync(absPath)) {
+        try {
+          const st = await stat(absPath);
+          if (st.isFile() && st.size <= 131_072) {
+            const rawContent = await readFile(absPath, "utf8");
+            const scrubbed = redactSecrets(rawContent);
+            if (scrubbed !== rawContent) {
+              redactedInlineBlocks.push(
+                `[Attached file (secrets redacted): ${attPath}]\n${scrubbed}`,
+              );
+              inlinedRedacted = true;
+            }
+          }
+        } catch {
+          // fallback ke referensi path biasa bila gagal baca
+        }
+      }
+      if (!inlinedRedacted) {
+        safeRefPaths.push(rawAtt);
+      }
+    }
+
+    const safeText = redactSecrets(text);
+    const parts: string[] = [];
+    if (safeRefPaths.length > 0) {
+      parts.push(`[Referenced files: ${safeRefPaths.join(", ")}]`);
+    }
+    if (redactedInlineBlocks.length > 0) {
+      parts.push(...redactedInlineBlocks);
+    }
+    parts.push(safeText);
+    const promptText = parts.join("\n\n");
+
+    // F01: finalisasi changedFiles turn sebelumnya, lalu ambil snapshot sebelum turn baru.
+    if (record.activeCheckpointId !== undefined && existsSync(record.cwd)) {
+      await this.checkpoints
+        .refreshChangedFiles(record.cwd, record.activeCheckpointId)
+        .catch(() => undefined);
+    }
+
+    const turnIndex = record.turnCount;
+    let checkpointId: string | undefined;
+    if (existsSync(record.cwd)) {
+      try {
+        const cp = await this.checkpoints.createCheckpoint({
+          sessionId,
+          cwd: record.cwd,
+          turnIndex,
+          prompt: safeText,
+        });
+        checkpointId = cp.checkpointId;
+        record.activeCheckpointId = checkpointId;
+      } catch {
+        // Jangan gagalkan chat bila folder tidak mendukung git snapshot
+      }
+    }
+
+    record.turns.push({
+      turnIndex,
+      prompt: safeText,
+      ...(checkpointId !== undefined ? { checkpointId } : {}),
+      logStartLength: record.log.length,
+    });
+    record.turnCount += 1;
+
     if (record.title === undefined || record.title === "New session") {
-      const compact = text.replace(/\s+/g, " ").trim();
+      const compact = safeText.replace(/\s+/g, " ").trim();
       if (compact.length > 0) {
         record.title = compact.length > 52 ? `${compact.slice(0, 51)}…` : compact;
       }
     }
+
     record.engine.pushUserText(promptText);
     if (record.status === "idle") record.status = "running";
     record.lastActivityAt = this.now();
-    return busy ? { accepted: true, queued: true } : { accepted: true };
+    return {
+      accepted: true,
+      ...(busy ? { queued: true } : {}),
+      ...(checkpointId !== undefined ? { checkpointId } : {}),
+    };
+  }
+
+  async listCheckpoints(sessionId: string): Promise<CheckpointSummary[]> {
+    const record = this.getRecord(sessionId);
+    if (!existsSync(record.cwd)) return [];
+    return this.checkpoints.listCheckpoints(sessionId, record.cwd);
+  }
+
+  async restoreCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+  ): Promise<RestoreCheckpointResult> {
+    const record = this.getRecord(sessionId);
+    return this.checkpoints.restoreCheckpoint({
+      sessionId,
+      cwd: record.cwd,
+      checkpointId,
+    });
+  }
+
+  /**
+   * F02 Rewind: mundur ke titik sebelum turnIndex dengan mode
+   * `chat` (riwayat percakapan saja), `code` (file kerja saja), atau `both`.
+   */
+  async rewindSession(input: {
+    sessionId: string;
+    turnIndex: number;
+    mode: RewindMode;
+    checkpointId?: string;
+  }): Promise<RewindSessionResult> {
+    const record = this.getRecord(input.sessionId);
+    const mode = input.mode;
+    let restoredFiles: string[] = [];
+    let usedCheckpointId = input.checkpointId;
+
+    if (mode === "code" || mode === "both") {
+      if (!usedCheckpointId) {
+        const matchedTurn = record.turns.find((t) => t.turnIndex === input.turnIndex);
+        usedCheckpointId = matchedTurn?.checkpointId;
+      }
+      if (!usedCheckpointId && existsSync(record.cwd)) {
+        const found = await this.checkpoints.findCheckpointForTurn(
+          input.sessionId,
+          record.cwd,
+          input.turnIndex,
+        );
+        usedCheckpointId = found?.checkpointId;
+      }
+      if (!usedCheckpointId) {
+        throw notFoundError(`Checkpoint untuk turn #${input.turnIndex} tidak ditemukan`);
+      }
+      const res = await this.checkpoints.restoreCheckpoint({
+        sessionId: input.sessionId,
+        cwd: record.cwd,
+        checkpointId: usedCheckpointId,
+      });
+      restoredFiles = res.restoredFiles;
+    }
+
+    if (mode === "chat" || mode === "both") {
+      // Hentikan engine lama dan bersihkan pending permissions.
+      const deny: PermissionDecision = { behavior: "deny", message: "Session rewound" };
+      for (const toolUseID of [...record.pending.keys()]) {
+        this.settlePermission(record, toolUseID, deny, false);
+      }
+      try {
+        record.engine.stop();
+      } catch {
+        // abaikan
+      }
+
+      const targetTurn = record.turns.find((t) => t.turnIndex === input.turnIndex);
+      if (targetTurn) {
+        record.log = record.log.slice(0, targetTurn.logStartLength);
+      } else if (input.turnIndex === 0) {
+        record.log = [];
+      }
+      const keptTurns = record.turns.filter((t) => t.turnIndex < input.turnIndex);
+      record.turns = keptTurns;
+      record.turnCount = keptTurns.length;
+      const lastCp = keptTurns[keptTurns.length - 1]?.checkpointId;
+      if (lastCp !== undefined) record.activeCheckpointId = lastCp;
+      else delete record.activeCheckpointId;
+      delete record.sdkSessionId;
+
+      // Bangun ulang engine bersih; bila ada turn sebelumnya, sertakan ringkasan konteksnya.
+      const priorSummary =
+        keptTurns.length > 0
+          ? [
+              record.startInput.systemPrompt,
+              `Conversation was rewound to right after turn ${keptTurns.length}. Prior user prompts kept in context:\n` +
+                keptTurns.map((t, i) => `${i + 1}. ${t.prompt}`).join("\n"),
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+          : record.startInput.systemPrompt;
+
+      const freshInput: StartSessionInput = {
+        ...record.startInput,
+        resumeSessionId: undefined,
+        ...(priorSummary !== undefined ? { systemPrompt: priorSummary } : {}),
+      };
+      record.engine = this.spawnEngineForRecord(record, freshInput);
+      record.engine.start();
+      record.status = "idle";
+      record.lastActivityAt = this.now();
+    }
+
+    return {
+      ok: true,
+      mode,
+      turnIndex: input.turnIndex,
+      ...(usedCheckpointId !== undefined ? { checkpointId: usedCheckpointId } : {}),
+      restoredFiles,
+    };
   }
 
   renameSession(sessionId: string, title: string): { sessionId: string; title: string } {
@@ -255,7 +514,6 @@ export class SessionManager {
     const record = this.getRecord(sessionId);
     const pending = record.pending.get(toolUseID);
     if (pending === undefined) {
-      // Bedakan: belum pernah ada (404) vs sudah resolved (409) memakai log.
       const wasRequested = record.log.some(
         (env) =>
           env.event.type === "permission_requested" &&
@@ -284,9 +542,11 @@ export class SessionManager {
     if (record.status === "stopped") {
       return { stopped: true };
     }
-    // Abort engine memicu signal canUseTool; pending diselesaikan eksplisit
-    // di sini (deny "Session stopped" + permission_resolved) SEBELUM abort
-    // agar tidak ada race: engine settle attempt kedua diabaikan.
+    if (record.activeCheckpointId !== undefined && existsSync(record.cwd)) {
+      void this.checkpoints
+        .refreshChangedFiles(record.cwd, record.activeCheckpointId)
+        .catch(() => undefined);
+    }
     const deny: PermissionDecision = { behavior: "deny", message: "Session stopped" };
     for (const toolUseID of [...record.pending.keys()]) {
       this.settlePermission(record, toolUseID, deny, true);
@@ -358,11 +618,7 @@ export class SessionManager {
   }
 
   async getSessionHistory(sessionId: string): Promise<SessionHistoryEntry[]> {
-    // Sesi tidak ada sama sekali -> 404 sesi dari getRecord (pesan sesi).
     const record = this.getRecord(sessionId);
-    // File JSONL bernama sdkSessionId (identitas CLI); fallback ID publik
-    // bila adopsi belum terjadi. Keduanya absen -> 404 file menyebut ID yang
-    // dicoba (di history.ts).
     return readSessionHistory({
       projectsDir: this.config.projectsDir,
       cwd: record.cwd,
@@ -371,7 +627,6 @@ export class SessionManager {
     });
   }
 
-  /** Kunci registry saat ini (untuk test/debug internal). */
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId);
   }
@@ -384,7 +639,13 @@ export class SessionManager {
 
   private emit(record: SessionRecord, event: SessionEventEnvelope["event"]): SessionEventEnvelope {
     record.seq += 1;
-    const envelope: SessionEventEnvelope = { sessionId: record.sessionId, seq: record.seq, event };
+    // F04: pastikan tidak ada API key / secret tertulis di event log maupun SSE stream.
+    const safeEvent = redactDeep(event);
+    const envelope: SessionEventEnvelope = {
+      sessionId: record.sessionId,
+      seq: record.seq,
+      event: safeEvent,
+    };
     record.log.push(envelope);
     if (record.log.length > this.config.eventLogCap) {
       record.log.splice(0, record.log.length - this.config.eventLogCap);
@@ -403,9 +664,6 @@ export class SessionManager {
   private handleSdkMessage(record: SessionRecord, message: unknown): void {
     const event = parseCliEvent(message);
     this.emit(record, event);
-    // Model A: adopsi sdkSessionId HANYA ke field internal. JANGAN tambah
-    // kunci kedua ke Map registry — itulah Bug 1 (listSessions ganda).
-    // Lookup publik tetap lewat sessionId stabil di record.sessionId.
     if (
       event.type === "system" &&
       event.subtype === "init" &&
@@ -415,6 +673,11 @@ export class SessionManager {
       record.sdkSessionId = event.session_id;
     }
     if (event.type === "result") {
+      if (record.activeCheckpointId !== undefined && existsSync(record.cwd)) {
+        void this.checkpoints
+          .refreshChangedFiles(record.cwd, record.activeCheckpointId)
+          .catch(() => undefined);
+      }
       if (record.pending.size === 0 && record.status !== "stopped") {
         record.status = "idle";
       }
@@ -431,9 +694,13 @@ export class SessionManager {
     for (const toolUseID of [...record.pending.keys()]) {
       this.settlePermission(record, toolUseID, deny, true);
     }
-    const rawMsg = error instanceof Error ? error.message : typeof error === "string" ? error : "Proses Claude SDK berhenti dengan error";
-    // Jangan pernah bocorkan token rahasia dalam pesan error.
-    const safeMsg = rawMsg.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").slice(0, 400);
+    const rawMsg =
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "Proses Claude SDK berhenti dengan error";
+    const safeMsg = redactSecrets(rawMsg).slice(0, 400);
     this.emit(record, {
       type: "system",
       subtype: "permission_denied",
@@ -451,12 +718,34 @@ export class SessionManager {
     record.lastActivityAt = this.now();
   }
 
-  private handlePermissionRequest(
+  private async handlePermissionRequest(
     record: SessionRecord,
     ctx: EnginePermissionContext,
     respond: PermissionResponder,
-  ): void {
-    const payload = buildPermissionPayload(ctx);
+  ): Promise<void> {
+    // Defense-in-depth F03/F04/F05 di canUseTool:
+    const policy = await this.safetyPolicies.getPolicy(record.cwd);
+    const verdict = evaluateToolSafety(record.cwd, ctx.toolName, ctx.input, policy);
+
+    if (verdict.decision === "deny") {
+      const reason = verdict.reason ?? "Diblokir oleh kebijakan keamanan proyek.";
+      this.emit(record, {
+        type: "system",
+        subtype: "permission_denied",
+        tool_name: ctx.toolName,
+        tool_use_id: ctx.toolUseID,
+        message: reason,
+      });
+      respond({ behavior: "deny", message: reason });
+      return;
+    }
+
+    if (verdict.decision === "allow" && !verdict.forceAsk) {
+      respond({ behavior: "allow" });
+      return;
+    }
+
+    const payload = buildPermissionPayload(ctx, verdict);
     const pendingRecord: pendingPermissionRecord = { payload, respond, settled: false };
     record.pending.set(ctx.toolUseID, pendingRecord);
     record.status = "waiting_approval";
@@ -476,11 +765,6 @@ export class SessionManager {
     else ctx.signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  /**
-   * Selesaikan satu kartu izin: emit permission_resolved SEBAGAI EVENT
-   * TERMINAL KANONIS sebelum decision dikembalikan ke SDK (gate 4), lalu
-   * panggil respond engine tepat satu kali.
-   */
   private settlePermission(
     record: SessionRecord,
     toolUseID: string,
@@ -495,36 +779,43 @@ export class SessionManager {
     pending.respond(decision);
     if (record.pending.size === 0 && record.status === "waiting_approval") {
       record.status = fromStop ? "stopped" : "running";
-      if (!fromStop && record.status === "running") {
-        // Turn berlanjut di engine; status running benar sampai result/done.
-      }
     }
     record.lastActivityAt = this.now();
   }
 }
 
 /**
- * Bangun PermissionRequestPayload dari context callback SDK.
- * suggestions divalidasi schema shared; bila bentuk asing/tidak dikenal,
- * fallback [] (kartu tetap bisa dijawab allow/deny tanpa suggestion).
+ * Bangun PermissionRequestPayload dari context callback SDK + metadata safety P0.
  */
-export function buildPermissionPayload(ctx: EnginePermissionContext): PermissionRequestPayload {
+export function buildPermissionPayload(
+  ctx: EnginePermissionContext,
+  verdict?: SafetyEvaluation,
+): PermissionRequestPayload {
   const candidate: Record<string, unknown> = {
     toolName: ctx.toolName,
     input: toJsonObject(ctx.input),
     toolUseID: ctx.toolUseID,
-    suggestions: ctx.suggestions ?? [],
+    suggestions: verdict?.suppressAlwaysAllow ? [] : (ctx.suggestions ?? []),
     ...(ctx.title !== undefined ? { title: ctx.title } : {}),
     ...(ctx.displayName !== undefined ? { displayName: ctx.displayName } : {}),
     ...(ctx.description !== undefined ? { description: ctx.description } : {}),
     ...(ctx.blockedPath !== undefined ? { blockedPath: ctx.blockedPath } : {}),
-    ...(ctx.defaultToNo !== undefined ? { defaultToNo: ctx.defaultToNo } : {}),
-    ...(ctx.suppressAlwaysAllowRule !== undefined
-      ? { suppressAlwaysAllowRule: ctx.suppressAlwaysAllowRule }
+    ...(ctx.defaultToNo !== undefined || verdict?.forceAsk
+      ? { defaultToNo: verdict?.forceAsk ? true : ctx.defaultToNo }
+      : {}),
+    ...(ctx.suppressAlwaysAllowRule !== undefined || verdict?.suppressAlwaysAllow
+      ? {
+          suppressAlwaysAllowRule: verdict?.suppressAlwaysAllow
+            ? true
+            : ctx.suppressAlwaysAllowRule,
+        }
       : {}),
     ...(ctx.decisionReason !== undefined ? { decisionReason: ctx.decisionReason } : {}),
     ...(ctx.agentID !== undefined ? { agentID: ctx.agentID } : {}),
     ...(ctx.requestId !== undefined ? { requestId: ctx.requestId } : {}),
+    ...(verdict?.actionClass !== undefined ? { actionClass: verdict.actionClass } : {}),
+    ...(verdict?.risk !== undefined ? { safetyRisk: verdict.risk } : {}),
+    ...(verdict?.reason !== undefined ? { safetyReason: verdict.reason } : {}),
   };
   const parsed = permissionRequestPayloadSchema.safeParse(candidate);
   if (parsed.success) return parsed.data;
@@ -535,8 +826,6 @@ export function buildPermissionPayload(ctx: EnginePermissionContext): Permission
     suggestions: [],
   });
   if (!fallback.success) {
-    // Kandidat minimal selalu valid kecuali toolName/toolUseID bukan string;
-    // SDK menjamin keduanya string, jadi cabang ini hanya pengaman tipe.
     throw validationError("Payload permission tidak valid");
   }
   return fallback.data;

@@ -28,3 +28,4 @@ export * from "./parser.js";
 export * from "./client.js";
 export * from "./router.js";
 export * from "./workspace.js";
+export * from "./safety.js";

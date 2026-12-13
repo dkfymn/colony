@@ -17,6 +17,7 @@ import type {
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
 import { forbiddenCwdError, validationError } from "./errors.js";
+import { isPathInsideWorkspace } from "./safety-policy.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -74,7 +75,12 @@ function assertPathInsideCwd(cwd: string, relPath: string): string {
   if (cleanRel === "") throw validationError("Path file tidak boleh kosong");
   const full = resolve(cwd, cleanRel);
   const rel = relative(cwd, full);
-  if (rel.startsWith("..") || rel === ".." || resolve(cwd, rel) !== full) {
+  if (
+    rel.startsWith("..") ||
+    rel === ".." ||
+    resolve(cwd, rel) !== full ||
+    !isPathInsideWorkspace(cwd, cleanRel)
+  ) {
     throw forbiddenCwdError(`Path file keluar dari workspace: ${relPath}`);
   }
   return full;

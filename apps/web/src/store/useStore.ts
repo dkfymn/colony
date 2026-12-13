@@ -5,6 +5,8 @@ import {
 } from "../lib/transport/createBackendClient";
 import { HttpBackendClient } from "../lib/transport/HttpBackendClient";
 import type {
+  ActionClass,
+  CheckpointSummary,
   ClaudeConfigSummary,
   FileContentResult,
   FileTreeResult,
@@ -15,6 +17,9 @@ import type {
   PermissionDecision,
   PermissionDenial,
   PermissionRequestPayload,
+  ProjectPermissionBehavior,
+  ProjectSafetyPolicy,
+  RewindMode,
   RouterStatus,
   SessionEffort,
   SessionEventEnvelope,
@@ -117,7 +122,7 @@ export type TimelineItem =
 
 export type Density = "summary" | "normal" | "verbose";
 export type Theme = "dark" | "light";
-export type InspectorTab = "diff" | "files" | "terminal";
+export type InspectorTab = "diff" | "files" | "terminal" | "checkpoints";
 
 const DENSITIES: Density[] = ["summary", "normal", "verbose"];
 
@@ -373,6 +378,12 @@ interface StoreState {
   showHiddenFiles: boolean;
   claudeConfig: ClaudeConfigSummary | null;
 
+  /* P0 (F01–F05): Checkpoints, Rewind, dan Project Safety Policy. */
+  checkpoints: CheckpointSummary[];
+  checkpointsLoading: boolean;
+  projectSafetyPolicy: ProjectSafetyPolicy | null;
+  lastRestoreNotice: string | null;
+
   setActiveSession(id: string): void;
   newSession(cwdOverride?: string): Promise<string | null>;
   deleteSession(sessionId: string): Promise<void>;
@@ -391,6 +402,22 @@ interface StoreState {
   refreshFileTree(cwdOverride?: string, showHidden?: boolean): Promise<void>;
   openWorkspaceFile(path: string, cwdOverride?: string): Promise<void>;
   refreshClaudeConfig(cwdOverride?: string): Promise<void>;
+  refreshCheckpoints(sessionIdOverride?: string): Promise<void>;
+  restoreCheckpoint(checkpointId: string): Promise<boolean>;
+  rewindSession(turnIndex: number, mode: RewindMode, checkpointId?: string): Promise<boolean>;
+  refreshProjectSafetyPolicy(cwdOverride?: string): Promise<void>;
+  addProjectSafetyRule(
+    actionClass: ActionClass,
+    pattern: string,
+    behavior: ProjectPermissionBehavior,
+    cwdOverride?: string,
+  ): Promise<void>;
+  deleteProjectSafetyRule(ruleId: string, cwdOverride?: string): Promise<void>;
+  updateProjectSafetyFlags(
+    patch: { allowSecretFiles?: boolean; allowOutsideWorkspace?: boolean },
+    cwdOverride?: string,
+  ): Promise<void>;
+  clearRestoreNotice(): void;
   refreshRouterStatus(): Promise<RouterStatus | null>;
   refreshModels(refresh?: boolean): Promise<void>;
   saveAliases(input: UpdateRouterAliasesInput): Promise<boolean>;
@@ -537,6 +564,11 @@ export const useStore = create<StoreState>()((set, get) => ({
   showHiddenFiles: false,
   claudeConfig: null,
 
+  checkpoints: [],
+  checkpointsLoading: false,
+  projectSafetyPolicy: null,
+  lastRestoreNotice: null,
+
   setActiveSession(id) {
     set({ activeSessionId: id, ...closeMobileDrawers() });
     if (resolveBackendMode() !== "mock") {
@@ -544,7 +576,9 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (target?.cwd) {
         void get().refreshGitStatus(target.cwd);
         void get().refreshFileTree(target.cwd);
+        void get().refreshProjectSafetyPolicy(target.cwd);
       }
+      if (id) void get().refreshCheckpoints(id);
     }
   },
 
@@ -560,6 +594,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (patch.cwd && resolveBackendMode() !== "mock") {
       void get().refreshGitStatus(patch.cwd);
       void get().refreshFileTree(patch.cwd);
+      void get().refreshProjectSafetyPolicy(patch.cwd);
     }
   },
 
@@ -913,6 +948,159 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
   },
 
+  async refreshCheckpoints(sessionIdOverride) {
+    if (typeof client.listCheckpoints !== "function") return;
+    const sid = (sessionIdOverride ?? get().activeSessionId).trim();
+    if (!sid) {
+      set({ checkpoints: [], checkpointsLoading: false });
+      return;
+    }
+    set({ checkpointsLoading: true });
+    try {
+      const res = await client.listCheckpoints(sid);
+      set({ checkpoints: res.checkpoints, checkpointsLoading: false });
+    } catch {
+      set({ checkpointsLoading: false });
+    }
+  },
+
+  async restoreCheckpoint(checkpointId) {
+    if (typeof client.restoreCheckpoint !== "function") return false;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return false;
+    try {
+      const res = await client.restoreCheckpoint(sid, checkpointId);
+      set({
+        gitDiffs: {},
+        lastRestoreNotice:
+          res.restoredFiles.length > 0
+            ? `Checkpoint dipulihkan (${res.restoredFiles.length} file dikembalikan). Backup otomatis tersimpan.`
+            : "Checkpoint dipulihkan (working tree sudah cocok). Backup otomatis tersimpan.",
+      });
+      await Promise.all([
+        get().refreshGitStatus(),
+        get().refreshFileTree(),
+        get().refreshCheckpoints(sid),
+      ]);
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal memulihkan checkpoint" });
+      return false;
+    }
+  },
+
+  async rewindSession(turnIndex, mode, checkpointId) {
+    if (typeof client.rewindSession !== "function") return false;
+    const sid = get().activeSessionId.trim();
+    if (!sid) return false;
+    try {
+      const res = await client.rewindSession({
+        sessionId: sid,
+        turnIndex,
+        mode,
+        ...(checkpointId !== undefined ? { checkpointId } : {}),
+      });
+      if (mode === "chat" || mode === "both") {
+        set((s) => {
+          const items = s.timelines[sid] ?? [];
+          let seenUsers = 0;
+          let cutIdx = items.length;
+          let restoredPrompt = "";
+          for (let i = 0; i < items.length; i += 1) {
+            const it = items[i];
+            if (it?.kind === "user") {
+              if (seenUsers === turnIndex) {
+                cutIdx = i;
+                restoredPrompt = it.text;
+                break;
+              }
+              seenUsers += 1;
+            }
+          }
+          return {
+            timelines: { ...s.timelines, [sid]: items.slice(0, cutIdx) },
+            drafts: restoredPrompt ? { ...s.drafts, [sid]: restoredPrompt } : s.drafts,
+            sessions: s.sessions.map((x) =>
+              x.sessionId === sid ? { ...x, status: "idle" as const } : x,
+            ),
+            lastRestoreNotice:
+              mode === "both"
+                ? `Rewind chat + kode ke sebelum pesan #${turnIndex + 1} (${res.restoredFiles.length} file dipulihkan).`
+                : `Rewind chat ke sebelum pesan #${turnIndex + 1}.`,
+          };
+        });
+      } else {
+        set({
+          gitDiffs: {},
+          lastRestoreNotice: `Rewind kode ke sebelum pesan #${turnIndex + 1} (${res.restoredFiles.length} file dipulihkan).`,
+        });
+      }
+      if (mode === "code" || mode === "both") {
+        await Promise.all([
+          get().refreshGitStatus(),
+          get().refreshFileTree(),
+          get().refreshCheckpoints(sid),
+        ]);
+      }
+      return true;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Rewind gagal" });
+      return false;
+    }
+  },
+
+  async refreshProjectSafetyPolicy(cwdOverride) {
+    if (typeof client.getProjectSafetyPolicy !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const policy = await client.getProjectSafetyPolicy(cwd);
+      set({ projectSafetyPolicy: policy });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async addProjectSafetyRule(actionClass, pattern, behavior, cwdOverride) {
+    if (typeof client.addProjectSafetyRule !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const policy = await client.addProjectSafetyRule({ cwd, actionClass, pattern, behavior });
+      set({ projectSafetyPolicy: policy });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan aturan keamanan" });
+    }
+  },
+
+  async deleteProjectSafetyRule(ruleId, cwdOverride) {
+    if (typeof client.deleteProjectSafetyRule !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const policy = await client.deleteProjectSafetyRule(cwd, ruleId);
+      set({ projectSafetyPolicy: policy });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menghapus aturan keamanan" });
+    }
+  },
+
+  async updateProjectSafetyFlags(patch, cwdOverride) {
+    if (typeof client.updateProjectSafetyFlags !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const policy = await client.updateProjectSafetyFlags({ cwd, ...patch });
+      set({ projectSafetyPolicy: policy });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal memperbarui kebijakan keamanan" });
+    }
+  },
+
+  clearRestoreNotice() {
+    set({ lastRestoreNotice: null });
+  },
+
   async refreshRouterStatus() {
     set({ routerLoading: true });
     try {
@@ -1039,6 +1227,9 @@ export const useStore = create<StoreState>()((set, get) => ({
     ensureSubscribed(sessionId);
     try {
       await client.sendMessage({ sessionId, text: trimmed, attachments });
+      if (resolveBackendMode() !== "mock") {
+        void get().refreshCheckpoints(sessionId);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Gagal mengirim pesan ke backend";
       set((s) => ({
@@ -1179,12 +1370,14 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (resolveBackendMode() !== "mock") {
       if (tab === "diff") void get().refreshGitStatus();
       else if (tab === "files") void get().refreshFileTree();
+      else if (tab === "checkpoints") void get().refreshCheckpoints();
     }
   },
   setSettingsOpen(open) {
     set({ settingsOpen: open });
     if (open && resolveBackendMode() !== "mock") {
       void get().refreshClaudeConfig();
+      void get().refreshProjectSafetyPolicy();
     }
   },
   setSideChatOpen(open) {
@@ -1539,6 +1732,7 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
       turnCounterBySession.set(sessionId, (turnCounterBySession.get(sessionId) ?? 0) + 1);
       if (resolveBackendMode() !== "mock") {
         void useStore.getState().refreshGitStatus();
+        void useStore.getState().refreshCheckpoints(sessionId);
       }
       return [
         {
