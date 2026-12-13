@@ -168,6 +168,9 @@ export function Timeline() {
   const subagentRunning = useStore((s) => s.subagentRunning);
   const subagentResults = useStore((s) => s.subagentResults);
   const clearSubagentResults = useStore((s) => s.clearSubagentResults);
+  const spawnedAgentResults = useStore((s) => s.spawnedAgentResults);
+  const clearSpawnedAgentResults = useStore((s) => s.clearSpawnedAgentResults);
+  const setInspectorTab = useStore((s) => s.setInspectorTab);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const isRunning = activeSession?.status === "running" || activeSession?.status === "waiting_approval";
@@ -623,17 +626,20 @@ export function Timeline() {
           </div>
         )}
 
-        {(subagentRunning || subagentResults.length > 0) && (
+        {(subagentRunning || subagentResults.length > 0 || spawnedAgentResults.length > 0) && (
           <div className="rounded-xl border border-line2 bg-surface px-3.5 py-3 text-[12px]">
             <div className="flex items-center gap-2">
               <Sparkles size={14} strokeWidth={1.5} className="text-primary" />
               <span className="font-semibold text-ink">
                 {subagentRunning ? "Menjalankan Subagent Terisolasi…" : "Ringkasan Subagent"}
               </span>
-              {subagentResults.length > 0 && (
+              {(subagentResults.length > 0 || spawnedAgentResults.length > 0) && (
                 <button
                   type="button"
-                  onClick={clearSubagentResults}
+                  onClick={() => {
+                    clearSubagentResults();
+                    clearSpawnedAgentResults();
+                  }}
                   aria-label="Tutup ringkasan subagent"
                   className="ml-auto grid h-5 w-5 place-items-center rounded text-ink3 hover:bg-hov hover:text-ink"
                 >
@@ -641,6 +647,48 @@ export function Timeline() {
                 </button>
               )}
             </div>
+            {spawnedAgentResults.map((res) => (
+              <div key={res.id} className="mt-2 rounded-lg border border-line bg-well p-2.5">
+                <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-primary-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-primary">
+                    {res.agent}
+                  </span>
+                  {res.model && (
+                    <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3">
+                      {res.model}
+                    </span>
+                  )}
+                  <span className="font-mono text-[10px] text-ink3">
+                    {res.turnsUsed} turn · {(res.durationMs / 1000).toFixed(1)}s
+                  </span>
+                  <div className="ml-auto flex items-center gap-1">
+                    {res.transcriptLogId && (
+                      <button
+                        type="button"
+                        onClick={() => setInspectorTab("logs")}
+                        className="rounded border border-line2 bg-surface px-2 py-0.5 text-[10px] text-ink2 hover:text-ink"
+                      >
+                        Lihat Logs
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setDraft(activeSessionId || "__welcome__", res.summary)}
+                      className="rounded border border-line2 bg-surface px-2 py-0.5 text-[10px] text-ink2 hover:text-primary"
+                    >
+                      Pakai di Chat
+                    </button>
+                  </div>
+                </div>
+                {res.blockedTools.length > 0 && (
+                  <div className="mb-1.5 rounded border border-warning/40 bg-warning-bg px-2 py-1 text-[10.5px] text-warning">
+                    Tool diblokir oleh allowlist/keamanan:{" "}
+                    {res.blockedTools.map((b) => b.toolName).join(", ")}
+                  </div>
+                )}
+                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-ink2">{res.summary}</p>
+              </div>
+            ))}
             {subagentResults.map((res, idx) => (
               <div key={idx} className="mt-2 rounded-lg border border-line bg-well p-2.5">
                 <div className="mb-1 flex items-center gap-2">

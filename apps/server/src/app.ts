@@ -20,6 +20,8 @@ import {
   loadOnDemandSkill,
   resolveAtReference,
 } from "./productivity-manager.js";
+import { listAgentDefinitions } from "./agent-manager.js";
+import { listUnifiedSlashCommands, resolveUnifiedSlashCommand } from "./command-registry.js";
 import {
   allowWorkspace,
   getClaudeConfig,
@@ -45,6 +47,7 @@ import {
   gitHunkActionInputSchema,
   gitHunkActionResultSchema,
   gitStatusResultSchema,
+  listAgentsResultSchema,
   listCheckpointsResultSchema,
   listCommandsAndSkillsResultSchema,
   listHooksResultSchema,
@@ -52,6 +55,7 @@ import {
   listModelsResultSchema,
   listSessionsResultSchema,
   listTransparentLogsResultSchema,
+  listUnifiedCommandsResultSchema,
   listWorkspacesResultSchema,
   loadSkillInputSchema,
   loadSkillResultSchema,
@@ -62,6 +66,8 @@ import {
   projectVerifyConfigSchema,
   resolveReferenceInputSchema,
   resolveReferenceResultSchema,
+  resolveSlashCommandInputSchema,
+  resolveSlashCommandResultSchema,
   respondPermissionInputSchema,
   restoreCheckpointResultSchema,
   rewindModeSchema,
@@ -77,6 +83,8 @@ import {
   sendMessageInputSchema,
   sessionContextStateSchema,
   sessionPermissionModeSchema,
+  spawnAgentInputSchema,
+  spawnAgentResultSchema,
   startSessionInputSchema,
   stopSessionInputSchema,
   terminalCreateResultSchema,
@@ -240,6 +248,7 @@ export function createApp(deps: AppDeps): Hono {
       parsed.data.attachments,
       parsed.data.model,
       parsed.data.images,
+      parsed.data.allowedTools,
     );
     return c.json(result);
   });
@@ -926,6 +935,48 @@ export function createApp(deps: AppDeps): Hono {
         "content-disposition": `attachment; filename="claude-gui-logs-${sessionId.slice(0, 8)}.json"`,
       },
     });
+  });
+
+  /* ---- Intelligence Tahap 1: Subagents & Unified Slash Command Registry ---- */
+
+  app.get("/v1/workspace/agents", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const res = await listAgentDefinitions(cwd, deps.config);
+    return c.json(listAgentsResultSchema.parse(res));
+  });
+
+  app.post("/v1/sessions/:id/agents/spawn", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await readJsonBody(c);
+    const parsed = spawnAgentInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body spawn agent tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await deps.sessions.spawnAgent(sessionId, parsed.data);
+    return c.json(spawnAgentResultSchema.parse(res));
+  });
+
+  app.get("/v1/workspace/slash-commands", async (c) => {
+    const cwd = c.req.query("cwd") ?? "";
+    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
+    const res = await listUnifiedSlashCommands(cwd, deps.config);
+    return c.json(listUnifiedCommandsResultSchema.parse(res));
+  });
+
+  app.post("/v1/workspace/slash-commands/resolve", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = resolveSlashCommandInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body resolve slash command tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const res = await resolveUnifiedSlashCommand(parsed.data, {
+      config: deps.config,
+      safetyPolicies: deps.sessions.safetyPolicies,
+      modelRouter: deps.sessions.modelRouter,
+      terminals,
+    });
+    return c.json(resolveSlashCommandResultSchema.parse(res));
   });
 
   app.get("/v1/sessions/:id/history", async (c) => {

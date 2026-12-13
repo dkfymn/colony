@@ -187,15 +187,16 @@ export function Composer() {
   const images = useStore((s) => s.imageAttachments[draftKey] ?? EMPTY_IMAGES);
   const resolvedRefs = useStore((s) => s.resolvedReferences[draftKey] ?? EMPTY_REFS);
   const fileTree = useStore((s) => s.fileTree);
-  const slashCommands = useStore((s) => s.slashCommands);
-  const onDemandSkills = useStore((s) => s.onDemandSkills);
+  const unifiedCommands = useStore((s) => s.unifiedCommands);
+  const refreshUnifiedCommands = useStore((s) => s.refreshUnifiedCommands);
+  const commandFeedback = useStore((s) => s.commandFeedback);
+  const clearCommandFeedback = useStore((s) => s.clearCommandFeedback);
   const setDraft = useStore((s) => s.setDraft);
   const removeAttachment = useStore((s) => s.removeAttachment);
   const addImageAttachment = useStore((s) => s.addImageAttachment);
   const removeImageAttachment = useStore((s) => s.removeImageAttachment);
   const attachReference = useStore((s) => s.attachReference);
   const removeResolvedReference = useStore((s) => s.removeResolvedReference);
-  const loadSkillOnDemand = useStore((s) => s.loadSkillOnDemand);
   const attachFilesDialog = useStore((s) => s.attachFilesDialog);
   const openFolderDialog = useStore((s) => s.openFolderDialog);
   const sendMessage = useStore((s) => s.sendMessage);
@@ -318,16 +319,24 @@ export function Composer() {
 
   const flatWorkspaceItems = useMemo(() => flattenTree(fileTree?.entries), [fileTree]);
 
+  // Segarkan daftar command live setiap kali user mulai mengetik "/" (agar file .agent/commands/*.md baru langsung muncul tanpa restart!)
+  const inSlashMode = slashQuery !== null;
+  useEffect(() => {
+    if (inSlashMode && !isMockMode) {
+      void refreshUnifiedCommands();
+    }
+  }, [inSlashMode, isMockMode, refreshUnifiedCommands]);
+
   type AcCandidate = {
     id: string;
     label: string;
+    argumentHint?: string;
     subtitle: string;
     badge: string;
-    kind: "at" | "command" | "skill";
+    kind: "at" | "command" | "skill" | "agent";
     refKind?: AtReferenceKind;
     target?: string;
-    commandName?: string;
-    skillName?: string;
+    trigger?: string;
   };
 
   const acCandidates = useMemo<AcCandidate[]>(() => {
@@ -400,43 +409,37 @@ export function Composer() {
 
     if (slashQuery !== null) {
       const q = slashQuery.trim();
-      const cmdItems: AcCandidate[] = slashCommands
-        .map((c) => ({
-          item: {
-            id: `cmd-${c.name}`,
-            label: `/${c.name}`,
-            subtitle: c.description,
-            badge: c.scope,
-            kind: "command" as const,
-            commandName: c.name,
-          },
-          score: fuzzyMatchScore(q, c.name),
-        }))
+      return unifiedCommands
+        .map((c) => {
+          const scoreName = fuzzyMatchScore(q, c.name);
+          const scoreDesc = q ? fuzzyMatchScore(q, c.description) - 10 : -1;
+          const score = Math.max(scoreName, scoreDesc);
+          return {
+            item: {
+              id: `ucmd-${c.source}-${c.name}`,
+              label: c.trigger,
+              argumentHint: c.argumentHint,
+              subtitle: c.description,
+              badge: c.source,
+              kind:
+                c.source === "skill"
+                  ? ("skill" as const)
+                  : c.source === "agent"
+                    ? ("agent" as const)
+                    : ("command" as const),
+              trigger: c.trigger,
+            },
+            score,
+          };
+        })
         .filter((x) => x.score >= 0)
         .sort((a, b) => b.score - a.score)
+        .slice(0, 14)
         .map((x) => x.item);
-
-      const skillItems: AcCandidate[] = onDemandSkills
-        .map((sk) => ({
-          item: {
-            id: `skill-${sk.name}`,
-            label: `/skill:${sk.name}`,
-            subtitle: `${sk.description}${sk.scripts.length > 0 ? ` · ${sk.scripts.length} script` : ""}`,
-            badge: "skill",
-            kind: "skill" as const,
-            skillName: sk.name,
-          },
-          score: fuzzyMatchScore(q.replace(/^skill:/i, ""), sk.name),
-        }))
-        .filter((x) => x.score >= 0)
-        .sort((a, b) => b.score - a.score)
-        .map((x) => x.item);
-
-      return [...cmdItems, ...skillItems].slice(0, 12);
     }
 
     return [];
-  }, [atQuery, slashQuery, flatWorkspaceItems, slashCommands, onDemandSkills]);
+  }, [atQuery, slashQuery, flatWorkspaceItems, unifiedCommands]);
 
   useEffect(() => {
     setAcIdx(0);
@@ -458,15 +461,16 @@ export function Composer() {
       textareaRef.current?.focus();
       return;
     }
-    if (cand.kind === "command" && cand.commandName) {
-      setDraft(draftKey, `/${cand.commandName} `);
-      textareaRef.current?.focus();
-      return;
-    }
-    if (cand.kind === "skill" && cand.skillName) {
-      setDraft(draftKey, "");
-      await loadSkillOnDemand(draftKey, cand.skillName);
-      textareaRef.current?.focus();
+    if (cand.trigger) {
+      // Perintah tanpa argumen bisa langsung dijalankan bila Enter, atau diisi ke draft + spasi bila punya hint argumen
+      const needsArgs = Boolean(cand.argumentHint);
+      if (needsArgs) {
+        setDraft(draftKey, `${cand.trigger} `);
+        textareaRef.current?.focus();
+      } else {
+        setDraft(draftKey, cand.trigger);
+        void sendMessage(cand.trigger);
+      }
     }
   };
 
@@ -625,6 +629,55 @@ export function Composer() {
         </div>
       )}
 
+      {commandFeedback && (
+        <div
+          role={commandFeedback.kind === "unknown" ? "alert" : "status"}
+          className={`rounded-[12px] border px-3 py-2 text-[12px] ${
+            commandFeedback.kind === "unknown"
+              ? "border-warning/60 bg-warning-bg text-warning"
+              : "border-line2 bg-surface text-ink"
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold">{commandFeedback.title}</div>
+              {commandFeedback.body && (
+                <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-ink2">
+                  {commandFeedback.body}
+                </pre>
+              )}
+              {commandFeedback.suggestions && commandFeedback.suggestions.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-ink3">Coba:</span>
+                  {commandFeedback.suggestions.map((sug) => (
+                    <button
+                      key={sug}
+                      type="button"
+                      onClick={() => {
+                        clearCommandFeedback();
+                        setDraft(draftKey, `${sug} `);
+                        textareaRef.current?.focus();
+                      }}
+                      className="rounded-md border border-line2 bg-elev px-2 py-0.5 font-mono text-[11px] text-ink hover:border-primary-border hover:text-primary"
+                    >
+                      {sug}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={clearCommandFeedback}
+              aria-label="Tutup info perintah"
+              className="text-ink3 hover:text-ink"
+            >
+              <X size={13} strokeWidth={1.5} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {visionWarning && (
         <div
           role="status"
@@ -687,8 +740,15 @@ export function Composer() {
                   )}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-mono text-[11.5px] font-medium text-ink">
-                    {cand.label}
+                  <span className="flex items-baseline gap-1.5">
+                    <span className="truncate font-mono text-[11.5px] font-medium text-ink">
+                      {cand.label}
+                    </span>
+                    {cand.argumentHint && (
+                      <span className="truncate font-mono text-[10.5px] text-ink3">
+                        {cand.argumentHint}
+                      </span>
+                    )}
                   </span>
                   <span className="block truncate text-[11px] text-ink3">{cand.subtitle}</span>
                 </span>

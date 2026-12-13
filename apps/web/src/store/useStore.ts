@@ -12,6 +12,7 @@ import {
 } from "../lib/notifications";
 import type {
   ActionClass,
+  AgentDefinition,
   AtReferenceKind,
   CheckpointSummary,
   ClaudeConfigSummary,
@@ -47,10 +48,12 @@ import type {
   SessionPermissionMode,
   SessionSummary,
   SlashCommandItem,
+  SpawnAgentResult,
   SubagentRole,
   TransparentLogEntry,
   UiEvent,
   UiSession,
+  UnifiedSlashCommand,
   UpdateRouterAliasesInput,
   UsageLimits,
   UsageSummary,
@@ -150,6 +153,31 @@ export type TimelineItem =
   | PermissionItem
   | ResultItem
   | ErrorItem;
+
+export interface CommandFeedbackBanner {
+  kind: "usage" | "unknown" | "info";
+  title: string;
+  body: string;
+  suggestions?: string[];
+}
+
+const DEFAULT_BUILTIN_COMMANDS: UnifiedSlashCommand[] = [
+  { name: "swarm", trigger: "/swarm", description: "Pecah tugas besar dan jalankan beberapa agent paralel.", source: "built-in", argumentHint: "<tujuan>" },
+  { name: "agents", trigger: "/agents", description: "Lihat daftar subagent atau jalankan subagent spesifik.", source: "built-in", argumentHint: "[nama] [tugas]" },
+  { name: "skills", trigger: "/skills", description: "Lihat daftar skill on-demand atau muat skill.", source: "built-in", argumentHint: "[nama-skill]" },
+  { name: "plan", trigger: "/plan", description: "Masuk ke Mode Plan (read-only) sebelum mengedit.", source: "built-in", argumentHint: "[tujuan]" },
+  { name: "compact", trigger: "/compact", description: "Ringkas konteks sesi lama untuk menghemat token.", source: "built-in" },
+  { name: "rewind", trigger: "/rewind", description: "Mundurkan percakapan atau kode ke turn sebelumnya.", source: "built-in", argumentHint: "[turn] [chat|code|both]" },
+  { name: "undo", trigger: "/undo", description: "Pulihkan checkpoint terakhir atau buka Undo.", source: "built-in" },
+  { name: "memory", trigger: "/memory", description: "Kelola memori lintas sesi atau tambah catatan.", source: "built-in", argumentHint: "[add <catatan>]" },
+  { name: "learn", trigger: "/learn", description: "Tinjau hasil pembelajaran dan preferensi tersimpan.", source: "built-in" },
+  { name: "model", trigger: "/model", description: "Pilih atau ganti model aktif.", source: "built-in", argumentHint: "[model-id]" },
+  { name: "usage", trigger: "/usage", description: "Lihat kuota token/request dan status provider.", source: "built-in" },
+  { name: "init", trigger: "/init", description: "Buat file instruksi proyek (CLAUDE.md / AGENTS.md).", source: "built-in", argumentHint: "[CLAUDE.md|AGENTS.md]" },
+  { name: "help", trigger: "/help", description: "Tampilkan daftar semua slash command.", source: "built-in", argumentHint: "[perintah]" },
+  { name: "clear", trigger: "/clear", description: "Mulai sesi baru yang bersih.", source: "built-in" },
+  { name: "stop", trigger: "/stop", description: "Hentikan proses model dan child process seketika.", source: "built-in" },
+];
 
 export type Density = "summary" | "normal" | "verbose";
 export type Theme = "dark" | "light";
@@ -452,9 +480,20 @@ interface StoreState {
   previewReloadNonce: number;
   notificationSettings: DesktopNotifySettings;
 
+  /* Subagents & Unified Slash Commands. */
+  agents: AgentDefinition[];
+  unifiedCommands: UnifiedSlashCommand[];
+  spawnedAgentResults: SpawnAgentResult[];
+  commandFeedback: CommandFeedbackBanner | null;
+
   setActiveSession(id: string): void;
   closeTab(sessionId: string): void;
   openNewTab(): void;
+  refreshAgents(cwdOverride?: string): Promise<void>;
+  refreshUnifiedCommands(cwdOverride?: string): Promise<void>;
+  spawnAgent(agent: string, task: string): Promise<SpawnAgentResult | null>;
+  clearSpawnedAgentResults(): void;
+  clearCommandFeedback(): void;
   addImageAttachment(draftKey: string, img: ImageAttachment): void;
   removeImageAttachment(draftKey: string, index: number): void;
   attachReference(
@@ -712,6 +751,11 @@ export const useStore = create<StoreState>()((set, get) => ({
   previewReloadNonce: 0,
   notificationSettings: loadNotificationSettings(),
 
+  agents: [],
+  unifiedCommands: DEFAULT_BUILTIN_COMMANDS,
+  spawnedAgentResults: [],
+  commandFeedback: null,
+
   setActiveSession(id) {
     set((s) => ({
       activeSessionId: id,
@@ -725,6 +769,8 @@ export const useStore = create<StoreState>()((set, get) => ({
         void get().refreshFileTree(target.cwd);
         void get().refreshProjectSafetyPolicy(target.cwd);
         void get().refreshCommandsAndSkills(target.cwd);
+        void get().refreshAgents(target.cwd);
+        void get().refreshUnifiedCommands(target.cwd);
       }
       if (id) {
         ensureSubscribed(id);
@@ -733,6 +779,66 @@ export const useStore = create<StoreState>()((set, get) => ({
         if (get().inspectorTab === "logs") void get().refreshTransparentLogs(id);
       }
     }
+  },
+
+  async refreshAgents(cwdOverride) {
+    if (typeof client.listAgents !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const res = await client.listAgents(cwd);
+      set({ agents: res.agents });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async refreshUnifiedCommands(cwdOverride) {
+    if (typeof client.listUnifiedCommands !== "function") return;
+    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
+    if (!cwd) return;
+    try {
+      const res = await client.listUnifiedCommands(cwd);
+      set({ unifiedCommands: res.commands });
+    } catch {
+      // abaikan
+    }
+  },
+
+  async spawnAgent(agent, task) {
+    if (typeof client.spawnAgent !== "function") return null;
+    let sid = get().activeSessionId.trim();
+    if (!sid) {
+      const created = await get().newSession();
+      if (!created) return null;
+      sid = created;
+    }
+    set({ subagentRunning: true, actionError: null });
+    try {
+      const res = await client.spawnAgent(sid, { agent, task });
+      set((s) => ({
+        subagentRunning: false,
+        spawnedAgentResults: [...s.spawnedAgentResults, res],
+      }));
+      if (resolveBackendMode() !== "mock" && get().inspectorTab === "logs") {
+        void get().refreshTransparentLogs(sid);
+      }
+      return res;
+    } catch (err) {
+      set({
+        subagentRunning: false,
+        actionError: err instanceof Error ? err.message : `Subagent "${agent}" gagal dijalankan`,
+      });
+      return null;
+    }
+  },
+
+  clearSpawnedAgentResults() {
+    set({ spawnedAgentResults: [] });
+  },
+
+  clearCommandFeedback() {
+    set({ commandFeedback: null });
   },
 
   closeTab(sessionId) {
@@ -1870,6 +1976,266 @@ export const useStore = create<StoreState>()((set, get) => ({
     const refs = [...(state.resolvedReferences[draftKey] ?? [])];
     if (!trimmed && images.length === 0 && refs.length === 0) return;
 
+    const preCwd = activeCwdOf(state);
+    let outgoingText = trimmed;
+    let commandModelOverride: string | undefined;
+    let commandAllowedTools: string[] | undefined;
+
+    // Unified Slash Command Resolution (dijalankan SEBELUM membuat sesi baru agar /help, /swarm, /clear, /unknown bersih)
+    if (trimmed.startsWith("/") && preCwd && typeof client.resolveSlashCommand === "function") {
+      try {
+        const resolved = await client.resolveSlashCommand({ cwd: preCwd, rawInput: trimmed });
+        if (resolved.status === "usage") {
+          set((s) => ({
+            actionError: null,
+            commandFeedback: {
+              kind: "usage",
+              title: `/${resolved.commandName}`,
+              body: resolved.message ?? resolved.usage ?? "",
+            },
+            drafts: { ...s.drafts, [draftKey]: "" },
+          }));
+          return;
+        }
+        if (resolved.status === "unknown") {
+          set({
+            actionError: null,
+            commandFeedback: {
+              kind: "unknown",
+              title: `Perintah tidak dikenal: /${resolved.commandName}`,
+              body: resolved.message ?? `Perintah "/${resolved.commandName}" tidak ditemukan.`,
+              suggestions: resolved.suggestions,
+            },
+          });
+          return;
+        }
+        if (resolved.status === "agent" && resolved.agentName) {
+          set((s) => ({
+            commandFeedback: null,
+            drafts: { ...s.drafts, [draftKey]: "" },
+          }));
+          await get().spawnAgent(resolved.agentName, resolved.args);
+          return;
+        }
+        if (resolved.status === "builtin") {
+          set((s) => ({
+            actionError: null,
+            commandFeedback: null,
+            drafts: { ...s.drafts, [draftKey]: "" },
+          }));
+          const cmd = resolved.commandName;
+          const args = resolved.args.trim();
+          if (cmd === "stop") {
+            get().stopStreaming();
+            return;
+          }
+          if (cmd === "clear") {
+            get().openNewTab();
+            return;
+          }
+          if (cmd === "compact") {
+            await get().compactActiveSession();
+            return;
+          }
+          if (cmd === "undo") {
+            get().setInspectorTab("checkpoints");
+            return;
+          }
+          if (cmd === "rewind") {
+            if (args) {
+              const [turnStr, modeRaw] = args.split(/\s+/);
+              const turnIdx = Number.parseInt(turnStr ?? "", 10);
+              const mode: RewindMode =
+                modeRaw === "chat" || modeRaw === "code" || modeRaw === "both" ? modeRaw : "both";
+              if (Number.isFinite(turnIdx) && turnIdx >= 0) {
+                await get().rewindSession(turnIdx, mode);
+                return;
+              }
+            }
+            get().setInspectorTab("checkpoints");
+            return;
+          }
+          if (cmd === "usage") {
+            void get().refreshUsageSummary();
+            get().setSettingsOpen(true);
+            return;
+          }
+          if (cmd === "learn") {
+            void get().refreshMemories();
+            get().setSettingsOpen(true);
+            return;
+          }
+          if (cmd === "memory") {
+            if (args.toLowerCase().startsWith("add ")) {
+              const content = args.slice(4).trim();
+              if (content) {
+                await get().saveMemory({
+                  scope: "project",
+                  title: content.slice(0, 48),
+                  content,
+                });
+                set({
+                  commandFeedback: {
+                    kind: "info",
+                    title: "Memori proyek disimpan",
+                    body: content,
+                  },
+                });
+                return;
+              }
+            }
+            void get().refreshMemories();
+            get().setSettingsOpen(true);
+            return;
+          }
+          if (cmd === "model") {
+            if (args) {
+              get().setMessageModelOverride(args);
+              get().setNewSessionOptions({ model: args });
+              set({
+                commandFeedback: {
+                  kind: "info",
+                  title: "Model aktif diperbarui",
+                  body: `Pesan berikutnya akan memakai model: ${args}`,
+                },
+              });
+              return;
+            }
+            get().setSettingsOpen(true);
+            return;
+          }
+          if (cmd === "init") {
+            const fileName = args.toUpperCase() === "AGENTS.MD" ? "AGENTS.md" : "CLAUDE.md";
+            await get().generateContextFile(fileName, false);
+            return;
+          }
+          if (cmd === "agents") {
+            await get().refreshAgents(preCwd);
+            if (args) {
+              const sp = args.search(/\s/);
+              const targetAgent = (sp >= 0 ? args.slice(0, sp) : args).trim();
+              const agentTask = sp >= 0 ? args.slice(sp + 1).trim() : "";
+              if (agentTask) {
+                await get().spawnAgent(targetAgent, agentTask);
+                return;
+              }
+            }
+            const list = get().agents;
+            set({
+              commandFeedback: {
+                kind: "info",
+                title: `Daftar Subagent (${list.length})`,
+                body:
+                  list
+                    .map(
+                      (a) =>
+                        `• /agent:${a.name} [${a.source}, tools: ${a.tools.join(", ")}${a.model ? `, model: ${a.model}` : ""}] — ${a.description}`,
+                    )
+                    .join("\n") || "Belum ada definisi subagent.",
+              },
+            });
+            return;
+          }
+          if (cmd === "skills") {
+            await get().refreshCommandsAndSkills(preCwd);
+            const skillsList = get().onDemandSkills;
+            if (args && !args.toLowerCase().startsWith("find ")) {
+              const loaded = await get().loadSkillOnDemand(draftKey, args);
+              if (loaded) return;
+            }
+            set({
+              commandFeedback: {
+                kind: "info",
+                title: `Daftar Skills On-Demand (${skillsList.length})`,
+                body:
+                  skillsList.length > 0
+                    ? skillsList
+                        .map((sk) => `• /skill:${sk.name} (${sk.scope}) — ${sk.description}`)
+                        .join("\n")
+                    : "Belum ada skill lokal di .agent/skills/ atau ~/.claude/skills/.",
+              },
+            });
+            return;
+          }
+          if (cmd === "plan") {
+            get().setNewSessionOptions({ permissionMode: "plan" });
+            if (sessionId && typeof client.setSessionPermissionMode === "function") {
+              await client.setSessionPermissionMode(sessionId, "plan", args || undefined);
+              set((s) => ({
+                sessions: s.sessions.map((x) =>
+                  x.sessionId === sessionId ? { ...x, permissionMode: "plan" as const } : x,
+                ),
+                lastRestoreNotice: "Sesi beralih ke Mode Plan (read-only).",
+              }));
+              return;
+            }
+            if (!args) {
+              set({
+                commandFeedback: {
+                  kind: "info",
+                  title: "Mode Plan Aktif",
+                  body: "Sesi baru berikutnya akan berjalan dalam Mode Plan (read-only).",
+                },
+              });
+              return;
+            }
+            outgoingText = args;
+          } else if (cmd === "swarm") {
+            // Tahap 1: delegasikan perencanaan dekomposisi ke planner subagent sambil memberi info
+            await get().spawnAgent(
+              "planner",
+              `Decompose this goal into independent parallel subtasks with target files and dependencies:\n\n${args}`,
+            );
+            return;
+          } else {
+            return;
+          }
+        } else if (resolved.status === "prompt" || resolved.status === "skill") {
+          set({ commandFeedback: null });
+          outgoingText = resolved.prompt ?? trimmed;
+          commandModelOverride = resolved.model;
+          commandAllowedTools = resolved.allowedTools;
+        }
+      } catch (err) {
+        set({
+          actionError: err instanceof Error ? err.message : "Gagal memproses slash command",
+        });
+        return;
+      }
+    } else if (trimmed.startsWith("/") && preCwd) {
+      // Fallback bila client mock lama tanpa resolveSlashCommand
+      if (trimmed === "/help") {
+        set((s) => ({
+          commandFeedback: {
+            kind: "usage",
+            title: "/help",
+            body: DEFAULT_BUILTIN_COMMANDS.map((c) => `• ${c.trigger} — ${c.description}`).join("\n"),
+          },
+          drafts: { ...s.drafts, [draftKey]: "" },
+        }));
+        return;
+      }
+      if (trimmed === "/swarm") {
+        set((s) => ({
+          commandFeedback: {
+            kind: "usage",
+            title: "/swarm",
+            body: "Penggunaan: /swarm <tujuan>\nContoh: /swarm Refactor modul auth dan tambahkan unit test",
+          },
+          drafts: { ...s.drafts, [draftKey]: "" },
+        }));
+        return;
+      }
+      if (trimmed === "/stop") {
+        get().stopStreaming();
+        return;
+      }
+      if (trimmed === "/clear") {
+        get().openNewTab();
+        return;
+      }
+    }
+
     // Jika belum ada sesi aktif (mis. dari layar Welcome), buat sesi baru dulu!
     if (!sessionId || !state.sessions.some((x) => x.sessionId === sessionId)) {
       const createdId = await get().newSession();
@@ -1879,48 +2245,6 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
 
     const activeSess = state.sessions.find((x) => x.sessionId === sessionId);
-    const activeCwd = activeSess?.cwd || activeCwdOf(state);
-
-    // Ekspansi Custom Slash Command (/nama argumen) atau On-Demand Skill (/skill:nama)
-    let outgoingText = trimmed;
-    if (trimmed.startsWith("/") && activeCwd) {
-      const spaceIdx = trimmed.indexOf(" ");
-      const rawCmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).trim();
-      const rawArgs = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : "";
-
-      if (rawCmd.toLowerCase().startsWith("skill:") && typeof client.loadSkill === "function") {
-        const skillName = rawCmd.slice("skill:".length).trim();
-        try {
-          const loaded = await client.loadSkill({ cwd: activeCwd, skillName });
-          const scriptsLine =
-            loaded.scripts.length > 0 ? `\nAvailable scripts: ${loaded.scripts.join(", ")}` : "";
-          outgoingText = `<<<BEGIN @skill:${loaded.name}>>>\n${loaded.instructions}${scriptsLine}\n<<<END @skill:${loaded.name}>>>${rawArgs ? `\n\n${rawArgs}` : ""}`;
-        } catch (err) {
-          set({
-            actionError: err instanceof Error ? err.message : `Skill "${skillName}" tidak ditemukan`,
-          });
-          return;
-        }
-      } else if (
-        rawCmd &&
-        typeof client.expandSlashCommand === "function" &&
-        state.slashCommands.some((c) => c.name.toLowerCase() === rawCmd.toLowerCase())
-      ) {
-        try {
-          const expanded = await client.expandSlashCommand({
-            cwd: activeCwd,
-            commandName: rawCmd,
-            ...(rawArgs ? { args: rawArgs } : {}),
-          });
-          outgoingText = expanded.prompt;
-        } catch (err) {
-          set({
-            actionError: err instanceof Error ? err.message : `Slash command /${rawCmd} gagal diperluas`,
-          });
-          return;
-        }
-      }
-    }
 
     // Gabungkan referensi @ ter-resolve (dengan batas jelas) ke payload yang dikirim ke backend
     if (refs.length > 0) {
@@ -1938,6 +2262,7 @@ export const useStore = create<StoreState>()((set, get) => ({
 
     set((s) => ({
       actionError: null,
+      commandFeedback: null,
       timelines: {
         ...s.timelines,
         [sessionId]: [
@@ -1967,7 +2292,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       resolvedReferences: { ...s.resolvedReferences, [draftKey]: [], [sessionId]: [] },
     }));
     ensureSubscribed(sessionId);
-    const modelOverride = get().messageModelOverride;
+    const modelOverride = commandModelOverride ?? get().messageModelOverride;
     try {
       await client.sendMessage({
         sessionId,
@@ -1975,6 +2300,9 @@ export const useStore = create<StoreState>()((set, get) => ({
         attachments,
         ...(modelOverride !== undefined ? { model: modelOverride } : {}),
         ...(images.length > 0 ? { images } : {}),
+        ...(commandAllowedTools !== undefined && commandAllowedTools.length > 0
+          ? { allowedTools: commandAllowedTools }
+          : {}),
       });
       if (resolveBackendMode() !== "mock") {
         void get().refreshCheckpoints(sessionId);

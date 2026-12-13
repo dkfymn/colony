@@ -60,6 +60,14 @@ import {
   type ResolveReferenceInput,
   type ResolveReferenceResult,
 } from "./productivity.js";
+import type {
+  ListAgentsResult,
+  ListUnifiedCommandsResult,
+  ResolveSlashCommandInput,
+  ResolveSlashCommandResult,
+  SpawnAgentInput,
+  SpawnAgentResult,
+} from "./intelligence.js";
 import { jsonObjectSchema } from "./json.js";
 import {
   permissionDecisionSchema,
@@ -133,6 +141,8 @@ export const sendMessageInputSchema = z.object({
   model: z.string().optional(),
   /** Lampiran gambar (screenshot/paste/drag) dalam base64. */
   images: z.array(imageAttachmentSchema).optional(),
+  /** Pembatasan tool opsional khusus untuk turn ini (mis. dari custom slash command). */
+  allowedTools: z.array(z.string()).optional(),
 });
 export type SendMessageInput = z.infer<typeof sendMessageInputSchema>;
 
@@ -415,4 +425,9 @@ export interface BackendClient {
   loadSkill?(input: LoadSkillInput): Promise<LoadSkillResult>;
   applyGitHunk?(input: GitHunkActionInput): Promise<GitHunkActionResult>;
   getTransparentLogs?(sessionId: string): Promise<ListTransparentLogsResult>;
+  /** Subagents (upgraded) & Unified Slash Commands. */
+  listAgents?(cwd: string): Promise<ListAgentsResult>;
+  spawnAgent?(sessionId: string, input: SpawnAgentInput): Promise<SpawnAgentResult>;
+  listUnifiedCommands?(cwd: string): Promise<ListUnifiedCommandsResult>;
+  resolveSlashCommand?(input: ResolveSlashCommandInput): Promise<ResolveSlashCommandResult>;
 }

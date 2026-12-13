@@ -24,11 +24,21 @@ import {
   type SessionPermissionMode,
   type SessionStatus,
   type SessionSummary,
+  type SpawnAgentInput,
+  type SpawnAgentResult,
   type StartSessionInput,
   type TransparentLogEntry,
   type TransparentLogKind,
   type VerifyRunResult,
 } from "@claude-gui/shared";
+import {
+  condenseSubagentSummary,
+  DEFAULT_SUBAGENT_MAX_DEPTH,
+  DEFAULT_SUBAGENT_MAX_SUMMARY_TOKENS,
+  isToolAllowedByAllowlist,
+  listAgentDefinitions,
+  resolveAgentModel,
+} from "./agent-manager.js";
 import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
@@ -134,6 +144,10 @@ export interface SessionRecord {
   transparentLogs: TransparentLogEntry[];
   turnStartMs?: number;
   toolStartTimes: Map<string, number>;
+
+  /* Intelligence Tahap 1: pembatasan tool per turn (custom slash command) & subagent aktif */
+  turnAllowedTools?: string[];
+  activeSubagentEngines: Set<SdkEngine>;
 }
 
 export type EngineFactory = (
@@ -294,6 +308,23 @@ export class SessionManager {
               subtype: "permission_denied",
               tool_name: toolName,
               tool_use_id: `plan-guard-${Date.now()}`,
+              message: reason,
+            });
+            return { decision: "deny", actionClass: "write", reason, suppressAlwaysAllow: true };
+          }
+
+          // 1b. Pembatasan allowed-tools sementara (mis. dari custom slash command)
+          if (
+            record.turnAllowedTools &&
+            record.turnAllowedTools.length > 0 &&
+            !isToolAllowedByAllowlist(toolName, record.turnAllowedTools)
+          ) {
+            const reason = `Perintah ini hanya mengizinkan tool [${record.turnAllowedTools.join(", ")}]; "${toolName}" diblokir.`;
+            this.emit(record, {
+              type: "system",
+              subtype: "permission_denied",
+              tool_name: toolName,
+              tool_use_id: `cmd-tools-${Date.now()}`,
               message: reason,
             });
             return { decision: "deny", actionClass: "write", reason, suppressAlwaysAllow: true };
@@ -460,6 +491,7 @@ export class SessionManager {
       lastVerification: null,
       transparentLogs: [],
       toolStartTimes: new Map<string, number>(),
+      activeSubagentEngines: new Set<SdkEngine>(),
     };
 
     const engine = this.spawnEngineForRecord(record);
@@ -476,10 +508,16 @@ export class SessionManager {
     attachments?: string[],
     modelOverride?: string,
     images?: ImageAttachment[],
+    allowedTools?: string[],
   ): Promise<{ accepted: boolean; queued?: boolean; checkpointId?: string; selectedModel?: string }> {
     const record = this.getRecord(sessionId);
     if (record.status === "stopped" || record.status === "error") {
       throw conflictError(`Sesi tidak aktif (status=${record.status})`);
+    }
+    if (allowedTools && allowedTools.length > 0) {
+      record.turnAllowedTools = [...allowedTools];
+    } else {
+      delete record.turnAllowedTools;
     }
 
     // Validasi lampiran gambar (maks 6 gambar, maks 10 MB per gambar)
@@ -735,125 +773,272 @@ export class SessionManager {
   }
 
   /**
-   * Isolated Subagents: jalankan satu atau beberapa subagent read-only secara
-   * paralel dengan konteks terpisah; hanya ringkasan akhir yang dikembalikan
-   * (output panjang subagent tidak pernah masuk ke konteks sesi utama).
+   * Spawn satu Subagent terisolasi berdasarkan definisi markdown (.agent/agents/*.md,
+   * ~/.agent/agents/*.md, atau built-in: explorer/planner/coder/reviewer/tester).
+   * - Allowlist tool ketat (tools=[read] memblokir Write/Edit/Bash dan melaporkannya)
+   * - Model routing (fast | strong | <model-id>) via ModelRouter
+   * - Penegakan max_turns & batas kedalaman nesting (default maxDepth = 2)
+   * - Hanya ringkasan singkat (<= maxSummaryTokens) yang masuk ke konteks induk;
+   *   transkrip penuh disimpan ke Transparent Logs.
+   * - Mewarisi aturan izin & sandbox proyek tanpa pernah eskalasi izin.
+   */
+  async spawnAgent(
+    sessionId: string,
+    input: SpawnAgentInput,
+  ): Promise<SpawnAgentResult> {
+    const record = this.getRecord(sessionId);
+    const depth = input.depth ?? 0;
+    const maxDepth = input.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH;
+    if (depth >= maxDepth) {
+      throw validationError(
+        `Batas kedalaman subagent tercapai (depth=${depth}, maxDepth=${maxDepth}). Subagent tidak dapat membuat anak tanpa batas.`,
+      );
+    }
+
+    const { agents } = await listAgentDefinitions(record.cwd, this.config);
+    const def = agents.find((a) => a.name.toLowerCase() === input.agent.trim().toLowerCase());
+    if (!def) {
+      throw notFoundError(
+        `Subagent "${input.agent}" tidak ditemukan. Tersedia: ${agents.map((a) => a.name).join(", ")}`,
+      );
+    }
+
+    const resolvedModel =
+      input.modelOverride ??
+      (await resolveAgentModel(def.model, this.modelRouter)) ??
+      record.activeModel;
+    const maxSummaryTokens = input.maxSummaryTokens ?? DEFAULT_SUBAGENT_MAX_SUMMARY_TOKENS;
+    const runId = randomUUID();
+    const t0 = Date.now();
+    const blockedTools: Array<{ toolName: string; reason: string }> = [];
+    const transcriptParts: string[] = [];
+    const subPrompt = [
+      def.systemPrompt,
+      `Allowed tools for this subagent: [${def.tools.join(", ")}]. Do NOT attempt tools outside this allowlist.`,
+      `Keep your final response concise (target <= ${maxSummaryTokens} tokens).`,
+    ].join("\n\n");
+
+    const isReadOnlyAgent =
+      !def.tools.some((t) =>
+        ["edit", "write", "shell", "bash", "*", "all"].includes(t.trim().toLowerCase()),
+      );
+
+    const runResult = await new Promise<{
+      ok: boolean;
+      turnsUsed: number;
+      fallbackMsg?: string;
+    }>((resolveRun) => {
+      let settled = false;
+      let turnsUsed = 0;
+      let subEngine: SdkEngine | null = null;
+      let streamedTurnText = "";
+
+      const finish = (ok: boolean, fallbackMsg?: string) => {
+        if (settled) return;
+        settled = true;
+        if (streamedTurnText.trim()) {
+          transcriptParts.push(streamedTurnText);
+          streamedTurnText = "";
+        }
+        if (subEngine) {
+          record.activeSubagentEngines.delete(subEngine);
+          try {
+            subEngine.stop();
+          } catch {
+            // abaikan
+          }
+        }
+        resolveRun({
+          ok,
+          turnsUsed,
+          ...(fallbackMsg !== undefined ? { fallbackMsg } : {}),
+        });
+      };
+
+      const timer = setTimeout(() => finish(false, "Subagent timeout."), 60_000);
+
+      subEngine = this.createEngine(
+        {
+          cwd: record.cwd,
+          permissionMode: isReadOnlyAgent ? "plan" : "default",
+          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+          systemPrompt: subPrompt,
+        },
+        {
+          onMessage: (rawMsg) => {
+            const ev = parseCliEvent(rawMsg);
+            if (
+              ev.type === "stream_event" &&
+              ev.event.type === "content_block_delta" &&
+              ev.event.delta.type === "text_delta"
+            ) {
+              streamedTurnText += ev.event.delta.text;
+            } else if (ev.type === "assistant") {
+              turnsUsed += 1;
+              if (streamedTurnText.trim()) {
+                transcriptParts.push(streamedTurnText);
+                streamedTurnText = "";
+              } else {
+                const blocksText = ev.message.content
+                  .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                  .map((b) => b.text)
+                  .join("\n");
+                if (blocksText.trim()) transcriptParts.push(blocksText);
+              }
+              if (turnsUsed >= def.maxTurns) {
+                clearTimeout(timer);
+                finish(true, `Mencapai batas max_turns (${def.maxTurns}).`);
+              }
+            } else if (ev.type === "result") {
+              clearTimeout(timer);
+              finish(!ev.is_error, ev.result ?? undefined);
+            }
+          },
+          onError: (err) => {
+            clearTimeout(timer);
+            finish(false, err instanceof Error ? err.message : "Subagent error");
+          },
+          onDone: () => {
+            clearTimeout(timer);
+            finish(transcriptParts.length > 0 || streamedTurnText.trim().length > 0);
+          },
+          onPermissionRequest: (ctx, respond) => {
+            if (!isToolAllowedByAllowlist(ctx.toolName, def.tools)) {
+              const reason = `Subagent "${def.name}" hanya mengizinkan tool [${def.tools.join(", ")}]; "${ctx.toolName}" diblokir.`;
+              blockedTools.push({ toolName: ctx.toolName, reason });
+              respond({ behavior: "deny", message: reason });
+              return;
+            }
+            if (isReadOnlyAgent && isPlanModeMutatingCall(ctx.toolName, ctx.input)) {
+              const reason = `Subagent "${def.name}" bersifat read-only; "${ctx.toolName}" diblokir.`;
+              blockedTools.push({ toolName: ctx.toolName, reason });
+              respond({ behavior: "deny", message: reason });
+              return;
+            }
+            void this.safetyPolicies
+              .getPolicy(record.cwd)
+              .then((policy) => {
+                const verdict = evaluateToolSafety(record.cwd, ctx.toolName, ctx.input, policy);
+                // Subagent TIDAK PERNAH boleh mengeskalasi izin (dangerous/deny/secret selalu diblokir)
+                if (verdict.decision === "deny" || verdict.forceAsk) {
+                  const reason =
+                    verdict.reason ??
+                    `Diblokir oleh kebijakan keamanan proyek (subagent tidak dapat eskalasi izin).`;
+                  blockedTools.push({ toolName: ctx.toolName, reason });
+                  respond({ behavior: "deny", message: reason });
+                } else {
+                  respond({ behavior: "allow" });
+                }
+              })
+              .catch(() => {
+                respond({ behavior: "deny", message: "Gagal mengevaluasi kebijakan keamanan." });
+              });
+          },
+          preToolUseGuard: async (toolName, toolInput) => {
+            if (!isToolAllowedByAllowlist(toolName, def.tools)) {
+              const reason = `Subagent "${def.name}" hanya mengizinkan tool [${def.tools.join(", ")}]; "${toolName}" diblokir.`;
+              blockedTools.push({ toolName, reason });
+              return { decision: "deny", actionClass: "write", reason, suppressAlwaysAllow: true };
+            }
+            if (isReadOnlyAgent && isPlanModeMutatingCall(toolName, toolInput)) {
+              const reason = `Subagent "${def.name}" bersifat read-only; "${toolName}" diblokir.`;
+              blockedTools.push({ toolName, reason });
+              return { decision: "deny", actionClass: "write", reason, suppressAlwaysAllow: true };
+            }
+            const policy = await this.safetyPolicies.getPolicy(record.cwd);
+            const verdict = evaluateToolSafety(record.cwd, toolName, toolInput, policy);
+            if (verdict.decision === "deny" || verdict.forceAsk) {
+              const reason =
+                verdict.reason ??
+                `Diblokir oleh kebijakan keamanan proyek (subagent tidak dapat eskalasi izin).`;
+              blockedTools.push({ toolName, reason });
+              return { ...verdict, decision: "deny", reason, suppressAlwaysAllow: true };
+            }
+            return verdict;
+          },
+        },
+      );
+
+      record.activeSubagentEngines.add(subEngine);
+      subEngine.start();
+      subEngine.pushUserText(redactSecrets(input.task));
+    });
+
+    const fullTranscript = redactSecrets(
+      transcriptParts.join("\n").trim() || runResult.fallbackMsg || "",
+    );
+    const summary = condenseSubagentSummary(fullTranscript, maxSummaryTokens);
+    const durationMs = Date.now() - t0;
+
+    // Simpan transkrip PENUH ke Transparent Logs (BUKAN ke konteks induk!)
+    const transcriptLogId = this.appendLog(record, {
+      kind: "subagent",
+      title: `Subagent "${def.name}" (${runResult.ok ? "ok" : "failed"}, ${runResult.turnsUsed} turn)`,
+      ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+      durationMs,
+      isError: !runResult.ok,
+      payload: {
+        runId,
+        agent: def.name,
+        source: def.source,
+        depth,
+        allowedTools: def.tools,
+        blockedTools,
+        task: redactSecrets(input.task).slice(0, 1000),
+        summary,
+        transcriptChars: fullTranscript.length,
+        fullTranscript:
+          fullTranscript.length <= 512_000
+            ? fullTranscript
+            : `${fullTranscript.slice(0, 200_000)}\n... [truncated middle] ...\n${fullTranscript.slice(-300_000)}`,
+      },
+    });
+
+    // Hanya ringkasan padat yang masuk ke estimasi konteks sesi induk!
+    record.estimatedContextTokens += estimateTokens(summary);
+
+    return {
+      id: runId,
+      agent: def.name,
+      task: input.task,
+      ok: runResult.ok,
+      summary,
+      ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+      turnsUsed: runResult.turnsUsed,
+      depth,
+      durationMs,
+      blockedTools,
+      transcriptLogId,
+      transcriptChars: fullTranscript.length,
+      ...(!runResult.ok && runResult.fallbackMsg ? { error: runResult.fallbackMsg } : {}),
+    };
+  }
+
+  /**
+   * Kompatibilitas endpoint batch subagents (menjalankan beberapa subagent paralel
+   * di atas `spawnAgent`).
    */
   async runSubagents(
     sessionId: string,
     tasks: RunSubagentInput[],
   ): Promise<{ results: RunSubagentResult[] }> {
-    const record = this.getRecord(sessionId);
-    const ROLE_PROMPTS: Record<RunSubagentInput["role"], string> = {
-      explorer:
-        "You are an isolated codebase explorer subagent (strictly read-only). Inspect relevant files and return a concise summary (max 10 bullet points) with exact file paths.",
-      planner:
-        "You are an isolated planning subagent (strictly read-only). Return a clear, concrete step-by-step plan (steps, files, risks) concisely.",
-      reviewer:
-        "You are an isolated code reviewer subagent (strictly read-only). Identify bugs, edge cases, and regressions concisely with file paths.",
+    const spawned = await Promise.all(
+      tasks.map((t) =>
+        this.spawnAgent(sessionId, {
+          agent: t.role,
+          task: t.prompt,
+          maxSummaryTokens: 300,
+        }),
+      ),
+    );
+    return {
+      results: spawned.map((r, i) => ({
+        role: tasks[i]?.role ?? "explorer",
+        summary: r.summary,
+        durationMs: r.durationMs,
+        ok: r.ok,
+      })),
     };
-
-    const runOne = (task: RunSubagentInput): Promise<RunSubagentResult> =>
-      new Promise<RunSubagentResult>((resolveRun) => {
-        const t0 = Date.now();
-        let collectedText = "";
-        let settled = false;
-        let subEngine: SdkEngine | null = null;
-
-        const finish = (ok: boolean, fallbackMsg?: string) => {
-          if (settled) return;
-          settled = true;
-          try {
-            subEngine?.stop();
-          } catch {
-            // abaikan
-          }
-          const raw = (collectedText.trim() || fallbackMsg || "Tidak ada ringkasan.").trim();
-          const summary = raw.length > 1200 ? `${raw.slice(0, 1197)}…` : raw;
-          resolveRun({
-            role: task.role,
-            summary,
-            durationMs: Date.now() - t0,
-            ok,
-          });
-        };
-
-        const timer = setTimeout(() => finish(false, "Subagent timeout."), 45_000);
-
-        subEngine = this.createEngine(
-          {
-            cwd: record.cwd,
-            permissionMode: "plan",
-            ...(record.activeModel ? { model: record.activeModel } : {}),
-            systemPrompt: ROLE_PROMPTS[task.role],
-          },
-          {
-            onMessage: (rawMsg) => {
-              const ev = parseCliEvent(rawMsg);
-              if (ev.type === "stream_event" && ev.event.type === "content_block_delta" && ev.event.delta.type === "text_delta") {
-                collectedText += ev.event.delta.text;
-              } else if (ev.type === "assistant" && !collectedText) {
-                for (const b of ev.message.content) {
-                  if (b.type === "text") collectedText += b.text;
-                }
-              } else if (ev.type === "result") {
-                clearTimeout(timer);
-                finish(!ev.is_error, ev.result ?? undefined);
-              }
-            },
-            onError: (err) => {
-              clearTimeout(timer);
-              finish(false, err instanceof Error ? err.message : "Subagent error");
-            },
-            onDone: () => {
-              clearTimeout(timer);
-              finish(collectedText.trim().length > 0);
-            },
-            onPermissionRequest: (ctx, respond) => {
-              if (isPlanModeMutatingCall(ctx.toolName, ctx.input)) {
-                respond({ behavior: "deny", message: "Subagent bersifat read-only." });
-                return;
-              }
-              void this.safetyPolicies
-                .getPolicy(record.cwd)
-                .then((policy) => {
-                  const verdict = evaluateToolSafety(record.cwd, ctx.toolName, ctx.input, policy);
-                  if (verdict.decision === "deny") {
-                    respond({
-                      behavior: "deny",
-                      message: verdict.reason ?? "Diblokir oleh kebijakan keamanan proyek.",
-                    });
-                  } else {
-                    respond({ behavior: "allow" });
-                  }
-                })
-                .catch(() => {
-                  respond({ behavior: "deny", message: "Gagal mengevaluasi kebijakan keamanan." });
-                });
-            },
-            preToolUseGuard: async (toolName, input) => {
-              if (isPlanModeMutatingCall(toolName, input)) {
-                return {
-                  decision: "deny",
-                  actionClass: "write",
-                  reason: "Subagent terisolasi bersifat read-only.",
-                };
-              }
-              const policy = await this.safetyPolicies.getPolicy(record.cwd);
-              return evaluateToolSafety(record.cwd, toolName, input, policy);
-            },
-          },
-        );
-        subEngine.start();
-        subEngine.pushUserText(redactSecrets(task.prompt));
-      });
-
-    const results = await Promise.all(tasks.map((t) => runOne(t)));
-    // Hanya ringkasan singkat yang masuk ke estimasi konteks utama (bukan output tool mentah)
-    for (const r of results) {
-      record.estimatedContextTokens += estimateTokens(r.summary);
-    }
-    return { results };
   }
 
   async compactSession(sessionId: string): Promise<CompactSessionResult> {
@@ -1119,7 +1304,7 @@ export class SessionManager {
       isError?: boolean;
       payload: unknown;
     },
-  ): void {
+  ): string {
     const entry: TransparentLogEntry = {
       id: randomUUID(),
       sessionId: record.sessionId,
@@ -1136,6 +1321,7 @@ export class SessionManager {
     if (record.transparentLogs.length > 500) {
       record.transparentLogs.splice(0, record.transparentLogs.length - 500);
     }
+    return entry.id;
   }
 
   stopSession(sessionId: string): { stopped: boolean } {
@@ -1146,6 +1332,15 @@ export class SessionManager {
     if (record.status === "stopped") {
       return { stopped: true };
     }
+    delete record.turnAllowedTools;
+    for (const sub of [...record.activeSubagentEngines]) {
+      try {
+        sub.stop();
+      } catch {
+        // abaikan
+      }
+    }
+    record.activeSubagentEngines.clear();
     if (record.activeCheckpointId !== undefined && existsSync(record.cwd)) {
       void this.checkpoints
         .refreshChangedFiles(record.cwd, record.activeCheckpointId)
@@ -1675,6 +1870,7 @@ export class SessionManager {
       if (record.pending.size === 0 && record.status !== "stopped") {
         record.status = "idle";
       }
+      delete record.turnAllowedTools;
     } else if (record.status === "idle") {
       record.status = "running";
     }
@@ -1738,6 +1934,23 @@ export class SessionManager {
     if (record.permissionMode === "plan" && isPlanModeMutatingCall(ctx.toolName, ctx.input)) {
       const reason =
         "Mode Plan aktif (read-only): aksi pengubah file atau perintah shell mutating diblokir sampai rencana disetujui.";
+      this.emit(record, {
+        type: "system",
+        subtype: "permission_denied",
+        tool_name: ctx.toolName,
+        tool_use_id: ctx.toolUseID,
+        message: reason,
+      });
+      respond({ behavior: "deny", message: reason });
+      return;
+    }
+
+    if (
+      record.turnAllowedTools &&
+      record.turnAllowedTools.length > 0 &&
+      !isToolAllowedByAllowlist(ctx.toolName, record.turnAllowedTools)
+    ) {
+      const reason = `Perintah ini hanya mengizinkan tool [${record.turnAllowedTools.join(", ")}]; "${ctx.toolName}" diblokir.`;
       this.emit(record, {
         type: "system",
         subtype: "permission_denied",

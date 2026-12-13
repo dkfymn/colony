@@ -168,6 +168,7 @@ export const transparentLogKindSchema = z.enum([
   "response",
   "tool_call",
   "tool_result",
+  "subagent",
   "fallback",
   "verify",
   "hook",

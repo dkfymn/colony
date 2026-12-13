@@ -675,4 +675,48 @@ describe("store router Fase 2A", () => {
     expect(useStore.getState().openTabIds).toEqual(["tab-a"]);
     expect(useStore.getState().activeSessionId).toBe("tab-a");
   });
+
+  it("Unified Slash Commands: unknown command displays suggestions without sending plain text, /swarm without args shows usage", async () => {
+    const sendSpy = vi.spyOn(client, "sendMessage").mockResolvedValue({ accepted: true });
+    const resolveMock = vi.fn(async (input: { cwd: string; rawInput: string }) => {
+      if (input.rawInput === "/swarm") {
+        return {
+          status: "usage" as const,
+          commandName: "swarm",
+          args: "",
+          source: "built-in" as const,
+          usage: "Penggunaan: /swarm <tujuan>",
+        };
+      }
+      return {
+        status: "unknown" as const,
+        commandName: "compct",
+        args: "",
+        suggestions: ["/compact"],
+        message: 'Perintah "/compct" tidak dikenal. Mungkin maksud Anda: /compact',
+      };
+    });
+    (client as { resolveSlashCommand?: typeof resolveMock }).resolveSlashCommand = resolveMock;
+
+    useStore.setState({
+      sessions: [
+        { sessionId: "s-cmd", cwd: "/tmp/proj", title: "Cmd test", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s-cmd",
+      timelines: { "s-cmd": [] },
+      commandFeedback: null,
+    });
+
+    await useStore.getState().sendMessage("/compct");
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(useStore.getState().commandFeedback?.kind).toBe("unknown");
+    expect(useStore.getState().commandFeedback?.suggestions).toContain("/compact");
+
+    await useStore.getState().sendMessage("/swarm");
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(useStore.getState().commandFeedback?.kind).toBe("usage");
+    expect(useStore.getState().commandFeedback?.body).toContain("/swarm <tujuan>");
+
+    delete (client as { resolveSlashCommand?: typeof resolveMock }).resolveSlashCommand;
+  });
 });

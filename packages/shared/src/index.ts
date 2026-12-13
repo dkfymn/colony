@@ -32,3 +32,4 @@ export * from "./safety.js";
 export * from "./efficiency.js";
 export * from "./quality.js";
 export * from "./productivity.js";
+export * from "./intelligence.js";

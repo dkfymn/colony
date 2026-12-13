@@ -30,6 +30,7 @@ import {
   gitDiffResultSchema,
   gitHunkActionResultSchema,
   gitStatusResultSchema,
+  listAgentsResultSchema,
   listCheckpointsResultSchema,
   listCommandsAndSkillsResultSchema,
   listHooksResultSchema,
@@ -37,6 +38,7 @@ import {
   listModelsResultSchema,
   listSessionsResultSchema,
   listTransparentLogsResultSchema,
+  listUnifiedCommandsResultSchema,
   listWorkspacesResultSchema,
   loadSkillResultSchema,
   memoryEntrySchema,
@@ -44,6 +46,7 @@ import {
   projectSafetyPolicySchema,
   projectVerifyConfigSchema,
   resolveReferenceResultSchema,
+  resolveSlashCommandResultSchema,
   restoreCheckpointResultSchema,
   rewindSessionResultSchema,
   routerStatusSchema,
@@ -52,6 +55,7 @@ import {
   sendMessageResultSchema,
   sessionContextStateSchema,
   sessionEventEnvelopeSchema,
+  spawnAgentResultSchema,
   startSessionResultSchema,
   terminalCreateResultSchema,
   terminalEventSchema,
@@ -74,6 +78,7 @@ import {
   type GitHunkActionResult,
   type GitStatusResult,
   type ImageAttachment,
+  type ListAgentsResult,
   type ListCheckpointsResult,
   type ListCommandsAndSkillsResult,
   type ListHooksResult,
@@ -81,6 +86,7 @@ import {
   type ListModelsResult,
   type ListSessionsResult,
   type ListTransparentLogsResult,
+  type ListUnifiedCommandsResult,
   type ListWorkspacesResult,
   type LoadSkillInput,
   type LoadSkillResult,
@@ -91,6 +97,8 @@ import {
   type ProjectVerifyConfig,
   type ResolveReferenceInput,
   type ResolveReferenceResult,
+  type ResolveSlashCommandInput,
+  type ResolveSlashCommandResult,
   type RespondPermissionInput,
   type RestoreCheckpointResult,
   type RewindSessionInput,
@@ -109,6 +117,8 @@ import {
   type SessionEventEnvelope,
   type SessionEventHandler,
   type SessionPermissionMode,
+  type SpawnAgentInput,
+  type SpawnAgentResult,
   type StartSessionInput,
   type StartSessionResult,
   type SubscribeEventsOptions,
@@ -314,10 +324,14 @@ export class HttpBackendClient implements BackendClient {
       attachments?: string[];
       model?: string;
       images?: ImageAttachment[];
+      allowedTools?: string[];
     } = { text: input.text };
     if (input.attachments !== undefined) body.attachments = input.attachments;
     if (input.model !== undefined) body.model = input.model;
     if (input.images !== undefined && input.images.length > 0) body.images = input.images;
+    if (input.allowedTools !== undefined && input.allowedTools.length > 0) {
+      body.allowedTools = input.allowedTools;
+    }
     return this.requestJson(
       `/v1/sessions/${encodeURIComponent(input.sessionId)}/messages`,
       { method: "POST", body },
@@ -921,6 +935,38 @@ export class HttpBackendClient implements BackendClient {
           status: typeof v.status === "number" ? v.status : 200,
         };
       },
+    );
+  }
+
+  async listAgents(cwd: string): Promise<ListAgentsResult> {
+    return this.requestJson(
+      `/v1/workspace/agents?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => listAgentsResultSchema.parse(v),
+    );
+  }
+
+  async spawnAgent(sessionId: string, input: SpawnAgentInput): Promise<SpawnAgentResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/agents/spawn`,
+      { method: "POST", body: input },
+      (v) => spawnAgentResultSchema.parse(v),
+    );
+  }
+
+  async listUnifiedCommands(cwd: string): Promise<ListUnifiedCommandsResult> {
+    return this.requestJson(
+      `/v1/workspace/slash-commands?cwd=${encodeURIComponent(cwd)}`,
+      { method: "GET" },
+      (v) => listUnifiedCommandsResultSchema.parse(v),
+    );
+  }
+
+  async resolveSlashCommand(input: ResolveSlashCommandInput): Promise<ResolveSlashCommandResult> {
+    return this.requestJson(
+      "/v1/workspace/slash-commands/resolve",
+      { method: "POST", body: input },
+      (v) => resolveSlashCommandResultSchema.parse(v),
     );
   }
 
