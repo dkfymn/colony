@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { useStore, type SettingsRail } from "../store/useStore";
 import { LearnPanel } from "./LearnPanel";
+import { SkillDiscoveryPanel } from "./SkillDiscoveryPanel";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type {
   ActionClass,
@@ -1728,7 +1729,9 @@ export function SettingsModal() {
           )}
 
           {rail === "mcp" && (
-            <div className="mt-4 space-y-4">
+            <div className="mt-4 space-y-5">
+              <SkillDiscoveryPanel />
+
               <div className="flex justify-end">
                 <button
                   type="button"

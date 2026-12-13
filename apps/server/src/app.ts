@@ -37,12 +37,15 @@ import {
   unstageGitFile,
 } from "./workspace-service.js";
 import {
+  activateQuarantinedSkillInputSchema,
   activeSkillSelectionSchema,
   approveSwarmInputSchema,
   autoLearnStateSchema,
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
+  discoverGitHubSkillsInputSchema,
+  discoverGitHubSkillsResultSchema,
   expandCommandInputSchema,
   expandCommandResultSchema,
   fileContentResultSchema,
@@ -51,6 +54,7 @@ import {
   gitHunkActionInputSchema,
   gitHunkActionResultSchema,
   gitStatusResultSchema,
+  installedExternalSkillSchema,
   listAgentsResultSchema,
   listCheckpointsResultSchema,
   listCommandsAndSkillsResultSchema,
@@ -69,6 +73,8 @@ import {
   projectContextFilesResultSchema,
   projectSafetyPolicySchema,
   projectVerifyConfigSchema,
+  quarantinedSkillRecordSchema,
+  quarantineSkillInputSchema,
   resolveReferenceInputSchema,
   resolveReferenceResultSchema,
   resolveSlashCommandInputSchema,
@@ -92,6 +98,7 @@ import {
   sessionContextStateSchema,
   sessionPermissionModeSchema,
   sessionSkillStateSchema,
+  skillDiscoveryStateSchema,
   skillIndexResultSchema,
   skillOverrideInputSchema,
   spawnAgentInputSchema,
@@ -105,6 +112,7 @@ import {
   triggerReflectionInputSchema,
   updateLearningSettingsInputSchema,
   updateRouterAliasesInputSchema,
+  updateSkillDiscoverySettingsInputSchema,
   updateRouterAliasesResultSchema,
   usageLimitsSchema,
   usageSummarySchema,
@@ -1249,6 +1257,106 @@ export function createApp(deps: AppDeps): Hono {
     if (cwd) await deps.sessions.assertCwdAllowed(cwd);
     const state = await deps.sessions.autoLearn.reviewSkillPatch(patchId, parsed.data.action, cwd);
     return c.json(autoLearnStateSchema.parse(state));
+  });
+
+  /* ---- Intelligence Tahap 5: GitHub Skill Discovery + Mandatory NVIDIA SkillSpector Gate ---- */
+
+  app.get("/v1/skills/discovery", async (c) => {
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.skillDiscovery.getState(cwd);
+    return c.json(skillDiscoveryStateSchema.parse(state));
+  });
+
+  app.put("/v1/skills/discovery/settings", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = updateSkillDiscoverySettingsInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError(
+        "Pengaturan Skill Discovery tidak valid",
+        formatZodIssues(parsed.error.issues),
+      );
+    }
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.skillDiscovery.updateSettings(parsed.data, cwd);
+    return c.json(skillDiscoveryStateSchema.parse(state));
+  });
+
+  app.post("/v1/skills/discovery/search", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = discoverGitHubSkillsInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body pencarian skill tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    if (parsed.data.cwd) await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const res = await deps.sessions.skillDiscovery.discoverSkills(parsed.data);
+    return c.json(discoverGitHubSkillsResultSchema.parse(res));
+  });
+
+  app.post("/v1/skills/discovery/quarantine", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = quarantineSkillInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body karantina skill tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const rec = await deps.sessions.skillDiscovery.quarantineFromGitHub(parsed.data);
+    return c.json(quarantinedSkillRecordSchema.parse(rec), 201);
+  });
+
+  app.post("/v1/skills/discovery/quarantine/:id/rescan", async (c) => {
+    const id = c.req.param("id");
+    const rec = await deps.sessions.skillDiscovery.rescanQuarantinedSkill(id);
+    return c.json(quarantinedSkillRecordSchema.parse(rec));
+  });
+
+  app.delete("/v1/skills/discovery/quarantine/:id", async (c) => {
+    const id = c.req.param("id");
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.skillDiscovery.removeQuarantinedSkill(id, cwd);
+    return c.json(skillDiscoveryStateSchema.parse(state));
+  });
+
+  app.post("/v1/skills/discovery/activate", async (c) => {
+    const body = await readJsonBody(c);
+    const parsed = activateQuarantinedSkillInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationError("Body aktivasi skill tidak valid", formatZodIssues(parsed.error.issues));
+    }
+    const safeCwd = parsed.data.cwd ? await deps.sessions.assertCwdAllowed(parsed.data.cwd) : undefined;
+    const res = await deps.sessions.skillDiscovery.activateQuarantinedSkill({
+      ...parsed.data,
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
+    });
+    return c.json({
+      installed: installedExternalSkillSchema.parse(res.installed),
+      state: skillDiscoveryStateSchema.parse(res.state),
+    });
+  });
+
+  app.patch("/v1/skills/discovery/installed/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = await readJsonBody(c);
+    const enabled =
+      body && typeof body === "object" && typeof (body as Record<string, unknown>)["enabled"] === "boolean"
+        ? ((body as Record<string, unknown>)["enabled"] as boolean)
+        : null;
+    if (enabled === null) {
+      throw validationError("Field enabled (boolean) wajib diisi.");
+    }
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.skillDiscovery.toggleInstalledSkill(id, enabled, cwd);
+    return c.json(skillDiscoveryStateSchema.parse(state));
+  });
+
+  app.delete("/v1/skills/discovery/installed/:id", async (c) => {
+    const id = c.req.param("id");
+    const cwd = c.req.query("cwd")?.trim() || undefined;
+    if (cwd) await deps.sessions.assertCwdAllowed(cwd);
+    const state = await deps.sessions.skillDiscovery.uninstallSkill(id, cwd);
+    return c.json(skillDiscoveryStateSchema.parse(state));
   });
 
   app.get("/v1/sessions/:id/history", async (c) => {

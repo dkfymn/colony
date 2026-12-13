@@ -12,12 +12,14 @@ import {
 } from "../lib/notifications";
 import type {
   ActionClass,
+  ActivateQuarantinedSkillInput,
   AgentDefinition,
   AtReferenceKind,
   AutoLearnState,
   CheckpointSummary,
   ClaudeConfigSummary,
   ContextFileEntry,
+  DiscoverGitHubSkillsResult,
   FileContentResult,
   FileTreeResult,
   GitDiffResult,
@@ -35,6 +37,8 @@ import type {
   ProjectPermissionBehavior,
   ProjectSafetyPolicy,
   ProjectVerifyConfig,
+  QuarantinedSkillRecord,
+  QuarantineSkillInput,
   ResolveReferenceResult,
   ReviewLearningInput,
   RewindMode,
@@ -50,6 +54,7 @@ import type {
   SessionPermissionMode,
   SessionSkillState,
   SessionSummary,
+  SkillDiscoveryState,
   SkillIndexResult,
   SlashCommandItem,
   SpawnAgentResult,
@@ -64,6 +69,7 @@ import type {
   UnifiedSlashCommand,
   UpdateLearningSettingsInput,
   UpdateRouterAliasesInput,
+  UpdateSkillDiscoverySettingsInput,
   UsageLimits,
   UsageSummary,
   UserHook,
@@ -517,6 +523,10 @@ interface StoreState {
   swarmLoading: boolean;
   autoLearnState: AutoLearnState | null;
   autoLearnLoading: boolean;
+  skillDiscoveryState: SkillDiscoveryState | null;
+  skillDiscoverySearch: DiscoverGitHubSkillsResult | null;
+  skillDiscoveryLoading: boolean;
+  skillDiscoveryQuery: string;
 
   setActiveSession(id: string): void;
   closeTab(sessionId: string): void;
@@ -539,6 +549,17 @@ interface StoreState {
   reviewLearning(id: string, input: ReviewLearningInput): Promise<void>;
   reviewSkillPatch(patchId: string, action: "approve" | "reject"): Promise<void>;
   triggerManualReflection(summary?: string): Promise<void>;
+  refreshSkillDiscovery(cwdOverride?: string): Promise<void>;
+  updateSkillDiscoverySettings(input: UpdateSkillDiscoverySettingsInput): Promise<void>;
+  discoverGitHubSkills(query: string): Promise<DiscoverGitHubSkillsResult | null>;
+  quarantineGitHubSkill(input: QuarantineSkillInput): Promise<QuarantinedSkillRecord | null>;
+  rescanQuarantinedSkill(quarantineId: string): Promise<void>;
+  activateQuarantinedSkill(
+    input: Omit<ActivateQuarantinedSkillInput, "cwd">,
+  ): Promise<boolean>;
+  removeQuarantinedSkill(quarantineId: string): Promise<void>;
+  toggleInstalledSkill(id: string, enabled: boolean): Promise<void>;
+  uninstallExternalSkill(id: string): Promise<void>;
   refreshAgents(cwdOverride?: string): Promise<void>;
   refreshUnifiedCommands(cwdOverride?: string): Promise<void>;
   spawnAgent(agent: string, task: string): Promise<SpawnAgentResult | null>;
@@ -858,12 +879,17 @@ export const useStore = create<StoreState>()((set, get) => ({
   swarmLoading: false,
   autoLearnState: null,
   autoLearnLoading: false,
+  skillDiscoveryState: null,
+  skillDiscoverySearch: null,
+  skillDiscoveryLoading: false,
+  skillDiscoveryQuery: "",
 
   openSettingsRail(rail) {
     set({ settingsRail: rail });
     get().setSettingsOpen(true);
     if (rail === "learn") void get().refreshAutoLearn();
     if (rail === "memory") void get().refreshMemories();
+    if (rail === "mcp") void get().refreshSkillDiscovery();
   },
 
   async refreshAutoLearn(cwdOverride) {
@@ -943,6 +969,153 @@ export const useStore = create<StoreState>()((set, get) => ({
         autoLearnLoading: false,
         actionError: err instanceof Error ? err.message : "Gagal menjalankan refleksi sesi.",
       });
+    }
+  },
+
+  async refreshSkillDiscovery(cwdOverride) {
+    if (typeof client.getSkillDiscoveryState !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = cwdOverride || active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    set({ skillDiscoveryLoading: true });
+    try {
+      const res = await client.getSkillDiscoveryState(cwd);
+      set({ skillDiscoveryState: res, skillDiscoveryLoading: false });
+    } catch {
+      set({ skillDiscoveryLoading: false });
+    }
+  },
+
+  async updateSkillDiscoverySettings(input) {
+    if (typeof client.updateSkillDiscoverySettings !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    try {
+      const res = await client.updateSkillDiscoverySettings(input, cwd);
+      set({ skillDiscoveryState: res });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan pengaturan skill." });
+    }
+  },
+
+  async discoverGitHubSkills(query) {
+    const clean = query.trim();
+    if (!clean || typeof client.discoverGitHubSkills !== "function") return null;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    set({ skillDiscoveryLoading: true, skillDiscoveryQuery: clean });
+    try {
+      const res = await client.discoverGitHubSkills({ query: clean, ...(cwd ? { cwd } : {}), limit: 3 });
+      set({ skillDiscoverySearch: res, skillDiscoveryLoading: false });
+      void get().refreshSkillDiscovery(cwd);
+      return res;
+    } catch (err) {
+      set({
+        skillDiscoveryLoading: false,
+        actionError: err instanceof Error ? err.message : "Gagal mencari skill di GitHub.",
+      });
+      return null;
+    }
+  },
+
+  async quarantineGitHubSkill(input) {
+    if (typeof client.quarantineGitHubSkill !== "function") return null;
+    set({ skillDiscoveryLoading: true });
+    try {
+      const rec = await client.quarantineGitHubSkill(input);
+      await get().refreshSkillDiscovery();
+      set({ skillDiscoveryLoading: false });
+      return rec;
+    } catch (err) {
+      set({
+        skillDiscoveryLoading: false,
+        actionError: err instanceof Error ? err.message : "Gagal mengkarantina & memindai skill.",
+      });
+      return null;
+    }
+  },
+
+  async rescanQuarantinedSkill(quarantineId) {
+    if (typeof client.rescanQuarantinedSkill !== "function") return;
+    set({ skillDiscoveryLoading: true });
+    try {
+      await client.rescanQuarantinedSkill(quarantineId);
+      await get().refreshSkillDiscovery();
+      set({ skillDiscoveryLoading: false });
+    } catch (err) {
+      set({
+        skillDiscoveryLoading: false,
+        actionError: err instanceof Error ? err.message : "Gagal memindai ulang skill.",
+      });
+    }
+  },
+
+  async activateQuarantinedSkill(input) {
+    if (typeof client.activateQuarantinedSkill !== "function") return false;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    set({ skillDiscoveryLoading: true });
+    try {
+      const res = await client.activateQuarantinedSkill({
+        ...input,
+        ...(input.scope === "project" && cwd ? { cwd } : {}),
+      });
+      set({ skillDiscoveryState: res.state, skillDiscoveryLoading: false });
+      if (cwd) {
+        void get().refreshSkillIndex(cwd);
+        void get().refreshCommandsAndSkills(cwd);
+      }
+      return true;
+    } catch (err) {
+      set({
+        skillDiscoveryLoading: false,
+        actionError: err instanceof Error ? err.message : "Aktivasi skill diblokir oleh gerbang keamanan.",
+      });
+      return false;
+    }
+  },
+
+  async removeQuarantinedSkill(quarantineId) {
+    if (typeof client.removeQuarantinedSkill !== "function") return;
+    try {
+      const res = await client.removeQuarantinedSkill(quarantineId);
+      set({ skillDiscoveryState: res });
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menghapus karantina." });
+    }
+  },
+
+  async toggleInstalledSkill(id, enabled) {
+    if (typeof client.toggleInstalledSkill !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    try {
+      const res = await client.toggleInstalledSkill(id, enabled, cwd);
+      set({ skillDiscoveryState: res });
+      if (cwd) void get().refreshSkillIndex(cwd);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal mengubah status skill." });
+    }
+  },
+
+  async uninstallExternalSkill(id) {
+    if (typeof client.uninstallExternalSkill !== "function") return;
+    const state = get();
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const cwd = active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path;
+    try {
+      const res = await client.uninstallExternalSkill(id, cwd);
+      set({ skillDiscoveryState: res });
+      if (cwd) {
+        void get().refreshSkillIndex(cwd);
+        void get().refreshCommandsAndSkills(cwd);
+      }
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : "Gagal menghapus skill." });
     }
   },
 
@@ -2545,9 +2718,15 @@ export const useStore = create<StoreState>()((set, get) => ({
             return;
           }
           if (cmd === "skills") {
+            if (args.toLowerCase().startsWith("find ")) {
+              const q = args.slice(5).trim();
+              get().openSettingsRail("mcp");
+              if (q) void get().discoverGitHubSkills(q);
+              return;
+            }
             await get().refreshCommandsAndSkills(preCwd);
             const skillsList = get().onDemandSkills;
-            if (args && !args.toLowerCase().startsWith("find ")) {
+            if (args) {
               const loaded = await get().loadSkillOnDemand(draftKey, args);
               if (loaded) return;
             }
@@ -2890,6 +3069,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       void get().refreshMemories();
       void get().refreshHooks();
       void get().refreshAutoLearn();
+      void get().refreshSkillDiscovery();
     }
   },
   setSideChatOpen(open) {

@@ -53,6 +53,14 @@ import {
   isUserCorrectionMessage,
   type ReflectionModelCaller,
 } from "./auto-learn-manager.js";
+import {
+  SkillSpectorGate,
+  type SkillSpectorExecutor,
+} from "./skillspector-gate.js";
+import {
+  SkillDiscoveryManager,
+  type FetchLike,
+} from "./skill-discovery-manager.js";
 import { CheckpointManager } from "./checkpoint-manager.js";
 import type { ServerConfig } from "./config.js";
 import { isPathUnderRoots } from "./config.js";
@@ -201,6 +209,11 @@ export interface SessionManagerDeps {
   autoLearnBaseDir?: string;
   reflectionModelCaller?: ReflectionModelCaller;
   autoLearnNow?: () => Date;
+  skillSpector?: SkillSpectorGate;
+  skillSpectorExecutor?: SkillSpectorExecutor;
+  skillDiscovery?: SkillDiscoveryManager;
+  skillDiscoveryBaseDir?: string;
+  skillDiscoveryFetch?: FetchLike;
 }
 
 const defaultEngineFactory = (
@@ -270,6 +283,8 @@ export class SessionManager {
   readonly skillFeedback: SkillFeedbackStore;
   readonly swarms: SwarmManager;
   readonly autoLearn: AutoLearnManager;
+  readonly skillSpector: SkillSpectorGate;
+  readonly skillDiscovery: SkillDiscoveryManager;
   private readonly smallModelSkillRanker?: SmallModelSkillRanker;
   private readonly globalSkillDirs?: string[];
 
@@ -318,6 +333,24 @@ export class SessionManager {
           : {}),
         ...(deps.autoLearnNow !== undefined ? { now: deps.autoLearnNow } : {}),
       });
+    this.skillSpector =
+      deps.skillSpector ??
+      new SkillSpectorGate({
+        ...(deps.skillDiscoveryBaseDir !== undefined ? { baseDir: deps.skillDiscoveryBaseDir } : {}),
+        ...(deps.skillSpectorExecutor !== undefined ? { executor: deps.skillSpectorExecutor } : {}),
+        modelRouter: this.modelRouter,
+      });
+    this.skillDiscovery =
+      deps.skillDiscovery ??
+      new SkillDiscoveryManager({
+        ...(deps.skillDiscoveryBaseDir !== undefined ? { baseDir: deps.skillDiscoveryBaseDir } : {}),
+        skillSpector: this.skillSpector,
+        ...(deps.skillDiscoveryFetch !== undefined ? { fetchFn: deps.skillDiscoveryFetch } : {}),
+      });
+    // Cek kesehatan SkillSpector secara non-blocking saat startup (hanya di server nyata)
+    if (!deps.createEngine) {
+      void this.skillSpector.checkHealth().catch(() => undefined);
+    }
     if (deps.smallModelSkillRanker !== undefined) {
       this.smallModelSkillRanker = deps.smallModelSkillRanker;
     }

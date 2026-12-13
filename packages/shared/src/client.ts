@@ -75,6 +75,16 @@ import type {
   UpdateLearningSettingsInput,
 } from "./learning.js";
 import type {
+  ActivateQuarantinedSkillInput,
+  DiscoverGitHubSkillsInput,
+  DiscoverGitHubSkillsResult,
+  InstalledExternalSkill,
+  QuarantineSkillInput,
+  QuarantinedSkillRecord,
+  SkillDiscoveryState,
+  UpdateSkillDiscoverySettingsInput,
+} from "./skill-discovery.js";
+import type {
   ActiveSkillSelection,
   ListAgentsResult,
   ListUnifiedCommandsResult,
@@ -477,4 +487,19 @@ export interface BackendClient {
   triggerReflection?(input: TriggerReflectionInput): Promise<{ scheduled: boolean; state: AutoLearnState }>;
   reviewLearning?(id: string, input: ReviewLearningInput, cwd?: string): Promise<AutoLearnState>;
   reviewSkillPatch?(patchId: string, input: ReviewSkillPatchInput, cwd?: string): Promise<AutoLearnState>;
+  /** GitHub Skill Discovery + Mandatory NVIDIA SkillSpector Security Gate. */
+  getSkillDiscoveryState?(cwd?: string): Promise<SkillDiscoveryState>;
+  updateSkillDiscoverySettings?(
+    input: UpdateSkillDiscoverySettingsInput,
+    cwd?: string,
+  ): Promise<SkillDiscoveryState>;
+  discoverGitHubSkills?(input: DiscoverGitHubSkillsInput): Promise<DiscoverGitHubSkillsResult>;
+  quarantineGitHubSkill?(input: QuarantineSkillInput): Promise<QuarantinedSkillRecord>;
+  rescanQuarantinedSkill?(quarantineId: string): Promise<QuarantinedSkillRecord>;
+  activateQuarantinedSkill?(
+    input: ActivateQuarantinedSkillInput,
+  ): Promise<{ installed: InstalledExternalSkill; state: SkillDiscoveryState }>;
+  removeQuarantinedSkill?(quarantineId: string): Promise<SkillDiscoveryState>;
+  toggleInstalledSkill?(id: string, enabled: boolean, cwd?: string): Promise<SkillDiscoveryState>;
+  uninstallExternalSkill?(id: string, cwd?: string): Promise<SkillDiscoveryState>;
 }

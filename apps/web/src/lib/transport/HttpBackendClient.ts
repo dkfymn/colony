@@ -25,6 +25,7 @@ import {
   claudeConfigSummarySchema,
   compactSessionResultSchema,
   contextFileEntrySchema,
+  discoverGitHubSkillsResultSchema,
   expandCommandResultSchema,
   fileContentResultSchema,
   fileTreeResultSchema,
@@ -32,6 +33,7 @@ import {
   gitDiffResultSchema,
   gitHunkActionResultSchema,
   gitStatusResultSchema,
+  installedExternalSkillSchema,
   listAgentsResultSchema,
   listCheckpointsResultSchema,
   listCommandsAndSkillsResultSchema,
@@ -48,6 +50,7 @@ import {
   projectContextFilesResultSchema,
   projectSafetyPolicySchema,
   projectVerifyConfigSchema,
+  quarantinedSkillRecordSchema,
   resolveReferenceResultSchema,
   resolveSlashCommandResultSchema,
   restoreCheckpointResultSchema,
@@ -59,6 +62,7 @@ import {
   sessionContextStateSchema,
   sessionEventEnvelopeSchema,
   sessionSkillStateSchema,
+  skillDiscoveryStateSchema,
   skillIndexResultSchema,
   spawnAgentResultSchema,
   startSessionResultSchema,
@@ -69,6 +73,7 @@ import {
   usageSummarySchema,
   verifyRunResultSchema,
   workspaceFolderSchema,
+  type ActivateQuarantinedSkillInput,
   type ActiveSkillSelection,
   type ApproveSwarmInput,
   type AutoLearnState,
@@ -76,6 +81,8 @@ import {
   type ClaudeConfigSummary,
   type CompactSessionResult,
   type ContextFileEntry,
+  type DiscoverGitHubSkillsInput,
+  type DiscoverGitHubSkillsResult,
   type ExpandCommandInput,
   type ExpandCommandResult,
   type FileContentResult,
@@ -87,6 +94,7 @@ import {
   type GitHunkActionResult,
   type GitStatusResult,
   type ImageAttachment,
+  type InstalledExternalSkill,
   type ListAgentsResult,
   type ListCheckpointsResult,
   type ListCommandsAndSkillsResult,
@@ -105,6 +113,8 @@ import {
   type ProjectContextFilesResult,
   type ProjectSafetyPolicy,
   type ProjectVerifyConfig,
+  type QuarantinedSkillRecord,
+  type QuarantineSkillInput,
   type ResolveReferenceInput,
   type ResolveReferenceResult,
   type ResolveSlashCommandInput,
@@ -131,6 +141,7 @@ import {
   type SessionEventHandler,
   type SessionPermissionMode,
   type SessionSkillState,
+  type SkillDiscoveryState,
   type SkillIndexResult,
   type SkillOverrideInput,
   type SpawnAgentInput,
@@ -144,6 +155,7 @@ import {
   type TerminalCreateResult,
   type TriggerReflectionInput,
   type UpdateLearningSettingsInput,
+  type UpdateSkillDiscoverySettingsInput,
   type UsageLimits,
   type UsageSummary,
   type VerifyRunResult,
@@ -1177,6 +1189,85 @@ export class HttpBackendClient implements BackendClient {
       `/v1/learn/patches/${encodeURIComponent(patchId)}/review${q}`,
       { method: "POST", body: input },
       (v) => autoLearnStateSchema.parse(v),
+    );
+  }
+
+  async getSkillDiscoveryState(cwd?: string): Promise<SkillDiscoveryState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/skills/discovery${q}`, { method: "GET" }, (v) =>
+      skillDiscoveryStateSchema.parse(v),
+    );
+  }
+
+  async updateSkillDiscoverySettings(
+    input: UpdateSkillDiscoverySettingsInput,
+    cwd?: string,
+  ): Promise<SkillDiscoveryState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(`/v1/skills/discovery/settings${q}`, { method: "PUT", body: input }, (v) =>
+      skillDiscoveryStateSchema.parse(v),
+    );
+  }
+
+  async discoverGitHubSkills(
+    input: DiscoverGitHubSkillsInput,
+  ): Promise<DiscoverGitHubSkillsResult> {
+    return this.requestJson("/v1/skills/discovery/search", { method: "POST", body: input }, (v) =>
+      discoverGitHubSkillsResultSchema.parse(v),
+    );
+  }
+
+  async quarantineGitHubSkill(input: QuarantineSkillInput): Promise<QuarantinedSkillRecord> {
+    return this.requestJson("/v1/skills/discovery/quarantine", { method: "POST", body: input }, (v) =>
+      quarantinedSkillRecordSchema.parse(v),
+    );
+  }
+
+  async rescanQuarantinedSkill(quarantineId: string): Promise<QuarantinedSkillRecord> {
+    return this.requestJson(
+      `/v1/skills/discovery/quarantine/${encodeURIComponent(quarantineId)}/rescan`,
+      { method: "POST" },
+      (v) => quarantinedSkillRecordSchema.parse(v),
+    );
+  }
+
+  async activateQuarantinedSkill(
+    input: ActivateQuarantinedSkillInput,
+  ): Promise<{ installed: InstalledExternalSkill; state: SkillDiscoveryState }> {
+    return this.requestJson("/v1/skills/discovery/activate", { method: "POST", body: input }, (v) => ({
+      installed: installedExternalSkillSchema.parse(isRecord(v) ? v.installed : v),
+      state: skillDiscoveryStateSchema.parse(isRecord(v) ? v.state : v),
+    }));
+  }
+
+  async removeQuarantinedSkill(quarantineId: string, cwd?: string): Promise<SkillDiscoveryState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(
+      `/v1/skills/discovery/quarantine/${encodeURIComponent(quarantineId)}${q}`,
+      { method: "DELETE" },
+      (v) => skillDiscoveryStateSchema.parse(v),
+    );
+  }
+
+  async toggleInstalledSkill(
+    id: string,
+    enabled: boolean,
+    cwd?: string,
+  ): Promise<SkillDiscoveryState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(
+      `/v1/skills/discovery/installed/${encodeURIComponent(id)}${q}`,
+      { method: "PATCH", body: { enabled } },
+      (v) => skillDiscoveryStateSchema.parse(v),
+    );
+  }
+
+  async uninstallExternalSkill(id: string, cwd?: string): Promise<SkillDiscoveryState> {
+    const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+    return this.requestJson(
+      `/v1/skills/discovery/installed/${encodeURIComponent(id)}${q}`,
+      { method: "DELETE" },
+      (v) => skillDiscoveryStateSchema.parse(v),
     );
   }
 

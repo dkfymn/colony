@@ -195,6 +195,8 @@ export function Composer() {
   const sessionSkillState = useStore((s) => s.sessionSkillState);
   const rejectActiveSkill = useStore((s) => s.rejectActiveSkill);
   const swapActiveSkill = useStore((s) => s.swapActiveSkill);
+  const openSettingsRail = useStore((s) => s.openSettingsRail);
+  const discoverGitHubSkills = useStore((s) => s.discoverGitHubSkills);
   const clearSkillOverrides = useStore((s) => s.clearSkillOverrides);
   const setDraft = useStore((s) => s.setDraft);
   const removeAttachment = useStore((s) => s.removeAttachment);
@@ -633,6 +635,31 @@ export function Composer() {
           </button>
         </div>
       )}
+
+      {!isMockMode &&
+        !sessionSkillState?.activeSelection?.skillName &&
+        sessionSkillState?.activeSelection?.suggestDiscovery && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-2 rounded-[12px] border border-line2 bg-well px-3 py-1.5 text-[11px]"
+          >
+            <Sparkles size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
+            <span className="min-w-0 flex-1 truncate text-ink2">
+              Tidak ada skill lokal yang cocok untuk tugas ini.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const q = sessionSkillState.activeSelection?.taskQuery || "";
+                openSettingsRail("mcp");
+                if (q) void discoverGitHubSkills(q);
+              }}
+              className="rounded-md border border-primary-border bg-primary-subtle px-2 py-0.5 text-[10.5px] font-medium text-primary hover:bg-primary hover:text-on-primary"
+            >
+              Cari Skill di GitHub
+            </button>
+          </div>
+        )}
 
       {!isMockMode && sessionSkillState?.activeSelection?.skillName && (
         <div

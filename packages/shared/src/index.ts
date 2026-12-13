@@ -35,3 +35,4 @@ export * from "./productivity.js";
 export * from "./intelligence.js";
 export * from "./swarm.js";
 export * from "./learning.js";
+export * from "./skill-discovery.js";

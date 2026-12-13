@@ -455,6 +455,14 @@ function CommandPalette() {
         run: () => s.openSettingsRail("learn"),
       },
       {
+        id: "act-discover-skills",
+        group: "Actions",
+        label: "Discover & Scan GitHub Skills (/skills find)",
+        hint: "Skills",
+        icon: Search,
+        run: () => s.openSettingsRail("mcp"),
+      },
+      {
         id: "act-compact",
         group: "Actions",
         label: "Compact Session Context",
