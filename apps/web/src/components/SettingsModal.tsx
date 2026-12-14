@@ -600,10 +600,10 @@ export function SettingsModal() {
                 <div className="mb-3 flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-[12px] font-semibold text-ink">
-                      Usage & Quota Hari Ini ({usageSummary?.date ?? "—"})
+                      Usage &amp; Quota Hari Ini ({usageSummary?.date ?? "—"})
                     </h3>
                     <p className="text-[11px] text-ink3">
-                      Metrik token & request saja (tanpa biaya uang — khusus combo model gratis 9Router).
+                      Metrik token &amp; request saja (tanpa biaya uang — khusus combo model gratis 9Router).
                     </p>
                   </div>
                   <button
@@ -757,7 +757,7 @@ export function SettingsModal() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-[12px] font-semibold text-ink">
-                      Combo Fallback & Efisiensi Konteks
+                      Combo Fallback &amp; Efisiensi Konteks
                     </h3>
                     <p className="text-[11px] text-ink3">
                       Budget konteks aktif:{" "}
@@ -900,7 +900,7 @@ export function SettingsModal() {
                     <div>
                       <div className="font-medium text-ink">Lean Context Mode</div>
                       <div className="text-[11px] text-ink3">
-                        Gunakan context window terkecil di combo sebagai budget & pangkas output tool panjang.
+                        Gunakan context window terkecil di combo sebagai budget &amp; pangkas output tool panjang.
                       </div>
                     </div>
                     <input
@@ -1198,7 +1198,7 @@ export function SettingsModal() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-[12px] font-semibold text-ink">
-                      File Instruksi Proyek (CLAUDE.md & AGENTS.md)
+                      File Instruksi Proyek (CLAUDE.md &amp; AGENTS.md)
                     </h3>
                     <p className="text-[11px] text-ink3">
                       Dimuat otomatis dari folder proyek, parent folder, dan ~/.claude/ di setiap sesi baru.
@@ -1300,7 +1300,7 @@ export function SettingsModal() {
                   Cross-Session Memory ({memories.length})
                 </h3>
                 <p className="mt-0.5 text-[11px] text-ink3">
-                  Preferensi user & keputusan proyek disimpan sebagai file markdown ringan dan otomatis diterapkan di
+                  Preferensi user &amp; keputusan proyek disimpan sebagai file markdown ringan dan otomatis diterapkan di
                   sesi berikutnya.
                 </p>
 
@@ -1488,7 +1488,7 @@ export function SettingsModal() {
               </div>
 
               <div className="rounded-xl border border-line bg-well p-3.5">
-                <div className="text-[12px] font-semibold text-ink">Notifikasi Desktop & Suara</div>
+                <div className="text-[12px] font-semibold text-ink">Notifikasi Desktop &amp; Suara</div>
                 <p className="mt-0.5 text-[11px] text-ink3">
                   Beri tahu saat tugas panjang selesai atau saat agent menunggu persetujuan izin.
                 </p>
@@ -1567,7 +1567,7 @@ export function SettingsModal() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <span className="block text-[12px] font-semibold text-ink">
-                      Safety Guardrails & Aturan Proyek
+                      Safety Guardrails &amp; Aturan Proyek
                     </span>
                     <span className="block font-mono text-[10px] text-ink3">
                       {projectSafetyPolicy?.cwd || "Pilih proyek untuk mengatur kebijakan"}
@@ -1580,7 +1580,7 @@ export function SettingsModal() {
                     <div>
                       <div className="font-medium text-ink">Secret Protection</div>
                       <div className="text-[11px] text-ink3">
-                        Blokir akses file .env*, *.pem, id_rsa*, credentials & redaksi API key otomatis.
+                        Blokir akses file .env*, *.pem, id_rsa*, credentials &amp; redaksi API key otomatis.
                       </div>
                     </div>
                     <input

@@ -694,14 +694,14 @@ export function Timeline() {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-[12px] font-medium text-on-primary hover:bg-primary-hover"
               >
                 <Play size={12} strokeWidth={1.8} />
-                Setujui & Jalankan (Ask)
+                Setujui &amp; Jalankan (Ask)
               </button>
               <button
                 type="button"
                 onClick={() => void approvePlanAndExecute("acceptEdits")}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-line2 bg-surface px-3 py-1.5 text-[12px] text-ink hover:border-primary-border"
               >
-                Setujui & Accept Edits
+                Setujui &amp; Accept Edits
               </button>
             </div>
           </div>
