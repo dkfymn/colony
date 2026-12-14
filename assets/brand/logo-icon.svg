@@ -1,10 +1,1 @@
-<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
-  <rect width="128" height="128" rx="28" fill="#30302E"/>
-  <circle cx="100" cy="64" r="10" fill="#FAF9F5"/>
-  <circle cx="82" cy="95.2" r="8" fill="#FAF9F5"/>
-  <circle cx="46" cy="95.2" r="9" fill="#B5B3AA"/>
-  <circle cx="28" cy="64" r="7.5" fill="#B5B3AA"/>
-  <circle cx="46" cy="32.8" r="9" fill="#B5B3AA"/>
-  <circle cx="82" cy="32.8" r="8" fill="#FAF9F5"/>
-  <circle cx="64" cy="64" r="16" fill="#D97757"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="#30302E"/><circle cx="64.0" cy="26.0" r="10" fill="#FAF9F5"/><circle cx="96.91" cy="45.0" r="8" fill="#C2C0B6"/><circle cx="96.91" cy="83.0" r="10" fill="#FAF9F5"/><circle cx="64.0" cy="102.0" r="8" fill="#C2C0B6"/><circle cx="31.09" cy="83.0" r="10" fill="#FAF9F5"/><circle cx="31.09" cy="45.0" r="8" fill="#C2C0B6"/><circle cx="64" cy="64" r="17" fill="#D97757"/></svg>

@@ -1,3 +1,5 @@
+import { useStore } from "../store/useStore";
+
 interface BrandMarkProps {
   size?: number;
   className?: string;
@@ -5,14 +7,15 @@ interface BrandMarkProps {
 }
 
 /**
- * Refined Swarm Cluster (L2) brand mark:
- * one terracotta core surrounded by six solid satellite nodes (2 solid tints, no opacity fade),
- * adaptive across dark and light themes and legible down to 16px.
+ * Swarm Cluster (L2) brand mark — exact vector geometry & palette from L2-brand-assets.
  */
 export function BrandMark({ size = 20, className, monochrome = false }: BrandMarkProps) {
-  const coreFill = monochrome ? "currentColor" : "var(--accent)";
-  const primarySatFill = monochrome ? "currentColor" : "var(--text-primary)";
-  const secondarySatFill = monochrome ? "currentColor" : "var(--text-tertiary)";
+  const theme = useStore((s) => s.theme);
+  const isLight = theme === "light";
+
+  const primarySatFill = monochrome ? "currentColor" : isLight ? "#262624" : "#FAF9F5";
+  const secondarySatFill = monochrome ? "currentColor" : isLight ? "#77756D" : "#C2C0B6";
+  const coreFill = monochrome ? "currentColor" : isLight ? "#C6613F" : "#D97757";
 
   return (
     <svg
@@ -23,13 +26,13 @@ export function BrandMark({ size = 20, className, monochrome = false }: BrandMar
       className={className}
       aria-hidden="true"
     >
-      <circle cx="108" cy="64" r="12" fill={primarySatFill} />
-      <circle cx="86" cy="102.1" r="9.5" fill={primarySatFill} />
-      <circle cx="42" cy="102.1" r="11" fill={secondarySatFill} />
-      <circle cx="20" cy="64" r="9" fill={secondarySatFill} />
-      <circle cx="42" cy="25.9" r="11" fill={secondarySatFill} />
-      <circle cx="86" cy="25.9" r="9.5" fill={primarySatFill} />
-      <circle cx="64" cy="64" r="19.5" fill={coreFill} />
+      <circle cx="64.0" cy="26.0" r="10" fill={primarySatFill} />
+      <circle cx="96.91" cy="45.0" r="8" fill={secondarySatFill} />
+      <circle cx="96.91" cy="83.0" r="10" fill={primarySatFill} />
+      <circle cx="64.0" cy="102.0" r="8" fill={secondarySatFill} />
+      <circle cx="31.09" cy="83.0" r="10" fill={primarySatFill} />
+      <circle cx="31.09" cy="45.0" r="8" fill={secondarySatFill} />
+      <circle cx="64" cy="64" r="17" fill={coreFill} />
     </svg>
   );
 }
