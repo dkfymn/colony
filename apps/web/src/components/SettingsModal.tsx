@@ -83,9 +83,15 @@ const RAILS: Array<{ id: Rail; label: string; subtitle: string; icon: typeof Rou
     icon: Shield,
   },
   {
+    id: "skills",
+    label: "Skills",
+    subtitle: "Skills lokal, pencarian skill GitHub dengan pemindaian keamanan, dan file instruksi CLAUDE.md.",
+    icon: Sparkles,
+  },
+  {
     id: "mcp",
-    label: "MCP & Skills",
-    subtitle: "Server MCP, skills lokal, dan file instruksi CLAUDE.md yang terdeteksi backend.",
+    label: "MCP Servers",
+    subtitle: "Server MCP yang terdeteksi dari konfigurasi ~/.claude/settings.json dan ~/.claude.json.",
     icon: Plug,
   },
 ];
@@ -1760,7 +1766,7 @@ export function SettingsModal() {
             </div>
           )}
 
-          {rail === "mcp" && (
+          {rail === "skills" && (
             <div className="mt-4 space-y-5">
               <SkillDiscoveryPanel />
 
@@ -1768,45 +1774,20 @@ export function SettingsModal() {
                 <button
                   type="button"
                   onClick={() => void reloadClaudeConfig()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line2 bg-elev px-2.5 text-[12px] text-ink transition-colors hover:border-primary-border"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line2 bg-elev px-2.5 text-[12px] text-ink transition-colors hover:border-line2 hover:bg-hov"
                 >
                   <RefreshCw size={12} strokeWidth={1.5} className={configRefreshing ? "animate-spin" : undefined} />
                   Muat ulang konfigurasi
                 </button>
               </div>
 
-              {/* MCP Servers */}
-              <div>
-                <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
-                  <Plug size={13} strokeWidth={1.5} className="text-primary" />
-                  MCP Servers ({claudeConfig?.mcpServers.length ?? 0})
-                </h3>
-                <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
-                  {claudeConfig && claudeConfig.mcpServers.length > 0 ? (
-                    claudeConfig.mcpServers.map((srv) => (
-                      <div key={`${srv.scope}:${srv.name}`} className="flex items-center gap-2 bg-surface px-3 py-2">
-                        <span className="font-mono text-[12px] font-medium text-ink">{srv.name}</span>
-                        <span className="rounded bg-elev px-1.5 py-0.5 text-[10px] text-ink3">{srv.scope}</span>
-                        <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink3">
-                          {srv.url ?? srv.command ?? "configured"}
-                        </span>
-                      </div>
-                    ))
-                  ) : (
-                    <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">
-                      Tidak ada MCP server terdeteksi di ~/.claude/settings.json atau ~/.claude.json.
-                    </p>
-                  )}
-                </div>
-              </div>
-
               {/* Skills */}
               <div>
                 <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
-                  <Sparkles size={13} strokeWidth={1.5} className="text-primary" />
+                  <Sparkles size={13} strokeWidth={1.5} className="text-ink2" />
                   Skills ({claudeConfig?.skills.length ?? 0})
                 </h3>
-                <div className="max-h-[160px] divide-y divide-line overflow-y-auto rounded-xl border border-line">
+                <div className="max-h-[200px] divide-y divide-line overflow-y-auto rounded-xl border border-line">
                   {claudeConfig && claudeConfig.skills.length > 0 ? (
                     claudeConfig.skills.map((sk) => (
                       <div key={sk.path} className="flex items-center gap-2 bg-surface px-3 py-2">
@@ -1828,7 +1809,7 @@ export function SettingsModal() {
               {/* CLAUDE.md */}
               <div>
                 <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
-                  <FileText size={13} strokeWidth={1.5} className="text-primary" />
+                  <FileText size={13} strokeWidth={1.5} className="text-ink2" />
                   Instruksi CLAUDE.md ({claudeConfig?.claudeMdFiles.length ?? 0})
                 </h3>
                 <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
@@ -1841,6 +1822,46 @@ export function SettingsModal() {
                   ) : (
                     <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">
                       Tidak ada CLAUDE.md aktif di proyek saat ini maupun ~/.claude/.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {rail === "mcp" && (
+            <div className="mt-4 space-y-5">
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => void reloadClaudeConfig()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line2 bg-elev px-2.5 text-[12px] text-ink transition-colors hover:bg-hov"
+                >
+                  <RefreshCw size={12} strokeWidth={1.5} className={configRefreshing ? "animate-spin" : undefined} />
+                  Muat ulang konfigurasi
+                </button>
+              </div>
+
+              {/* MCP Servers */}
+              <div>
+                <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink2">
+                  <Plug size={13} strokeWidth={1.5} className="text-ink2" />
+                  MCP Servers ({claudeConfig?.mcpServers.length ?? 0})
+                </h3>
+                <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
+                  {claudeConfig && claudeConfig.mcpServers.length > 0 ? (
+                    claudeConfig.mcpServers.map((srv) => (
+                      <div key={`${srv.scope}:${srv.name}`} className="flex items-center gap-2 bg-surface px-3 py-2">
+                        <span className="font-mono text-[12px] font-medium text-ink">{srv.name}</span>
+                        <span className="rounded bg-elev px-1.5 py-0.5 text-[10px] text-ink3">{srv.scope}</span>
+                        <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink3">
+                          {srv.url ?? srv.command ?? "configured"}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="bg-surface px-3 py-2.5 text-[12px] text-ink3">
+                      Tidak ada MCP server terdeteksi di ~/.claude/settings.json atau ~/.claude.json.
                     </p>
                   )}
                 </div>

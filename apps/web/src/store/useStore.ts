@@ -178,6 +178,7 @@ export type SettingsRail =
   | "memory"
   | "learn"
   | "permissions"
+  | "skills"
   | "mcp";
 
 export interface CommandFeedbackBanner {
@@ -192,6 +193,7 @@ const DEFAULT_BUILTIN_COMMANDS: UnifiedSlashCommand[] = [
   { name: "agents", trigger: "/agents", description: "Lihat daftar subagent atau jalankan subagent spesifik.", source: "built-in", argumentHint: "[nama] [tugas]" },
   { name: "skills", trigger: "/skills", description: "Lihat daftar skill on-demand atau muat skill.", source: "built-in", argumentHint: "[nama-skill]" },
   { name: "plan", trigger: "/plan", description: "Masuk ke Mode Plan (read-only) sebelum mengedit.", source: "built-in", argumentHint: "[tujuan]" },
+  { name: "worktree", trigger: "/worktree", description: "Toggle isolated git worktree mode for the next session.", source: "built-in", argumentHint: "[on|off]" },
   { name: "compact", trigger: "/compact", description: "Ringkas konteks sesi lama untuk menghemat token.", source: "built-in" },
   { name: "rewind", trigger: "/rewind", description: "Mundurkan percakapan atau kode ke turn sebelumnya.", source: "built-in", argumentHint: "[turn] [chat|code|both]" },
   { name: "undo", trigger: "/undo", description: "Pulihkan checkpoint terakhir atau buka Undo.", source: "built-in" },
@@ -212,8 +214,9 @@ export type InspectorTab =
   | "files"
   | "terminal"
   | "preview"
+  | "logs"
   | "checkpoints"
-  | "logs";
+  | "chat";
 
 const DENSITIES: Density[] = ["summary", "normal", "verbose"];
 
@@ -904,7 +907,8 @@ export const useStore = create<StoreState>()((set, get) => ({
     get().setSettingsOpen(true);
     if (rail === "learn") void get().refreshAutoLearn();
     if (rail === "memory") void get().refreshMemories();
-    if (rail === "mcp") void get().refreshSkillDiscovery();
+    if (rail === "skills") void get().refreshSkillDiscovery();
+    if (rail === "mcp") void get().refreshClaudeConfig();
   },
 
   async refreshAutoLearn(cwdOverride) {
@@ -2735,7 +2739,7 @@ export const useStore = create<StoreState>()((set, get) => ({
           if (cmd === "skills") {
             if (args.toLowerCase().startsWith("find ")) {
               const q = args.slice(5).trim();
-              get().openSettingsRail("mcp");
+              get().openSettingsRail("skills");
               if (q) void get().discoverGitHubSkills(q);
               return;
             }
@@ -2755,6 +2759,27 @@ export const useStore = create<StoreState>()((set, get) => ({
                         .map((sk) => `• /skill:${sk.name} (${sk.scope}) — ${sk.description}`)
                         .join("\n")
                     : "Belum ada skill lokal di .agent/skills/ atau ~/.claude/skills/.",
+              },
+            });
+            return;
+          }
+          if (cmd === "worktree") {
+            const current = Boolean(get().newSessionOptions.worktree);
+            const argLower = args.toLowerCase();
+            const nextVal =
+              argLower === "on" || argLower === "true" || argLower === "1"
+                ? true
+                : argLower === "off" || argLower === "false" || argLower === "0"
+                  ? false
+                  : !current;
+            get().setNewSessionOptions({ worktree: nextVal });
+            set({
+              commandFeedback: {
+                kind: "info",
+                title: nextVal ? "Worktree enabled" : "Worktree disabled",
+                body: nextVal
+                  ? "The next new session will run in an isolated git worktree without modifying your main branch."
+                  : "Sessions will run directly in your active workspace folder.",
               },
             });
             return;
@@ -2833,6 +2858,28 @@ export const useStore = create<StoreState>()((set, get) => ({
       }
       if (trimmed === "/clear") {
         get().openNewTab();
+        return;
+      }
+      if (trimmed === "/worktree" || trimmed.startsWith("/worktree ")) {
+        const argLower = trimmed.slice("/worktree".length).trim().toLowerCase();
+        const current = Boolean(get().newSessionOptions.worktree);
+        const nextVal =
+          argLower === "on" || argLower === "true" || argLower === "1"
+            ? true
+            : argLower === "off" || argLower === "false" || argLower === "0"
+              ? false
+              : !current;
+        get().setNewSessionOptions({ worktree: nextVal });
+        set((s) => ({
+          commandFeedback: {
+            kind: "info",
+            title: nextVal ? "Worktree enabled" : "Worktree disabled",
+            body: nextVal
+              ? "The next new session will run in an isolated git worktree without modifying your main branch."
+              : "Sessions will run directly in your active workspace folder.",
+          },
+          drafts: { ...s.drafts, [draftKey]: "" },
+        }));
         return;
       }
     }
@@ -3080,10 +3127,20 @@ export const useStore = create<StoreState>()((set, get) => ({
     set({ sidebarOpen: open });
   },
   setInspectorOpen(open) {
-    set({ inspectorOpen: open });
+    set((s) => ({
+      inspectorOpen: open,
+      sideChatOpen: open && s.inspectorTab === "chat",
+    }));
+    if (open && resolveBackendMode() !== "mock") {
+      const tab = get().inspectorTab;
+      if (tab === "diff") void get().refreshGitStatus();
+      else if (tab === "files") void get().refreshFileTree();
+      else if (tab === "checkpoints") void get().refreshCheckpoints();
+      else if (tab === "logs") void get().refreshTransparentLogs();
+    }
   },
   setInspectorTab(tab) {
-    set({ inspectorTab: tab, inspectorOpen: true });
+    set({ inspectorTab: tab, inspectorOpen: true, sideChatOpen: tab === "chat" });
     if (resolveBackendMode() !== "mock") {
       if (tab === "diff") void get().refreshGitStatus();
       else if (tab === "files") void get().refreshFileTree();
@@ -3107,7 +3164,14 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
   },
   setSideChatOpen(open) {
-    set({ sideChatOpen: open });
+    if (open) {
+      set({ inspectorTab: "chat", inspectorOpen: true, sideChatOpen: true });
+    } else {
+      set((s) => ({
+        sideChatOpen: false,
+        inspectorOpen: s.inspectorTab === "chat" ? false : s.inspectorOpen,
+      }));
+    }
   },
   setCommandPaletteOpen(open) {
     set({ commandPaletteOpen: open });

@@ -30,6 +30,7 @@ import { client, useStore, type InspectorTab } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type { FileTreeNode, GitChangedFile } from "../lib/transport/types";
 import { LivePreviewTab } from "./LivePreviewTab";
+import { SideChatTab } from "./SideChatTab";
 import { TransparentLogsTab } from "./TransparentLogsTab";
 
 /* ------------------------------------------------------------------ */
@@ -235,7 +236,7 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
           }
         }}
         placeholder="Tulis komentar review untuk Claude…"
-        className="mt-1.5 min-h-[52px] w-full resize-y rounded-md border border-line bg-well px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+        className="mt-1.5 min-h-[52px] w-full resize-y rounded-md border border-line bg-well px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
       />
       <div className="mt-2 flex items-center justify-end gap-2">
         <button
@@ -782,7 +783,7 @@ function FilesTab() {
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter files…"
             aria-label="Filter files"
-            className="h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-2.5 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+            className="h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-2.5 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
           />
         </div>
         <button
@@ -1400,8 +1401,9 @@ const TABS: Array<{ id: InspectorTab; label: string }> = [
   { id: "files", label: "Files" },
   { id: "terminal", label: "Terminal" },
   { id: "preview", label: "Preview" },
-  { id: "checkpoints", label: "Undo" },
   { id: "logs", label: "Logs" },
+  { id: "checkpoints", label: "Undo" },
+  { id: "chat", label: "Chat" },
 ];
 
 export function Inspector() {
@@ -1411,11 +1413,15 @@ export function Inspector() {
   const changedCount = useStore((s) => s.gitStatus?.files.length ?? 0);
   const checkpointCount = useStore((s) => s.checkpoints.length);
   const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
+  const changedBadge = changedCount > 99 ? "99+" : String(changedCount);
 
   return (
-    <div className="flex h-full w-[460px] max-w-[92vw] shrink-0 flex-col bg-well">
+    <aside
+      aria-label="Side panel"
+      className="flex h-full w-[460px] max-w-[92vw] shrink-0 flex-col bg-well"
+    >
       <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-side px-2">
-        <div className="flex min-w-0 flex-1 items-center overflow-x-auto" role="tablist" aria-label="Inspector tabs">
+        <div className="flex min-w-0 flex-1 items-center overflow-x-auto" role="tablist" aria-label="Side panel tabs">
           {TABS.map((t) => {
             const active = tab === t.id;
             return (
@@ -1431,22 +1437,22 @@ export function Inspector() {
               >
                 {t.label}
                 {t.id === "diff" && changedCount > 0 && (
-                  <span className="ml-1 rounded-full bg-primary px-1.5 py-px font-mono text-[10px] font-semibold leading-4 text-on-primary">
-                    {changedCount}
+                  <span className="ml-1 rounded-full bg-elev px-1.5 py-px font-mono text-[10px] font-medium leading-4 text-ink2 tabular-nums">
+                    {changedBadge}
                   </span>
                 )}
                 {t.id === "checkpoints" && checkpointCount > 0 && (
-                  <span className="ml-1 rounded-full bg-elev px-1.5 py-px font-mono text-[10px] font-semibold leading-4 text-ink2">
+                  <span className="ml-1 rounded-full bg-elev px-1.5 py-px font-mono text-[10px] font-medium leading-4 text-ink2 tabular-nums">
                     {checkpointCount}
                   </span>
                 )}
-                {active && <span className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-primary" />}
+                {active && <span className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-ink2" />}
               </button>
             );
           })}
         </div>
         {tab === "diff" && (
-          <div className="flex items-center rounded-lg border border-line bg-elev p-0.5" aria-label="Mode diff">
+          <div className="flex items-center rounded-lg border border-line bg-elev p-0.5" aria-label="Diff mode">
             {(["unified", "split"] as const).map((m) => (
               <button
                 key={m}
@@ -1465,8 +1471,8 @@ export function Inspector() {
         <button
           type="button"
           onClick={() => setInspectorOpen(false)}
-          title="Tutup inspector"
-          aria-label="Tutup inspector"
+          title="Close side panel (Ctrl+Shift+B)"
+          aria-label="Close side panel"
           className="grid h-7 w-7 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
         >
           <X size={14} strokeWidth={1.5} />
@@ -1477,8 +1483,9 @@ export function Inspector() {
       {tab === "files" && <FilesTab />}
       {tab === "terminal" && <TerminalTab />}
       {tab === "preview" && <LivePreviewTab />}
-      {tab === "checkpoints" && <CheckpointsTab />}
       {tab === "logs" && <TransparentLogsTab />}
-    </div>
+      {tab === "checkpoints" && <CheckpointsTab />}
+      {tab === "chat" && <SideChatTab />}
+    </aside>
   );
 }

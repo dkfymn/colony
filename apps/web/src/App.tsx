@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  ArrowUp,
+  FileCode2,
   FolderOpen,
   GitBranch,
-  Loader2,
   MessageSquare,
   MessageSquarePlus,
   Moon,
+  PanelRight,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -14,11 +14,8 @@ import {
   Settings,
   SlidersHorizontal,
   Sparkles,
-  Square,
   Sun,
   Terminal,
-  FileCode2,
-  X,
 } from "lucide-react";
 import { Composer } from "./components/Composer";
 import { Inspector } from "./components/Inspector";
@@ -30,10 +27,8 @@ import { StatusBar } from "./components/StatusBar";
 import { Timeline } from "./components/Timeline";
 import { TopBar } from "./components/TopBar";
 import { Welcome } from "./components/Welcome";
-import { Starburst } from "./components/Starburst";
-import { client, useStore } from "./store/useStore";
+import { useStore } from "./store/useStore";
 import { resolveBackendMode } from "./lib/transport/createBackendClient";
-import type { SessionEventEnvelope } from "./lib/transport/types";
 
 function useIsMobile(): boolean {
   const [isMobile, setIsMobile] = useState(
@@ -46,308 +41,6 @@ function useIsMobile(): boolean {
     return () => mq.removeEventListener("change", onChange);
   }, []);
   return isMobile;
-}
-
-/* ------------------------------------------------------------------ */
-/* Real Side Chat (isolated read-only/plan session)                    */
-/* ------------------------------------------------------------------ */
-
-interface SideMsg {
-  id: string;
-  role: "user" | "assistant" | "error";
-  text: string;
-  streaming?: boolean;
-}
-
-let sideSeq = 0;
-function sideUid(prefix: string): string {
-  sideSeq += 1;
-  return `${prefix}-${Date.now()}-${sideSeq}`;
-}
-
-function SideChatPanel() {
-  const setSideChatOpen = useStore((s) => s.setSideChatOpen);
-  const activeCwd = useStore((s) => {
-    const active = s.sessions.find((x) => x.sessionId === s.activeSessionId);
-    return active?.cwd || s.newSessionOptions.cwd || s.workspaces[0]?.path || "";
-  });
-  const preferredModel = useStore((s) => s.newSessionOptions.model);
-
-  const [messages, setMessages] = useState<SideMsg[]>([
-    {
-      id: "side-intro",
-      role: "assistant",
-      text: "Tanya cepat soal kode, diff, atau konsep — berjalan di sesi terpisah (read-only/plan) tanpa mengubah timeline utama.",
-    },
-  ]);
-  const [value, setValue] = useState("");
-  const [running, setRunning] = useState(false);
-
-  const sessionIdRef = useRef<string | null>(null);
-  const unsubRef = useRef<(() => void) | null>(null);
-  const activeReplyIdRef = useRef<string | null>(null);
-  const streamedReplyRef = useRef(false);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-
-  const cleanupSession = () => {
-    unsubRef.current?.();
-    unsubRef.current = null;
-    const sid = sessionIdRef.current;
-    sessionIdRef.current = null;
-    if (sid) {
-      if (typeof client.deleteSession === "function") {
-        void client.deleteSession({ sessionId: sid }).catch(() => undefined);
-      } else {
-        void client.stopSession({ sessionId: sid }).catch(() => undefined);
-      }
-    }
-  };
-
-  useEffect(() => cleanupSession, []);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages]);
-
-  const handleEnvelope = (envelope: SessionEventEnvelope) => {
-    const ev = envelope.event;
-    if (ev.type === "stream_event") {
-      const raw = ev.event;
-      if (raw.type === "content_block_delta" && raw.delta.type === "text_delta") {
-        const delta = raw.delta.text;
-        streamedReplyRef.current = true;
-        const replyId = activeReplyIdRef.current ?? sideUid("sa");
-        activeReplyIdRef.current = replyId;
-        setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === replyId);
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = { ...next[idx], text: next[idx].text + delta, streaming: true };
-            return next;
-          }
-          return [...prev, { id: replyId, role: "assistant", text: delta, streaming: true }];
-        });
-      }
-    } else if (ev.type === "assistant") {
-      if (!streamedReplyRef.current) {
-        const text = ev.message.content
-          .filter((b): b is { type: "text"; text: string } => b.type === "text")
-          .map((b) => b.text)
-          .join("\n")
-          .trim();
-        if (text) {
-          const replyId = activeReplyIdRef.current ?? sideUid("sa");
-          activeReplyIdRef.current = replyId;
-          setMessages((prev) => {
-            const idx = prev.findIndex((m) => m.id === replyId);
-            if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = { ...next[idx], text: next[idx].text + text, streaming: false };
-              return next;
-            }
-            return [...prev, { id: replyId, role: "assistant", text, streaming: false }];
-          });
-        }
-      }
-      streamedReplyRef.current = false;
-    } else if (ev.type === "system" && ev.subtype === "permission_denied") {
-      setMessages((prev) => [
-        ...prev,
-        { id: sideUid("se"), role: "error", text: ev.message ?? `Izin ditolak: ${ev.tool_name}` },
-      ]);
-    } else if (ev.type === "result") {
-      const replyId = activeReplyIdRef.current;
-      activeReplyIdRef.current = null;
-      streamedReplyRef.current = false;
-      setRunning(false);
-      if (replyId) {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === replyId ? { ...m, streaming: false } : m)),
-        );
-      }
-    }
-  };
-
-  const ensureSession = async (): Promise<string | null> => {
-    if (sessionIdRef.current) return sessionIdRef.current;
-    if (!activeCwd) {
-      setMessages((prev) => [
-        ...prev,
-        { id: sideUid("se"), role: "error", text: "Pilih folder proyek terlebih dahulu sebelum memulai Side Chat." },
-      ]);
-      return null;
-    }
-    const created = await client.startSession({
-      cwd: activeCwd,
-      permissionMode: "default",
-      systemPrompt:
-        "You are a concise quick-question side assistant. Answer the user's question directly and briefly without modifying any files.",
-      ...(preferredModel ? { model: preferredModel } : {}),
-    });
-    sessionIdRef.current = created.sessionId;
-    unsubRef.current = client.subscribeEvents(created.sessionId, handleEnvelope);
-    return created.sessionId;
-  };
-
-  const submit = async () => {
-    const text = value.trim();
-    if (!text || running) return;
-    setValue("");
-    setMessages((m) => [...m, { id: sideUid("su"), role: "user", text }]);
-
-    if (resolveBackendMode() === "mock") {
-      setMessages((m) => [
-        ...m,
-        {
-          id: sideUid("sa"),
-          role: "assistant",
-          text: "Mode mock aktif — jalankan aplikasi Desktop / Server untuk bertanya langsung ke Claude + 9Router.",
-        },
-      ]);
-      return;
-    }
-
-    setRunning(true);
-    activeReplyIdRef.current = sideUid("sa");
-    streamedReplyRef.current = false;
-    try {
-      const sid = await ensureSession();
-      if (!sid) {
-        setRunning(false);
-        return;
-      }
-      await client.sendMessage({ sessionId: sid, text });
-    } catch (err) {
-      setRunning(false);
-      activeReplyIdRef.current = null;
-      setMessages((m) => [
-        ...m,
-        {
-          id: sideUid("se"),
-          role: "error",
-          text: err instanceof Error ? err.message : "Gagal mengirim pertanyaan ke Side Chat.",
-        },
-      ]);
-    }
-  };
-
-  const stop = () => {
-    const sid = sessionIdRef.current;
-    if (sid) void client.stopSession({ sessionId: sid }).catch(() => undefined);
-    setRunning(false);
-    activeReplyIdRef.current = null;
-    setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
-  };
-
-  const reset = () => {
-    cleanupSession();
-    setRunning(false);
-    activeReplyIdRef.current = null;
-    streamedReplyRef.current = false;
-    setMessages([
-      {
-        id: sideUid("intro"),
-        role: "assistant",
-        text: "Sesi Side Chat direset. Tanya cepat tanpa mengubah konteks sesi utama.",
-      },
-    ]);
-  };
-
-  return (
-    <aside
-      className="flex w-[330px] max-w-[90vw] shrink-0 flex-col border-l border-line2 bg-surface"
-      aria-label="Side Chat"
-    >
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3">
-        <MessageSquarePlus size={14} strokeWidth={1.5} className="text-primary" />
-        <span className="flex-1 text-[12px] font-semibold text-ink">Side Chat</span>
-        <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3" title="Sesi terpisah mode plan">
-          read-only
-        </span>
-        <button
-          type="button"
-          onClick={reset}
-          title="Reset Side Chat"
-          aria-label="Reset Side Chat"
-          className="grid h-6 w-6 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
-        >
-          <RotateCcw size={12} strokeWidth={1.5} />
-        </button>
-        <button
-          type="button"
-          onClick={() => setSideChatOpen(false)}
-          aria-label="Tutup Side Chat"
-          className="grid h-6 w-6 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
-        >
-          <X size={13} strokeWidth={1.5} />
-        </button>
-      </div>
-
-      <div ref={scrollRef} className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`max-w-[94%] whitespace-pre-wrap break-words rounded-[12px] px-3 py-2 text-[12px] leading-relaxed ${
-              m.role === "user"
-                ? "ml-auto bg-elev text-ink"
-                : m.role === "error"
-                  ? "border border-danger bg-danger-bg text-danger"
-                  : "border border-line bg-well text-ink2"
-            }`}
-          >
-            {m.role === "assistant" && (
-              <span className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
-                <Starburst size={12} className="text-primary" /> Claude
-              </span>
-            )}
-            <span className={m.streaming ? "stream-caret" : undefined}>{m.text}</span>
-          </div>
-        ))}
-        {running && !messages.some((m) => m.streaming) && (
-          <div className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-well px-3 py-1.5 text-[11px] text-ink3">
-            <Loader2 size={12} className="animate-spin text-primary" />
-            Claude sedang berpikir…
-          </div>
-        )}
-      </div>
-
-      <form
-        className="flex shrink-0 items-center gap-2 border-t border-line p-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submit();
-        }}
-      >
-        <input
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder="Tanya cepat…"
-          aria-label="Side Chat"
-          className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-well px-3 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
-        />
-        {running ? (
-          <button
-            type="button"
-            onClick={stop}
-            aria-label="Hentikan Side Chat"
-            className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-danger text-on-primary transition-colors hover:opacity-90"
-          >
-            <Square size={12} strokeWidth={2} />
-          </button>
-        ) : (
-          <button
-            type="submit"
-            disabled={!value.trim()}
-            aria-label="Kirim Side Chat"
-            className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-primary text-on-primary transition-colors hover:bg-primary-hover disabled:bg-elev disabled:text-ink3"
-          >
-            <ArrowUp size={14} strokeWidth={1.5} />
-          </button>
-        )}
-      </form>
-    </aside>
-  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -392,10 +85,18 @@ function CommandPalette() {
         run: () => void s.openFolderDialog(),
       },
       {
+        id: "act-side-panel",
+        group: "Actions",
+        label: "Toggle Side Panel",
+        hint: "Ctrl+Shift+B",
+        icon: PanelRight,
+        run: () => s.setInspectorOpen(!s.inspectorOpen),
+      },
+      {
         id: "act-diff",
         group: "Actions",
         label: "Open Diff Review",
-        hint: "Inspector",
+        hint: "Side Panel",
         icon: GitBranch,
         run: () => s.setInspectorTab("diff"),
       },
@@ -403,7 +104,7 @@ function CommandPalette() {
         id: "act-files",
         group: "Actions",
         label: "Open Files Explorer",
-        hint: "Inspector",
+        hint: "Side Panel",
         icon: FileCode2,
         run: () => s.setInspectorTab("files"),
       },
@@ -419,7 +120,7 @@ function CommandPalette() {
         id: "act-checkpoints",
         group: "Actions",
         label: "Open Checkpoints / Undo Timeline",
-        hint: "Inspector",
+        hint: "Side Panel",
         icon: RotateCcw,
         run: () => s.setInspectorTab("checkpoints"),
       },
@@ -427,15 +128,15 @@ function CommandPalette() {
         id: "act-preview",
         group: "Actions",
         label: "Open Live Preview Panel",
-        hint: "Inspector",
+        hint: "Side Panel",
         icon: FileCode2,
         run: () => s.setInspectorTab("preview"),
       },
       {
         id: "act-logs",
         group: "Actions",
-        label: "Open Transparent Logs",
-        hint: "Inspector",
+        label: "Open Activity Logs",
+        hint: "Side Panel",
         icon: Terminal,
         run: () => s.setInspectorTab("logs"),
       },
@@ -461,7 +162,7 @@ function CommandPalette() {
         label: "Discover & Scan GitHub Skills (/skills find)",
         hint: "Skills",
         icon: Search,
-        run: () => s.openSettingsRail("mcp"),
+        run: () => s.openSettingsRail("skills"),
       },
       {
         id: "act-compact",
@@ -506,10 +207,10 @@ function CommandPalette() {
       {
         id: "act-sidechat",
         group: "Actions",
-        label: "Toggle Side Chat",
+        label: "Open Side Chat Tab",
         hint: "Ctrl+;",
         icon: MessageSquarePlus,
-        run: () => s.setSideChatOpen(!s.sideChatOpen),
+        run: () => s.setSideChatOpen(!(s.inspectorOpen && s.inspectorTab === "chat")),
       },
       {
         id: "act-settings",
@@ -675,7 +376,6 @@ export default function App() {
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const settingsOpen = useStore((s) => s.settingsOpen);
-  const sideChatOpen = useStore((s) => s.sideChatOpen);
   const swarmBoardOpen = useStore((s) => s.swarmBoardOpen);
   const commandPaletteOpen = useStore((s) => s.commandPaletteOpen);
   const setSidebarOpen = useStore((s) => s.setSidebarOpen);
@@ -726,7 +426,11 @@ export default function App() {
           break;
         case "b":
           e.preventDefault();
-          s.toggleSidebar();
+          if (e.shiftKey) {
+            s.setInspectorOpen(!s.inspectorOpen);
+          } else {
+            s.toggleSidebar();
+          }
           break;
         case "o":
           e.preventDefault();
@@ -746,7 +450,7 @@ export default function App() {
           break;
         case ";":
           e.preventDefault();
-          s.setSideChatOpen(!s.sideChatOpen);
+          s.setSideChatOpen(!(s.inspectorOpen && s.inspectorTab === "chat"));
           break;
         case "n":
           e.preventDefault();
@@ -804,9 +508,7 @@ export default function App() {
           )}
         </main>
 
-        {sideChatOpen && <SideChatPanel />}
-
-        {/* Inspector: docked di desktop, slide-over di <1024px */}
+        {/* Side Panel: docked on desktop, slide-over on <1024px (Ctrl+Shift+B) */}
         {showInspector &&
           (isMobile ? (
             <>

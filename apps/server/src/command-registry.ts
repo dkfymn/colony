@@ -146,6 +146,15 @@ export const BUILT_IN_SLASH_COMMANDS: readonly UnifiedSlashCommand[] = [
     usage: "Penggunaan: /clear — membuka sesi percakapan baru.",
   },
   {
+    name: "worktree",
+    trigger: "/worktree",
+    description: "Toggle isolated git worktree mode for the next session.",
+    source: "built-in",
+    argumentHint: "[on|off]",
+    usage:
+      "Penggunaan: /worktree (toggle on/off), /worktree on, atau /worktree off — menjalankan sesi baru di git worktree terisolasi tanpa menyentuh branch utama.",
+  },
+  {
     name: "stop",
     trigger: "/stop",
     description: "Hentikan respons model dan seluruh proses anak seketika.",

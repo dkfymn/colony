@@ -1,15 +1,19 @@
 import { useMemo, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Circle,
+  Folder,
+  FolderPlus,
   Loader2,
-  MessageSquare,
   Moon,
   Pencil,
+  Plug,
   Plus,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -19,30 +23,30 @@ import { useStore } from "../store/useStore";
 import { getLocaleStrings } from "../lib/i18n";
 import { projectLabel, type UiSession } from "../lib/transport/types";
 
-type Filter = "all" | "waiting" | "running";
-
 function StatusIcon({ session }: { session: UiSession }) {
   switch (session.status) {
     case "running":
-      return <Loader2 size={14} strokeWidth={1.5} className="shrink-0 animate-spin text-primary" />;
+      return <Loader2 size={13} strokeWidth={1.5} className="shrink-0 animate-spin text-ink2" />;
     case "waiting_approval":
-      return <span className="h-[7px] w-[7px] shrink-0 rounded-full bg-primary" aria-label="Menunggu" />;
+      return (
+        <span
+          className="h-[6px] w-[6px] shrink-0 rounded-full bg-warning"
+          aria-label="Waiting for approval"
+        />
+      );
     case "error":
-      return <XCircle size={14} strokeWidth={1.5} className="shrink-0 text-danger" />;
+      return <XCircle size={13} strokeWidth={1.5} className="shrink-0 text-danger" />;
     default:
-      return <Circle size={10} strokeWidth={1.5} className="shrink-0 text-ink3" />;
+      return <Circle size={8} strokeWidth={1.5} className="shrink-0 text-ink3" />;
   }
-}
-
-function matchesFilter(session: UiSession, filter: Filter): boolean {
-  if (filter === "waiting") return session.status === "waiting_approval";
-  if (filter === "running") return session.status === "running";
-  return true;
 }
 
 export function Sidebar() {
   const sessions = useStore((s) => s.sessions);
-  const timelines = useStore((s) => s.timelines);
+  const workspaces = useStore((s) => s.workspaces);
+  const newSessionOptions = useStore((s) => s.newSessionOptions);
+  const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
+  const openFolderDialog = useStore((s) => s.openFolderDialog);
   const activeSessionId = useStore((s) => s.activeSessionId);
   const setActiveSession = useStore((s) => s.setActiveSession);
   const newSession = useStore((s) => s.newSession);
@@ -51,306 +55,259 @@ export function Sidebar() {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
-  const setCommandPaletteOpen = useStore((s) => s.setCommandPaletteOpen);
+  const openSettingsRail = useStore((s) => s.openSettingsRail);
+  const setSwarmBoardOpen = useStore((s) => s.setSwarmBoardOpen);
   const locale = useStore((s) => s.locale);
   const t = getLocaleStrings(locale);
 
-  const [filter, setFilter] = useState<Filter>("all");
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
 
-  const waitingCount = sessions.filter((s) => s.status === "waiting_approval").length;
-  const runningCount = sessions.filter((s) => s.status === "running").length;
+  const activeCwd = newSessionOptions.cwd;
 
-  const waitingSessions = useMemo(
-    () =>
-      sessions.filter(
-        (s) =>
-          s.status === "waiting_approval" &&
-          matchesFilter(s, filter) &&
-          s.title.toLowerCase().includes(query.trim().toLowerCase()),
-      ),
-    [sessions, filter, query],
-  );
-
-  const filterLabel = (session: UiSession): string => {
-    const pending = (timelines[session.sessionId] ?? []).find(
-      (i) => i.kind === "permission" && i.status === "pending",
+  const filteredSessions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        projectLabel(s.cwd).toLowerCase().includes(q),
     );
-    return pending && pending.kind === "permission"
-      ? `${projectLabel(session.cwd)} · ${pending.request.toolName} permission`
-      : `${projectLabel(session.cwd)} · menunggu izin`;
-  };
-
-  const projects = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of sessions) {
-      const lbl = projectLabel(s.cwd);
-      if (!map.has(lbl)) map.set(lbl, s.cwd);
-    }
-    return [...map.entries()];
-  }, [sessions]);
+  }, [sessions, query]);
 
   const commitRename = (sessionId: string) => {
     if (editTitle.trim()) void renameSession(sessionId, editTitle);
     setEditingId(null);
   };
 
-  const FILTERS: Array<{ id: Filter; label: string; count?: number }> = [
-    { id: "all", label: t.sidebar.filterAll },
-    { id: "waiting", label: t.sidebar.filterWaiting, count: waitingCount },
-    { id: "running", label: t.sidebar.filterRunning, count: runningCount },
-  ];
+  const navItemClass =
+    "flex h-8 w-full items-center gap-2.5 rounded-lg bg-transparent px-2.5 text-left text-[13px] transition-colors hover:bg-hov";
 
   return (
-    <div className="flex h-full w-[260px] shrink-0 flex-col bg-side">
-      {/* Header */}
-      <div className="flex items-center gap-2 px-3 pb-2 pt-3">
+    <div className="flex h-full w-[256px] shrink-0 flex-col bg-side">
+      {/* Primary Navigation Stack (New session -> Search -> Projects -> Skills -> MCP) */}
+      <nav aria-label="Sidebar navigation" className="shrink-0 space-y-0.5 px-2 pb-2 pt-2.5">
+        {/* 1. New session — white text, no bg color, no border */}
         <button
           type="button"
-          onClick={() => void newSession()}
+          onClick={() => {
+            setSwarmBoardOpen(false);
+            void newSession();
+          }}
           title={`${t.sidebar.newSession} (Ctrl+N)`}
-          className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-primary-border bg-primary-subtle text-[13px] font-medium text-primary transition-colors hover:bg-primary/20"
+          className={`${navItemClass} font-medium text-ink`}
         >
-          <Plus size={15} strokeWidth={1.5} />
-          {t.sidebar.newSession}
+          <Plus size={15} strokeWidth={1.6} className="shrink-0 text-ink" />
+          <span className="truncate">{t.sidebar.newSession}</span>
         </button>
+
+        {/* 2. Search */}
         <button
           type="button"
           onClick={() => setSearchOpen((v) => !v)}
-          onDoubleClick={() => setCommandPaletteOpen(true)}
-          title={`${t.sidebar.searchPlaceholder} (Ctrl+K)`}
-          aria-label={t.sidebar.searchPlaceholder}
-          className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg border transition-colors ${
-            searchOpen
-              ? "border-primary-border bg-primary-subtle text-primary"
-              : "border-line bg-surface text-ink2 hover:text-ink"
-          }`}
+          aria-expanded={searchOpen}
+          title={`${t.sidebar.search} (Ctrl+K)`}
+          className={`${navItemClass} ${searchOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
         >
-          <Search size={15} strokeWidth={1.5} />
+          <Search size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+          <span className="truncate">{t.sidebar.search}</span>
         </button>
-      </div>
 
-      {searchOpen && (
-        <div className="px-3 pb-2">
-          <div className="relative">
-            <Search size={13} strokeWidth={1.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t.sidebar.searchPlaceholder}
-              className="h-8 w-full rounded-lg border border-line bg-well pl-8 pr-7 text-[13px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                aria-label="Bersihkan pencarian"
-                className="absolute right-1.5 top-1/2 grid h-5 w-5 -translate-y-1/2 place-items-center rounded text-ink3 hover:text-ink"
-              >
-                <X size={12} strokeWidth={1.5} />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Filter pills */}
-      <div className="flex items-center gap-1.5 px-3 pb-2 pt-1">
-        {FILTERS.map((f) => {
-          const active = filter === f.id;
-          return (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setFilter(f.id)}
-              aria-pressed={active}
-              className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
-                active
-                  ? f.id === "waiting"
-                    ? "border-primary-border bg-primary-subtle text-primary"
-                    : "border-line2 bg-elev text-ink"
-                  : "border-line text-ink3 hover:text-ink2"
-              }`}
-            >
-              {f.label}
-              {typeof f.count === "number" && f.count > 0 && (
-                <span className="font-mono text-[10px]">{f.count}</span>
+        {searchOpen && (
+          <div className="px-1 pb-1 pt-0.5">
+            <div className="relative">
+              <Search size={12} strokeWidth={1.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t.sidebar.searchPlaceholder}
+                aria-label={t.sidebar.searchPlaceholder}
+                className="h-8 w-full rounded-lg border border-line bg-well pl-7 pr-7 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 grid h-5 w-5 -translate-y-1/2 place-items-center rounded text-ink3 hover:text-ink"
+                >
+                  <X size={12} strokeWidth={1.5} />
+                </button>
               )}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Scrollable groups */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        {sessions.length === 0 && (
-          <div className="flex flex-col items-center gap-3 px-4 py-10 text-center">
-            <div className="grid h-10 w-10 place-items-center rounded-xl border border-line bg-surface text-ink3">
-              <MessageSquare size={18} strokeWidth={1.5} />
             </div>
-            <p className="text-[13px] leading-relaxed text-ink2">{t.sidebar.emptyTitle}</p>
-            <button
-              type="button"
-              onClick={() => void newSession()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary-strong px-3 text-[13px] font-medium text-on-primary hover:bg-primary-hover"
-            >
-              <Plus size={14} strokeWidth={1.5} />
-              {t.sidebar.startSession}
-            </button>
           </div>
         )}
 
-        {waitingSessions.length > 0 && (
-          <section className="mb-3" aria-label="Waiting on you">
-            <h3 className="px-2 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-primary">
-              Waiting on you ({waitingSessions.length})
-            </h3>
-            <div className="space-y-1.5">
-              {waitingSessions.map((session) => {
+        {/* 3. Projects */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setProjectsOpen((v) => !v)}
+            aria-expanded={projectsOpen}
+            className={`${navItemClass} ${projectsOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
+          >
+            <Folder size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+            <span className="flex-1 truncate">{t.sidebar.projects}</span>
+            {projectsOpen ? (
+              <ChevronDown size={13} strokeWidth={1.5} className="shrink-0 text-ink3" />
+            ) : (
+              <ChevronRight size={13} strokeWidth={1.5} className="shrink-0 text-ink3" />
+            )}
+          </button>
+
+          {projectsOpen && (
+            <div className="mt-1 space-y-0.5 pl-3 pr-1">
+              {workspaces.length === 0 ? (
+                <p className="px-2 py-1 text-[12px] text-ink3">{t.sidebar.noProjects}</p>
+              ) : (
+                <div className="max-h-[180px] space-y-0.5 overflow-y-auto">
+                  {workspaces.map((ws) => {
+                    const selected = activeCwd === ws.path;
+                    return (
+                      <button
+                        key={ws.path}
+                        type="button"
+                        onClick={() => {
+                          setSwarmBoardOpen(false);
+                          setNewSessionOptions({ cwd: ws.path });
+                        }}
+                        title={ws.path}
+                        className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors ${
+                          selected
+                            ? "bg-elev font-medium text-ink"
+                            : "text-ink2 hover:bg-hov hover:text-ink"
+                        }`}
+                      >
+                        <Folder size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                        <span className="min-w-0 flex-1 truncate">{ws.name}</span>
+                        {selected && <Check size={12} strokeWidth={1.6} className="shrink-0 text-ink2" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => void openFolderDialog()}
+                className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12px] text-ink3 transition-colors hover:bg-hov hover:text-ink"
+              >
+                <FolderPlus size={12} strokeWidth={1.5} className="shrink-0" />
+                <span className="truncate">{t.sidebar.openFolder}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* 4. Skills */}
+        <button
+          type="button"
+          onClick={() => openSettingsRail("skills")}
+          className={`${navItemClass} text-ink2 hover:text-ink`}
+        >
+          <Sparkles size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+          <span className="truncate">{t.sidebar.skills}</span>
+        </button>
+
+        {/* 5. MCP */}
+        <button
+          type="button"
+          onClick={() => openSettingsRail("mcp")}
+          className={`${navItemClass} text-ink2 hover:text-ink`}
+        >
+          <Plug size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+          <span className="truncate">{t.sidebar.mcp}</span>
+        </button>
+      </nav>
+
+      <div className="mx-3 border-t border-line" />
+
+      {/* Recent sessions list */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
+        {filteredSessions.length === 0 ? (
+          <p className="px-2.5 py-3 text-[12px] text-ink3">{t.sidebar.emptyTitle}</p>
+        ) : (
+          <section aria-label={t.sidebar.recent}>
+            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-ink3">
+              {t.sidebar.recent}
+            </div>
+            <div className="space-y-0.5">
+              {filteredSessions.map((session) => {
                 const active = session.sessionId === activeSessionId;
+                const isEditing = editingId === session.sessionId;
+                if (isEditing) {
+                  return (
+                    <div key={session.sessionId} className="px-1 py-0.5">
+                      <input
+                        autoFocus
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        onBlur={() => commitRename(session.sessionId)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitRename(session.sessionId);
+                          if (e.key === "Escape") setEditingId(null);
+                        }}
+                        className="h-8 w-full rounded-lg border border-line2 bg-well px-2 text-[12px] text-ink outline-none"
+                      />
+                    </div>
+                  );
+                }
                 return (
-                  <button
+                  <div
                     key={session.sessionId}
-                    type="button"
-                    onClick={() => setActiveSession(session.sessionId)}
-                    className={`w-full rounded-[10px] border border-primary-border bg-primary-subtle px-2.5 py-2 text-left transition-colors ${
-                      active ? "ring-1 ring-primary-border" : "hover:brightness-110"
+                    className={`group flex h-8 items-center gap-1 rounded-lg px-2 transition-colors ${
+                      active
+                        ? "bg-elev text-ink"
+                        : "text-ink2 hover:bg-hov hover:text-ink"
                     }`}
-                    style={{ borderLeft: "3px solid var(--primary)" }}
                   >
-                    <span className="flex items-center gap-2">
-                      <span className="h-[7px] w-[7px] shrink-0 rounded-full bg-primary" />
-                      <span className="flex-1 truncate text-[13px] font-medium text-ink">{session.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSwarmBoardOpen(false);
+                        setActiveSession(session.sessionId);
+                      }}
+                      title={`${session.title} — ${projectLabel(session.cwd)}`}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <StatusIcon session={session} />
+                      <span className="flex-1 truncate text-[13px]">{session.title}</span>
+                    </button>
+                    <span className="shrink-0 font-mono text-[11px] text-ink3 group-hover:hidden">
+                      {session.updatedLabel}
                     </span>
-                    <span className="mt-0.5 block pl-[15px] text-[11px] text-ink2">{filterLabel(session)}</span>
-                  </button>
+                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingId(session.sessionId);
+                          setEditTitle(session.title);
+                        }}
+                        title={t.sidebar.rename}
+                        aria-label={t.sidebar.rename}
+                        className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-surface hover:text-ink"
+                      >
+                        <Pencil size={11} strokeWidth={1.5} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteSession(session.sessionId)}
+                        title={t.sidebar.delete}
+                        aria-label={t.sidebar.delete}
+                        className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                      >
+                        <Trash2 size={11} strokeWidth={1.5} />
+                      </button>
+                    </div>
+                  </div>
                 );
               })}
             </div>
           </section>
         )}
-
-        {projects.map(([project, projectCwd]) => {
-          const rows = sessions.filter(
-            (s) =>
-              projectLabel(s.cwd) === project &&
-              s.status !== "waiting_approval" &&
-              matchesFilter(s, filter) &&
-              s.title.toLowerCase().includes(query.trim().toLowerCase()),
-          );
-          if (rows.length === 0) return null;
-          const isCollapsed = collapsed[project] ?? false;
-          return (
-            <section key={project} className="mb-2" aria-label={project}>
-              <div className="group flex items-center gap-1 rounded-md px-2 py-1.5">
-                <button
-                  type="button"
-                  onClick={() => setCollapsed((c) => ({ ...c, [project]: !c[project] }))}
-                  aria-expanded={!isCollapsed}
-                  className="flex flex-1 items-center gap-1 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-ink3 transition-colors hover:text-ink2"
-                >
-                  {isCollapsed ? (
-                    <ChevronRight size={12} strokeWidth={1.5} />
-                  ) : (
-                    <ChevronDown size={12} strokeWidth={1.5} />
-                  )}
-                  <span className="flex-1 truncate">{project}</span>
-                  <span className="font-mono normal-case tracking-normal">{rows.length}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void newSession(projectCwd)}
-                  title={`New session di ${project}`}
-                  aria-label={`New session di ${project}`}
-                  className="grid h-5 w-5 place-items-center rounded text-ink3 opacity-0 transition-opacity hover:bg-hov hover:text-ink group-hover:opacity-100"
-                >
-                  <Plus size={12} strokeWidth={1.5} />
-                </button>
-              </div>
-              {!isCollapsed && (
-                <div className="space-y-0.5">
-                  {rows.map((session) => {
-                    const active = session.sessionId === activeSessionId;
-                    const isEditing = editingId === session.sessionId;
-                    if (isEditing) {
-                      return (
-                        <div key={session.sessionId} className="px-1 py-0.5">
-                          <input
-                            autoFocus
-                            value={editTitle}
-                            onChange={(e) => setEditTitle(e.target.value)}
-                            onBlur={() => commitRename(session.sessionId)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") commitRename(session.sessionId);
-                              if (e.key === "Escape") setEditingId(null);
-                            }}
-                            className="h-8 w-full rounded-lg border border-primary bg-well px-2 text-[12px] text-ink outline-none"
-                          />
-                        </div>
-                      );
-                    }
-                    return (
-                      <div
-                        key={session.sessionId}
-                        className={`group relative flex h-9 items-center gap-1 rounded-lg px-2 transition-colors ${
-                          active
-                            ? "bg-primary-subtle text-ink"
-                            : "text-ink2 hover:bg-hov hover:text-ink"
-                        }`}
-                      >
-                        {active && (
-                          <span
-                            aria-hidden="true"
-                            className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-full bg-primary"
-                          />
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setActiveSession(session.sessionId)}
-                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                        >
-                          <StatusIcon session={session} />
-                          <span className="flex-1 truncate text-[13px]">{session.title}</span>
-                        </button>
-                        <span className="shrink-0 font-mono text-[11px] text-ink3 group-hover:hidden">
-                          {session.updatedLabel}
-                        </span>
-                        <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingId(session.sessionId);
-                              setEditTitle(session.title);
-                            }}
-                            title="Rename sesi"
-                            aria-label="Rename sesi"
-                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-surface hover:text-ink"
-                          >
-                            <Pencil size={11} strokeWidth={1.5} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void deleteSession(session.sessionId)}
-                            title="Hapus sesi"
-                            aria-label="Hapus sesi"
-                            className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
-                          >
-                            <Trash2 size={11} strokeWidth={1.5} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          );
-        })}
       </div>
 
       {/* Sticky Footer: Theme Toggle + Settings */}

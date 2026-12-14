@@ -98,3 +98,56 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
     expect(() => render(<SettingsModal />)).not.toThrow();
   });
 });
+
+describe("clean UI layout verification", () => {
+  it("TopBar hanya menampilkan toggle sidebar + Claude Code di kiri dan toggle Side Panel di kanan", () => {
+    render(<TopBar />);
+    expect(screen.getByLabelText(/Toggle sidebar/i)).not.toBeNull();
+    expect(screen.getByText("Claude Code")).not.toBeNull();
+    expect(screen.getByLabelText(/Toggle side panel/i)).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: /Diff/i })).toBeNull();
+    expect(screen.queryByLabelText(/More actions/i)).toBeNull();
+    expect(screen.queryByLabelText("Settings")).toBeNull();
+  });
+
+  it("Sidebar menampilkan urutan menu New session, Search, Projects, Skills, MCP tanpa warna oranye", () => {
+    render(<Sidebar />);
+    const nav = screen.getByLabelText("Sidebar navigation");
+    const buttons = Array.from(nav.querySelectorAll("button")).map((b) =>
+      b.textContent?.trim(),
+    );
+    expect(buttons).toEqual(["New session", "Search", "Projects", "Skills", "MCP"]);
+    const newSessionBtn = screen.getByRole("button", { name: "New session" });
+    expect(newSessionBtn.className).toContain("bg-transparent");
+    expect(newSessionBtn.className).toContain("text-ink");
+    expect(newSessionBtn.className).not.toContain("primary");
+    expect(screen.queryByRole("button", { name: /Start a session/i })).toBeNull();
+  });
+
+  it("Welcome tidak menampilkan tombol Open Folder", () => {
+    useStore.setState({
+      workspaces: [{ name: "claude-GUI", path: "/home/dkaary/Documents/Code/claude-GUI", isGit: true, branch: "main" }],
+    });
+    render(<Welcome />);
+    expect(screen.queryByText(/Open Folder/i)).toBeNull();
+  });
+
+  it("Composer menaruh hanya +, folder, dan model di dalam container serta Effort dan Ask di bawah container", () => {
+    const { container } = render(<Composer />);
+    const shell = container.querySelector(".composer-shell");
+    expect(shell).not.toBeNull();
+    expect(shell?.textContent).toContain("my-app");
+    expect(shell?.textContent).not.toContain("High");
+    expect(shell?.textContent).not.toContain("Ask");
+    expect(shell?.textContent).not.toContain("Worktree");
+    expect(screen.getByRole("button", { name: "High" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Ask" })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
+  });
+
+  it("Side Panel (Inspector) berisi tab Diff, Files, Terminal, Preview, Logs, Undo, dan Chat", () => {
+    render(<Inspector />);
+    const tabs = screen.getAllByRole("tab").map((el) => el.textContent?.trim());
+    expect(tabs).toEqual(["Diff", "Files", "Terminal", "Preview", "Logs", "Undo", "Chat"]);
+  });
+});

@@ -567,7 +567,7 @@ export function Composer() {
   };
 
   const popoverClass =
-    "absolute bottom-full left-0 z-20 mb-2 w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
+    "absolute bottom-full left-0 z-30 mb-2 w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
   const optionClass =
     "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -673,7 +673,7 @@ export function Composer() {
               type="button"
               onClick={() => {
                 const q = sessionSkillState.activeSelection?.taskQuery || "";
-                openSettingsRail("mcp");
+                openSettingsRail("skills");
                 if (q) void discoverGitHubSkills(q);
               }}
               className="rounded-md border border-primary-border bg-primary-subtle px-2 py-0.5 text-[10.5px] font-medium text-primary hover:bg-primary hover:text-on-primary"
@@ -711,7 +711,7 @@ export function Composer() {
                 const val = e.target.value;
                 void swapActiveSkill(val === "__none__" ? null : val);
               }}
-              className="h-6 max-w-[140px] rounded-md border border-line2 bg-surface px-1.5 font-mono text-[10.5px] text-ink outline-none focus:border-primary"
+              className="h-6 max-w-[140px] rounded-md border border-line2 bg-surface px-1.5 font-mono text-[10.5px] text-ink outline-none focus:border-line2"
             >
               {skillIndex.skills.map((sk) => (
                 <option key={sk.name} value={sk.name}>
@@ -815,14 +815,25 @@ export function Composer() {
         </div>
       )}
 
-      <div
-        onDragOver={handleDragOver}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={handleDrop}
-        className={`composer-shell relative w-full rounded-[18px] bg-surface px-4 pb-2.5 pt-3 ${
-          dragActive ? "!border-primary ring-2 ring-primary/30" : ""
-        }`}
-      >
+      <div className="relative w-full">
+        {openMenu && (
+          <button
+            type="button"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="fixed inset-0 z-10 cursor-default"
+            onMouseDown={() => setOpenMenu(null)}
+          />
+        )}
+
+        <div
+          onDragOver={handleDragOver}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+          className={`composer-shell relative w-full rounded-[18px] bg-surface px-4 pb-2.5 pt-3 ${
+            dragActive ? "!border-line2" : ""
+          }`}
+        >
         {/* Autocomplete popover untuk @ References dan / Slash Commands & Skills */}
         {acCandidates.length > 0 && (
           <div
@@ -1011,19 +1022,11 @@ export function Composer() {
           }}
           placeholder={t.composer.placeholder}
           aria-label="Message Claude Code"
-          className="max-h-[200px] min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[24px] text-ink outline-none focus:outline-none focus-visible:outline-none placeholder:text-ink3"
+          className="max-h-[200px] min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[24px] text-ink outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none placeholder:text-ink3"
         />
 
+        {/* Inside container: ONLY +, Folder, Model (left) + Send/Stop (right) */}
         <div className="relative mt-1.5 flex flex-wrap items-center justify-between gap-2">
-          {openMenu && (
-            <button
-              type="button"
-              aria-hidden="true"
-              tabIndex={-1}
-              className="fixed inset-0 z-10 cursor-default"
-              onMouseDown={() => setOpenMenu(null)}
-            />
-          )}
           <div className="relative z-20 flex flex-wrap items-center gap-1">
             {/* + Attach (file, image, @ reference) */}
             <div className="relative">
@@ -1145,7 +1148,7 @@ export function Composer() {
                       }}
                       spellCheck={false}
                       placeholder="/home/dkaary/Documents/Code/..."
-                      className="h-8 min-w-0 flex-1 rounded-lg border border-line2 bg-well px-2.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+                      className="h-8 min-w-0 flex-1 rounded-lg border border-line2 bg-well px-2.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
                     />
                     <button
                       type="button"
@@ -1179,7 +1182,7 @@ export function Composer() {
                     placeholder="Cari model 9Router…"
                     aria-label="Cari model"
                     spellCheck={false}
-                    className="h-9 w-full rounded-lg border border-line2 bg-well px-3 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+                    className="h-9 w-full rounded-lg border border-line2 bg-well px-3 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
                   />
                   <div className="mt-2 max-h-[320px] overflow-y-auto" role="listbox" aria-label="Daftar model">
                     <p className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-ink3">
@@ -1236,144 +1239,7 @@ export function Composer() {
               )}
             </div>
 
-            {/* Effort */}
-            <div className="relative">
-              <Pill
-                icon={<Gauge size={13} strokeWidth={1.5} />}
-                label={effortLabel}
-                title={`${t.composer.effort}${sourceTitle}`}
-                tone="neutral"
-                expanded={openMenu === "effort"}
-                onClick={() => toggleMenu("effort")}
-              />
-              {openMenu === "effort" && (
-                <div className={popoverClass} role="dialog" aria-label="Pilih effort reasoning" style={{ width: 200 }}>
-                  <div role="listbox" aria-label="Effort reasoning">
-                    {EFFORT_OPTIONS.map((o) => (
-                      <button
-                        key={o.value}
-                        type="button"
-                        role="option"
-                        aria-selected={newSessionOptions.effort === o.value}
-                        onClick={() => choose({ effort: o.value })}
-                        className={optionClass}
-                      >
-                        <span className="flex-1">{o.label}</span>
-                        <span className="font-mono text-[10px] text-ink3">{o.value}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Mode (Ask / Plan / Auto-accept / Swarm / Bypass) */}
-            <div className="relative">
-              <Pill
-                icon={
-                  composerSwarmMode ? (
-                    <Layers size={13} strokeWidth={1.5} />
-                  ) : (
-                    <Shield size={13} strokeWidth={1.5} />
-                  )
-                }
-                label={permissionLabel}
-                title={`${t.composer.mode}${sourceTitle}`}
-                tone={activeModeDef.tone}
-                expanded={openMenu === "permission"}
-                onClick={() => toggleMenu("permission")}
-              />
-              {openMenu === "permission" && (
-                <div className={popoverClass} role="dialog" aria-label={t.composer.mode} style={{ width: 280 }}>
-                  <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
-                    {PERMISSION_OPTIONS.map((o) => {
-                      const selected = effectivePermissionValue === o.value;
-                      const desc =
-                        o.value === "manual"
-                          ? t.composer.modeAskDesc
-                          : o.value === "plan"
-                            ? t.composer.modePlanDesc
-                            : o.value === "acceptEdits"
-                              ? t.composer.modeAcceptEditsDesc
-                              : o.value === "swarm"
-                                ? t.composer.modeSwarmDesc
-                                : t.composer.modeBypassDesc;
-                      return (
-                        <button
-                          key={o.value}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          onClick={() => {
-                            if (o.value === "swarm") {
-                              setComposerSwarmMode(true);
-                              setOpenMenu(null);
-                              setSwarmBoardOpen(true);
-                              return;
-                            }
-                            if (o.value === "bypassPermissions") {
-                              setOpenMenu(null);
-                              setBypassModalOpen(true);
-                              return;
-                            }
-                            setComposerSwarmMode(false);
-                            choose({ permissionMode: o.value });
-                            if (session?.sessionId && typeof client.setSessionPermissionMode === "function") {
-                              void client.setSessionPermissionMode(session.sessionId, o.value);
-                            }
-                          }}
-                          className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hov ${
-                            selected ? "bg-hov" : ""
-                          }`}
-                        >
-                          <span
-                            className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
-                              o.tone === "danger"
-                                ? "bg-danger"
-                                : o.tone === "warning"
-                                  ? "bg-warning"
-                                  : o.tone === "accent"
-                                    ? "bg-primary"
-                                    : "bg-ink3/50"
-                            }`}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className={`text-[13px] font-medium ${
-                                o.tone === "danger"
-                                  ? "text-danger"
-                                  : o.tone === "warning"
-                                    ? "text-warning"
-                                    : "text-ink"
-                              }`}
-                            >
-                              {o.label}
-                            </div>
-                            <div className="text-[11px] leading-snug text-ink3">{desc}</div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Worktree */}
-            <button
-              type="button"
-              onClick={() => setNewSessionOptions({ worktree: !worktree })}
-              aria-pressed={worktree}
-              title={worktree ? t.composer.worktreeOn : t.composer.worktreeOff}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors ${
-                worktree
-                  ? "bg-primary-subtle text-primary"
-                  : "bg-transparent text-ink2 hover:bg-hov hover:text-ink"
-              }`}
-            >
-              <GitBranch size={13} strokeWidth={1.5} />
-              <span>Worktree</span>
-            </button>
+            {/* End of inside-container controls (+, folder, model) */}
           </div>
 
           <div className="relative z-20 flex items-center gap-1.5">
@@ -1411,6 +1277,147 @@ export function Composer() {
               </button>
             )}
           </div>
+        </div>
+        </div>
+
+        {/* Below container (left): Effort + Permission (Ask) */}
+        <div className="relative z-20 mt-1.5 flex flex-wrap items-center gap-1 pl-1">
+          {/* Effort */}
+          <div className="relative">
+            <Pill
+              icon={<Gauge size={13} strokeWidth={1.5} />}
+              label={effortLabel}
+              title={`${t.composer.effort}${sourceTitle}`}
+              tone="neutral"
+              expanded={openMenu === "effort"}
+              onClick={() => toggleMenu("effort")}
+            />
+            {openMenu === "effort" && (
+              <div className={popoverClass} role="dialog" aria-label="Pilih effort reasoning" style={{ width: 200 }}>
+                <div role="listbox" aria-label="Effort reasoning">
+                  {EFFORT_OPTIONS.map((o) => (
+                    <button
+                      key={o.value}
+                      type="button"
+                      role="option"
+                      aria-selected={newSessionOptions.effort === o.value}
+                      onClick={() => choose({ effort: o.value })}
+                      className={optionClass}
+                    >
+                      <span className="flex-1">{o.label}</span>
+                      <span className="font-mono text-[10px] text-ink3">{o.value}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Permission / Mode (Ask / Plan / Auto-accept / Swarm / Bypass) */}
+          <div className="relative">
+            <Pill
+              icon={
+                composerSwarmMode ? (
+                  <Layers size={13} strokeWidth={1.5} />
+                ) : (
+                  <Shield size={13} strokeWidth={1.5} />
+                )
+              }
+              label={permissionLabel}
+              title={`${t.composer.mode}${sourceTitle}`}
+              tone={activeModeDef.tone}
+              expanded={openMenu === "permission"}
+              onClick={() => toggleMenu("permission")}
+            />
+            {openMenu === "permission" && (
+              <div className={popoverClass} role="dialog" aria-label={t.composer.mode} style={{ width: 280 }}>
+                <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
+                  {PERMISSION_OPTIONS.map((o) => {
+                    const selected = effectivePermissionValue === o.value;
+                    const desc =
+                      o.value === "manual"
+                        ? t.composer.modeAskDesc
+                        : o.value === "plan"
+                          ? t.composer.modePlanDesc
+                          : o.value === "acceptEdits"
+                            ? t.composer.modeAcceptEditsDesc
+                            : o.value === "swarm"
+                              ? t.composer.modeSwarmDesc
+                              : t.composer.modeBypassDesc;
+                    return (
+                      <button
+                        key={o.value}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => {
+                          if (o.value === "swarm") {
+                            setComposerSwarmMode(true);
+                            setOpenMenu(null);
+                            setSwarmBoardOpen(true);
+                            return;
+                          }
+                          if (o.value === "bypassPermissions") {
+                            setOpenMenu(null);
+                            setBypassModalOpen(true);
+                            return;
+                          }
+                          setComposerSwarmMode(false);
+                          choose({ permissionMode: o.value });
+                          if (session?.sessionId && typeof client.setSessionPermissionMode === "function") {
+                            void client.setSessionPermissionMode(session.sessionId, o.value);
+                          }
+                        }}
+                        className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hov ${
+                          selected ? "bg-hov" : ""
+                        }`}
+                      >
+                        <span
+                          className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                            o.tone === "danger"
+                              ? "bg-danger"
+                              : o.tone === "warning"
+                                ? "bg-warning"
+                                : o.tone === "accent"
+                                  ? "bg-primary"
+                                  : "bg-ink3/50"
+                          }`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`text-[13px] font-medium ${
+                              o.tone === "danger"
+                                ? "text-danger"
+                                : o.tone === "warning"
+                                  ? "text-warning"
+                                  : "text-ink"
+                            }`}
+                          >
+                            {o.label}
+                          </div>
+                          <div className="text-[11px] leading-snug text-ink3">{desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Subtle badge shown ONLY when user toggled /worktree on */}
+          {worktree && (
+            <button
+              type="button"
+              onClick={() => setNewSessionOptions({ worktree: false })}
+              title="Worktree mode enabled via /worktree — click to disable"
+              className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 font-mono text-[11px] text-ink2 transition-colors hover:text-ink"
+            >
+              <GitBranch size={11} strokeWidth={1.5} />
+              <span>worktree</span>
+              <X size={10} strokeWidth={1.6} />
+            </button>
+          )}
         </div>
       </div>
 

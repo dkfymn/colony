@@ -3,7 +3,14 @@ export type AppLocale = "en" | "id";
 export interface LocaleStrings {
   sidebar: {
     newSession: string;
+    search: string;
     searchPlaceholder: string;
+    projects: string;
+    skills: string;
+    mcp: string;
+    recent: string;
+    openFolder: string;
+    noProjects: string;
     filterAll: string;
     filterWaiting: string;
     filterRunning: string;
@@ -20,6 +27,7 @@ export interface LocaleStrings {
   };
   topbar: {
     toggleSidebar: string;
+    toggleSidePanel: string;
     diff: string;
     files: string;
     terminal: string;
@@ -90,14 +98,21 @@ export interface LocaleStrings {
 const EN: LocaleStrings = {
   sidebar: {
     newSession: "New session",
+    search: "Search",
     searchPlaceholder: "Search sessions…",
+    projects: "Projects",
+    skills: "Skills",
+    mcp: "MCP",
+    recent: "Sessions",
+    openFolder: "Open folder…",
+    noProjects: "No projects yet",
     filterAll: "All",
     filterWaiting: "Waiting",
     filterRunning: "Running",
     today: "Today",
     yesterday: "Yesterday",
     earlier: "Earlier",
-    emptyTitle: "No sessions yet. Pick a folder to start.",
+    emptyTitle: "No sessions yet.",
     startSession: "Start a session",
     rename: "Rename",
     delete: "Delete",
@@ -107,6 +122,7 @@ const EN: LocaleStrings = {
   },
   topbar: {
     toggleSidebar: "Toggle sidebar (Ctrl+B)",
+    toggleSidePanel: "Toggle side panel (Ctrl+Shift+B)",
     diff: "Diff",
     files: "Files",
     terminal: "Terminal",
@@ -178,14 +194,21 @@ const EN: LocaleStrings = {
 const ID: LocaleStrings = {
   sidebar: {
     newSession: "Sesi baru",
+    search: "Cari",
     searchPlaceholder: "Cari sesi…",
+    projects: "Proyek",
+    skills: "Skills",
+    mcp: "MCP",
+    recent: "Sesi",
+    openFolder: "Buka folder…",
+    noProjects: "Belum ada proyek",
     filterAll: "Semua",
     filterWaiting: "Menunggu",
     filterRunning: "Berjalan",
     today: "Hari Ini",
     yesterday: "Kemarin",
     earlier: "Sebelumnya",
-    emptyTitle: "Belum ada sesi. Pilih folder proyek untuk memulai.",
+    emptyTitle: "Belum ada sesi.",
     startSession: "Mulai sesi",
     rename: "Ubah nama",
     delete: "Hapus",
@@ -195,6 +218,7 @@ const ID: LocaleStrings = {
   },
   topbar: {
     toggleSidebar: "Buka/tutup sidebar (Ctrl+B)",
+    toggleSidePanel: "Buka/tutup side panel (Ctrl+Shift+B)",
     diff: "Diff",
     files: "File",
     terminal: "Terminal",

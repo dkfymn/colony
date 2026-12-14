@@ -179,12 +179,12 @@ body {
 
 .composer-shell {
   border: 1px solid var(--border);
-  transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
+  transition: border-color 150ms ease-out;
 }
 
 .composer-shell:focus-within {
-  border-color: rgba(217, 119, 87, 0.55);
-  box-shadow: 0 0 0 3px var(--accent-subtle);
+  border-color: var(--border);
+  box-shadow: none;
 }
 
 * {
@@ -203,9 +203,17 @@ body {
   background: transparent;
 }
 
-:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
+@layer base {
+  :focus-visible {
+    outline: 1px solid var(--border-strong);
+    outline-offset: 1px;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
+  }
 }
 
 ::selection {

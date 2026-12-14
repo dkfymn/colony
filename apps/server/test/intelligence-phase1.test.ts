@@ -305,6 +305,7 @@ describe("Intelligence Phase 1 (Subagents & Unified Slash Command System)", () =
       "agents",
       "skills",
       "plan",
+      "worktree",
       "compact",
       "rewind",
       "undo",
