@@ -8,6 +8,7 @@ import {
   FolderPlus,
   Loader2,
   Moon,
+  PanelLeft,
   Pencil,
   Plug,
   Plus,
@@ -26,22 +27,23 @@ import { projectLabel, type UiSession } from "../lib/transport/types";
 function StatusIcon({ session }: { session: UiSession }) {
   switch (session.status) {
     case "running":
-      return <Loader2 size={13} strokeWidth={1.5} className="shrink-0 animate-spin text-ink2" />;
+      return <Loader2 size={15} strokeWidth={1.6} className="shrink-0 animate-spin text-ink2" />;
     case "waiting_approval":
       return (
         <span
-          className="h-[6px] w-[6px] shrink-0 rounded-full bg-warning"
+          className="h-[7px] w-[7px] shrink-0 rounded-full bg-warning"
           aria-label="Waiting for approval"
         />
       );
     case "error":
-      return <XCircle size={13} strokeWidth={1.5} className="shrink-0 text-danger" />;
+      return <XCircle size={15} strokeWidth={1.6} className="shrink-0 text-danger" />;
     default:
-      return <Circle size={8} strokeWidth={1.5} className="shrink-0 text-ink3" />;
+      return <Circle size={9} strokeWidth={1.6} className="shrink-0 text-ink3" />;
   }
 }
 
 export function Sidebar() {
+  const toggleSidebar = useStore((s) => s.toggleSidebar);
   const sessions = useStore((s) => s.sessions);
   const workspaces = useStore((s) => s.workspaces);
   const newSessionOptions = useStore((s) => s.newSessionOptions);
@@ -84,12 +86,29 @@ export function Sidebar() {
   };
 
   const navItemClass =
-    "flex h-8 w-full items-center gap-2.5 rounded-lg bg-transparent px-2.5 text-left text-[13px] transition-colors hover:bg-hov";
+    "flex h-10 w-full items-center gap-3 rounded-lg bg-transparent px-3 text-left text-[15px] transition-colors hover:bg-hov";
 
   return (
-    <div className="flex h-full w-[256px] shrink-0 flex-col bg-side">
+    <div className="flex h-full w-full flex-col bg-side">
+      {/* Top header integrated cleanly inside left sidebar (no full-width top bar) */}
+      <div className="flex h-13 shrink-0 items-center gap-2.5 px-3 pt-1">
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          title={t.topbar.toggleSidebar}
+          aria-label={t.topbar.toggleSidebar}
+          className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
+        >
+          <PanelLeft size={19} strokeWidth={1.6} />
+        </button>
+
+        <span className="truncate font-display text-[24px] font-normal leading-none tracking-[-0.01em] text-ink">
+          Colony
+        </span>
+      </div>
+
       {/* Primary Navigation Stack (New session -> Search -> Projects -> Skills -> MCP) */}
-      <nav aria-label="Sidebar navigation" className="shrink-0 space-y-0.5 px-2 pb-2 pt-2.5">
+      <nav aria-label="Sidebar navigation" className="shrink-0 space-y-0.5 px-2.5 pb-2.5 pt-1">
         {/* 1. New session — white text, no bg color, no border */}
         <button
           type="button"
@@ -100,7 +119,7 @@ export function Sidebar() {
           title={`${t.sidebar.newSession} (Ctrl+N)`}
           className={`${navItemClass} font-medium text-ink`}
         >
-          <Plus size={15} strokeWidth={1.6} className="shrink-0 text-ink" />
+          <Plus size={18} strokeWidth={1.7} className="shrink-0 text-ink" />
           <span className="truncate">{t.sidebar.newSession}</span>
         </button>
 
@@ -112,30 +131,30 @@ export function Sidebar() {
           title={`${t.sidebar.search} (Ctrl+K)`}
           className={`${navItemClass} ${searchOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
         >
-          <Search size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+          <Search size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
           <span className="truncate">{t.sidebar.search}</span>
         </button>
 
         {searchOpen && (
-          <div className="px-1 pb-1 pt-0.5">
+          <div className="px-1 pb-1.5 pt-0.5">
             <div className="relative">
-              <Search size={12} strokeWidth={1.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
+              <Search size={15} strokeWidth={1.6} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink3" />
               <input
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t.sidebar.searchPlaceholder}
                 aria-label={t.sidebar.searchPlaceholder}
-                className="h-8 w-full rounded-lg border border-line bg-well pl-7 pr-7 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
+                className="h-9 w-full rounded-lg border border-line bg-well pl-9 pr-8 text-[14px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery("")}
                   aria-label="Clear search"
-                  className="absolute right-1.5 top-1/2 grid h-5 w-5 -translate-y-1/2 place-items-center rounded text-ink3 hover:text-ink"
+                  className="absolute right-2 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink3 hover:text-ink"
                 >
-                  <X size={12} strokeWidth={1.5} />
+                  <X size={14} strokeWidth={1.6} />
                 </button>
               )}
             </div>
@@ -150,21 +169,21 @@ export function Sidebar() {
             aria-expanded={projectsOpen}
             className={`${navItemClass} ${projectsOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
           >
-            <Folder size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+            <Folder size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
             <span className="flex-1 truncate">{t.sidebar.projects}</span>
             {projectsOpen ? (
-              <ChevronDown size={13} strokeWidth={1.5} className="shrink-0 text-ink3" />
+              <ChevronDown size={16} strokeWidth={1.6} className="shrink-0 text-ink3" />
             ) : (
-              <ChevronRight size={13} strokeWidth={1.5} className="shrink-0 text-ink3" />
+              <ChevronRight size={16} strokeWidth={1.6} className="shrink-0 text-ink3" />
             )}
           </button>
 
           {projectsOpen && (
-            <div className="mt-1 space-y-0.5 pl-3 pr-1">
+            <div className="mt-1 space-y-0.5 pl-3.5 pr-1">
               {workspaces.length === 0 ? (
-                <p className="px-2 py-1 text-[12px] text-ink3">{t.sidebar.noProjects}</p>
+                <p className="px-2.5 py-1.5 text-[14px] text-ink3">{t.sidebar.noProjects}</p>
               ) : (
-                <div className="max-h-[180px] space-y-0.5 overflow-y-auto">
+                <div className="max-h-[200px] space-y-0.5 overflow-y-auto">
                   {workspaces.map((ws) => {
                     const selected = activeCwd === ws.path;
                     return (
@@ -176,15 +195,15 @@ export function Sidebar() {
                           setNewSessionOptions({ cwd: ws.path });
                         }}
                         title={ws.path}
-                        className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors ${
+                        className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[14px] transition-colors ${
                           selected
                             ? "bg-elev font-medium text-ink"
                             : "text-ink2 hover:bg-hov hover:text-ink"
                         }`}
                       >
-                        <Folder size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                        <Folder size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
                         <span className="min-w-0 flex-1 truncate">{ws.name}</span>
-                        {selected && <Check size={12} strokeWidth={1.6} className="shrink-0 text-ink2" />}
+                        {selected && <Check size={14} strokeWidth={1.7} className="shrink-0 text-ink2" />}
                       </button>
                     );
                   })}
@@ -193,9 +212,9 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => void openFolderDialog()}
-                className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12px] text-ink3 transition-colors hover:bg-hov hover:text-ink"
+                className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[14px] text-ink3 transition-colors hover:bg-hov hover:text-ink"
               >
-                <FolderPlus size={12} strokeWidth={1.5} className="shrink-0" />
+                <FolderPlus size={15} strokeWidth={1.6} className="shrink-0" />
                 <span className="truncate">{t.sidebar.openFolder}</span>
               </button>
             </div>
@@ -208,7 +227,7 @@ export function Sidebar() {
           onClick={() => openSettingsRail("skills")}
           className={`${navItemClass} text-ink2 hover:text-ink`}
         >
-          <Sparkles size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+          <Sparkles size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
           <span className="truncate">{t.sidebar.skills}</span>
         </button>
 
@@ -218,20 +237,20 @@ export function Sidebar() {
           onClick={() => openSettingsRail("mcp")}
           className={`${navItemClass} text-ink2 hover:text-ink`}
         >
-          <Plug size={15} strokeWidth={1.5} className="shrink-0 text-ink3" />
+          <Plug size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
           <span className="truncate">{t.sidebar.mcp}</span>
         </button>
       </nav>
 
-      <div className="mx-3 border-t border-line" />
+      <div className="mx-3.5 border-t border-line" />
 
       {/* Recent sessions list */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-2.5">
         {filteredSessions.length === 0 ? (
-          <p className="px-2.5 py-3 text-[12px] text-ink3">{t.sidebar.emptyTitle}</p>
+          <p className="px-3 py-3 text-[14px] text-ink3">{t.sidebar.emptyTitle}</p>
         ) : (
           <section aria-label={t.sidebar.recent}>
-            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-ink3">
+            <div className="px-3 pb-1.5 text-[12px] font-medium text-ink3">
               {t.sidebar.recent}
             </div>
             <div className="space-y-0.5">
@@ -250,7 +269,7 @@ export function Sidebar() {
                           if (e.key === "Enter") commitRename(session.sessionId);
                           if (e.key === "Escape") setEditingId(null);
                         }}
-                        className="h-8 w-full rounded-lg border border-line2 bg-well px-2 text-[12px] text-ink outline-none"
+                        className="h-9 w-full rounded-lg border border-line2 bg-well px-2.5 text-[14px] text-ink outline-none"
                       />
                     </div>
                   );
@@ -258,7 +277,7 @@ export function Sidebar() {
                 return (
                   <div
                     key={session.sessionId}
-                    className={`group flex h-8 items-center gap-1 rounded-lg px-2 transition-colors ${
+                    className={`group flex h-9 items-center gap-1.5 rounded-lg px-2.5 transition-colors ${
                       active
                         ? "bg-elev text-ink"
                         : "text-ink2 hover:bg-hov hover:text-ink"
@@ -271,12 +290,12 @@ export function Sidebar() {
                         setActiveSession(session.sessionId);
                       }}
                       title={`${session.title} — ${projectLabel(session.cwd)}`}
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     >
                       <StatusIcon session={session} />
-                      <span className="flex-1 truncate text-[13px]">{session.title}</span>
+                      <span className="flex-1 truncate text-[14px]">{session.title}</span>
                     </button>
-                    <span className="shrink-0 font-mono text-[11px] text-ink3 group-hover:hidden">
+                    <span className="shrink-0 font-mono text-[12px] text-ink3 group-hover:hidden">
                       {session.updatedLabel}
                     </span>
                     <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
@@ -288,18 +307,18 @@ export function Sidebar() {
                         }}
                         title={t.sidebar.rename}
                         aria-label={t.sidebar.rename}
-                        className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-surface hover:text-ink"
+                        className="grid h-7 w-7 place-items-center rounded-md text-ink3 hover:bg-surface hover:text-ink"
                       >
-                        <Pencil size={11} strokeWidth={1.5} />
+                        <Pencil size={13} strokeWidth={1.6} />
                       </button>
                       <button
                         type="button"
                         onClick={() => void deleteSession(session.sessionId)}
                         title={t.sidebar.delete}
                         aria-label={t.sidebar.delete}
-                        className="grid h-6 w-6 place-items-center rounded text-ink3 hover:bg-danger-bg hover:text-danger"
+                        className="grid h-7 w-7 place-items-center rounded-md text-ink3 hover:bg-danger-bg hover:text-danger"
                       >
-                        <Trash2 size={11} strokeWidth={1.5} />
+                        <Trash2 size={13} strokeWidth={1.6} />
                       </button>
                     </div>
                   </div>
@@ -311,14 +330,14 @@ export function Sidebar() {
       </div>
 
       {/* Sticky Footer: Theme Toggle + Settings */}
-      <div className="flex h-10 shrink-0 items-center justify-between border-t border-line px-3">
+      <div className="flex h-12 shrink-0 items-center justify-between border-t border-line px-3">
         <button
           type="button"
           onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
           title={theme === "dark" ? t.sidebar.themeLight : t.sidebar.themeDark}
-          className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+          className="inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-[14px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
         >
-          {theme === "dark" ? <Sun size={14} strokeWidth={1.5} /> : <Moon size={14} strokeWidth={1.5} />}
+          {theme === "dark" ? <Sun size={17} strokeWidth={1.6} /> : <Moon size={17} strokeWidth={1.6} />}
           <span>{theme === "dark" ? t.sidebar.themeLight : t.sidebar.themeDark}</span>
         </button>
         <button
@@ -326,9 +345,9 @@ export function Sidebar() {
           onClick={() => setSettingsOpen(true)}
           title={t.sidebar.settings}
           aria-label={t.sidebar.settings}
-          className="grid h-7 w-7 shrink-0 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
+          className="grid h-9 w-9 shrink-0 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
         >
-          <Settings size={14} strokeWidth={1.5} />
+          <Settings size={17} strokeWidth={1.6} />
         </button>
       </div>
     </div>

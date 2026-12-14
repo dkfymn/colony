@@ -245,7 +245,9 @@ export function Composer() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const belowRowRef = useRef<HTMLDivElement>(null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [belowMenuUp, setBelowMenuUp] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
   const [cwdDraft, setCwdDraft] = useState(newSessionOptions.cwd);
   const [dragActive, setDragActive] = useState(false);
@@ -287,6 +289,17 @@ export function Composer() {
   const toggleMenu = (menu: Exclude<OpenMenu, null>) => {
     if (menu === "model") setModelQuery("");
     if (menu === "project") setCwdDraft(newSessionOptions.cwd);
+    if (menu === "effort" || menu === "permission") {
+      // Default terbuka ke BAWAH; hanya flip ke atas bila benar-benar mentok dasar layar (chat aktif)
+      const rect = belowRowRef.current?.getBoundingClientRect();
+      if (rect && typeof window !== "undefined" && window.innerHeight > 0) {
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const needed = menu === "permission" ? 230 : 170;
+        setBelowMenuUp(spaceBelow < needed && rect.top > spaceBelow);
+      } else {
+        setBelowMenuUp(false);
+      }
+    }
     setOpenMenu((cur) => (cur === menu ? null : menu));
   };
 
@@ -568,8 +581,12 @@ export function Composer() {
 
   const popoverClass =
     "absolute bottom-full left-0 z-30 mb-2 w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
-  const rightPopoverClass =
-    "absolute bottom-full right-0 z-30 mb-2 w-[280px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
+  const belowLeftPopoverClass = `absolute left-0 z-30 w-[200px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)] ${
+    belowMenuUp ? "bottom-full mb-2" : "top-full mt-1.5"
+  }`;
+  const belowRightPopoverClass = `absolute right-0 z-30 w-[280px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)] ${
+    belowMenuUp ? "bottom-full mb-2" : "top-full mt-1.5"
+  }`;
   const optionClass =
     "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -1283,7 +1300,7 @@ export function Composer() {
         </div>
 
         {/* Below container: Effort (+ active worktree badge) on left, Permission (Ask) on right */}
-        <div className="relative z-20 mt-1.5 flex items-center justify-between gap-2 px-1">
+        <div ref={belowRowRef} className="relative z-20 mt-1.5 flex items-center justify-between gap-2 px-1">
           <div className="flex flex-wrap items-center gap-1">
             {/* Effort */}
             <div className="relative">
@@ -1296,7 +1313,7 @@ export function Composer() {
                 onClick={() => toggleMenu("effort")}
               />
               {openMenu === "effort" && (
-                <div className={popoverClass} role="dialog" aria-label="Pilih effort reasoning" style={{ width: 200 }}>
+                <div className={belowLeftPopoverClass} role="dialog" aria-label="Pilih effort reasoning">
                   <div role="listbox" aria-label="Effort reasoning">
                     {EFFORT_OPTIONS.map((o) => (
                       <button
@@ -1348,7 +1365,7 @@ export function Composer() {
               onClick={() => toggleMenu("permission")}
             />
             {openMenu === "permission" && (
-              <div className={rightPopoverClass} role="dialog" aria-label={t.composer.mode}>
+              <div className={belowRightPopoverClass} role="dialog" aria-label={t.composer.mode}>
                 <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
                   {PERMISSION_OPTIONS.map((o) => {
                     const selected = effectivePermissionValue === o.value;

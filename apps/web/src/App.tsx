@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileCode2,
   FolderOpen,
@@ -6,6 +6,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Moon,
+  PanelLeft,
   PanelRight,
   Plus,
   RefreshCw,
@@ -25,10 +26,29 @@ import { Sidebar } from "./components/Sidebar";
 import { SwarmBoard } from "./components/SwarmBoard";
 import { StatusBar } from "./components/StatusBar";
 import { Timeline } from "./components/Timeline";
-import { TopBar } from "./components/TopBar";
 import { Welcome } from "./components/Welcome";
 import { useStore } from "./store/useStore";
+import { getLocaleStrings } from "./lib/i18n";
 import { resolveBackendMode } from "./lib/transport/createBackendClient";
+
+const LEFT_DEFAULT_WIDTH = 276;
+const LEFT_MIN_WIDTH = 220;
+const LEFT_MAX_WIDTH = 420;
+const RIGHT_DEFAULT_WIDTH = 460;
+const RIGHT_MIN_WIDTH = 320;
+const RIGHT_MAX_WIDTH = 780;
+
+function readSavedWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const n = Number.parseInt(raw, 10);
+    if (Number.isFinite(n)) return Math.max(min, Math.min(max, n));
+  } catch {
+    // localStorage unavailable
+  }
+  return fallback;
+}
 
 function useIsMobile(): boolean {
   const [isMobile, setIsMobile] = useState(
@@ -373,17 +393,105 @@ function CommandPalette() {
 
 export default function App() {
   const theme = useStore((s) => s.theme);
+  const locale = useStore((s) => s.locale);
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const settingsOpen = useStore((s) => s.settingsOpen);
   const swarmBoardOpen = useStore((s) => s.swarmBoardOpen);
   const commandPaletteOpen = useStore((s) => s.commandPaletteOpen);
+  const toggleSidebar = useStore((s) => s.toggleSidebar);
   const setSidebarOpen = useStore((s) => s.setSidebarOpen);
   const setInspectorOpen = useStore((s) => s.setInspectorOpen);
   const activeSessionId = useStore((s) => s.activeSessionId);
   const timelineLength = useStore((s) => (s.timelines[s.activeSessionId] ?? []).length);
+  const t = getLocaleStrings(locale);
 
   const isMobile = useIsMobile();
+
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    readSavedWidth("colony-sidebar-width", LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
+  );
+  const [inspectorWidth, setInspectorWidth] = useState(() =>
+    readSavedWidth("colony-sidepanel-width", RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
+  );
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | null>(null);
+  const [inspectorMounted, setInspectorMounted] = useState(inspectorOpen);
+  const dragRef = useRef<{
+    panel: "left" | "right";
+    startX: number;
+    startWidth: number;
+    latestWidth: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (inspectorOpen) setInspectorMounted(true);
+  }, [inspectorOpen]);
+
+  const startResize = useCallback(
+    (panel: "left" | "right", clientX: number) => {
+      const startWidth = panel === "left" ? sidebarWidth : inspectorWidth;
+      dragRef.current = {
+        panel,
+        startX: clientX,
+        startWidth,
+        latestWidth: startWidth,
+      };
+      setResizingPanel(panel);
+    },
+    [sidebarWidth, inspectorWidth],
+  );
+
+  useEffect(() => {
+    if (!resizingPanel) return;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+
+    const onMove = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const delta = e.clientX - drag.startX;
+      if (drag.panel === "left") {
+        const maxLeft = Math.min(LEFT_MAX_WIDTH, Math.floor(window.innerWidth * 0.45));
+        const next = Math.max(LEFT_MIN_WIDTH, Math.min(maxLeft, drag.startWidth + delta));
+        drag.latestWidth = next;
+        setSidebarWidth(next);
+      } else {
+        const maxRight = Math.min(RIGHT_MAX_WIDTH, Math.floor(window.innerWidth * 0.65));
+        const next = Math.max(RIGHT_MIN_WIDTH, Math.min(maxRight, drag.startWidth - delta));
+        drag.latestWidth = next;
+        setInspectorWidth(next);
+      }
+    };
+
+    const onUp = () => {
+      const drag = dragRef.current;
+      dragRef.current = null;
+      setResizingPanel(null);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      if (!drag) return;
+      try {
+        if (drag.panel === "left") {
+          localStorage.setItem("colony-sidebar-width", String(drag.latestWidth));
+        } else {
+          localStorage.setItem("colony-sidepanel-width", String(drag.latestWidth));
+        }
+      } catch {
+        // localStorage unavailable
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [resizingPanel]);
 
   // Mode http/desktop: muat sesi nyata dari backend sekali saat App
   // mount (polling status router dimulai di initializeFromBackend).
@@ -467,30 +575,109 @@ export default function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas font-sans text-ink">
-      <TopBar />
-
       <div className="flex min-h-0 flex-1">
-        {/* Sidebar: docked di desktop, slide-over di <1024px */}
-        {showSidebar &&
-          (isMobile ? (
-            <>
-              <div
-                className="fixed inset-0 z-30 bg-black/55"
-                onClick={() => setSidebarOpen(false)}
-                aria-hidden="true"
-              />
-              <div className="drawer-left fixed inset-y-0 left-0 z-40 border-r border-line shadow-2xl">
-                <Sidebar />
-              </div>
-            </>
-          ) : (
-            <div className="shrink-0 border-r border-line">
+        {/* Left Sidebar: smoothly animated + resizable on desktop, slide-over on <1024px */}
+        {isMobile ? (
+          <>
+            <div
+              className={`fixed inset-0 z-30 bg-black/55 transition-opacity duration-200 ${
+                showSidebar ? "opacity-100" : "pointer-events-none opacity-0"
+              }`}
+              onClick={() => setSidebarOpen(false)}
+              aria-hidden="true"
+            />
+            <div
+              className={`panel-drawer fixed inset-y-0 left-0 z-40 border-r border-line shadow-2xl ${
+                showSidebar ? "translate-x-0 opacity-100" : "-translate-x-full opacity-0 pointer-events-none"
+              }`}
+              style={{ width: Math.min(sidebarWidth, 320) }}
+              aria-hidden={!showSidebar}
+            >
               <Sidebar />
             </div>
-          ))}
+          </>
+        ) : (
+          <div
+            className={`relative h-full shrink-0 overflow-hidden border-r ${
+              showSidebar ? "border-line" : "border-transparent"
+            } ${resizingPanel === "left" ? "panel-shell-dragging" : "panel-shell"}`}
+            style={{ width: showSidebar ? sidebarWidth : 0 }}
+            aria-hidden={!showSidebar}
+          >
+            <div
+              className={`panel-content h-full ${
+                showSidebar ? "translate-x-0 opacity-100" : "-translate-x-4 opacity-0 pointer-events-none"
+              }`}
+              style={{ width: sidebarWidth }}
+            >
+              <Sidebar />
+            </div>
+            {showSidebar && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize left sidebar"
+                title="Drag to resize · Double-click to reset"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  startResize("left", e.clientX);
+                }}
+                onDoubleClick={() => {
+                  setSidebarWidth(LEFT_DEFAULT_WIDTH);
+                  try {
+                    localStorage.setItem("colony-sidebar-width", String(LEFT_DEFAULT_WIDTH));
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className={`group absolute bottom-0 right-0 top-0 z-30 w-1.5 cursor-col-resize transition-colors ${
+                  resizingPanel === "left" ? "bg-line2" : "bg-transparent hover:bg-line2/80"
+                }`}
+              />
+            )}
+          </div>
+        )}
 
-        {/* Center */}
-        <main className="flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
+        {/* Center canvas (no top bar — clean floating toggles at corners) */}
+        <main className="relative flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
+          {/* Floating top-left Colony + sidebar toggle when Left Sidebar is closed */}
+          <div
+            className={`absolute left-3 top-2.5 z-20 flex items-center gap-2 transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              showSidebar
+                ? "pointer-events-none -translate-x-2 opacity-0"
+                : "translate-x-0 opacity-100"
+            }`}
+            aria-hidden={showSidebar}
+          >
+            <button
+              type="button"
+              tabIndex={showSidebar ? -1 : 0}
+              onClick={toggleSidebar}
+              title={t.topbar.toggleSidebar}
+              aria-label={t.topbar.toggleSidebar}
+              className="grid h-8 w-8 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
+            >
+              <PanelLeft size={19} strokeWidth={1.6} />
+            </button>
+            <span className="font-display text-[22px] font-normal leading-none tracking-[-0.01em] text-ink">
+              Colony
+            </span>
+          </div>
+
+          {/* Floating top-right Side Panel toggle (Ctrl+Shift+B) */}
+          <button
+            type="button"
+            onClick={() => setInspectorOpen(!inspectorOpen)}
+            title={t.topbar.toggleSidePanel}
+            aria-label={t.topbar.toggleSidePanel}
+            aria-pressed={inspectorOpen}
+            className={`absolute right-3 top-2.5 z-20 grid h-8 w-8 place-items-center rounded-lg transition-colors ${
+              inspectorOpen ? "bg-elev text-ink" : "text-ink2 hover:bg-hov hover:text-ink"
+            }`}
+          >
+            <PanelRight size={18} strokeWidth={1.6} />
+          </button>
+
           <SessionTabBar />
           {swarmBoardOpen ? (
             <SwarmBoard />
@@ -508,24 +695,69 @@ export default function App() {
           )}
         </main>
 
-        {/* Side Panel: docked on desktop, slide-over on <1024px (Ctrl+Shift+B) */}
-        {showInspector &&
-          (isMobile ? (
+        {/* Right Side Panel (Inspector): smoothly animated + resizable on desktop, slide-over on <1024px */}
+        {isMobile ? (
+          inspectorMounted && (
             <>
               <div
-                className="fixed inset-0 z-30 bg-black/55"
+                className={`fixed inset-0 z-30 bg-black/55 transition-opacity duration-200 ${
+                  showInspector ? "opacity-100" : "pointer-events-none opacity-0"
+                }`}
                 onClick={() => setInspectorOpen(false)}
                 aria-hidden="true"
               />
-              <div className="drawer-right fixed inset-y-0 right-0 z-40 border-l border-line shadow-2xl">
+              <div
+                className={`panel-drawer fixed inset-y-0 right-0 z-40 max-w-[92vw] border-l border-line shadow-2xl ${
+                  showInspector ? "translate-x-0 opacity-100" : "translate-x-full opacity-0 pointer-events-none"
+                }`}
+                style={{ width: Math.min(inspectorWidth, 460) }}
+                aria-hidden={!showInspector}
+              >
                 <Inspector />
               </div>
             </>
-          ) : (
-            <div className="shrink-0 border-l border-line">
-              <Inspector />
+          )
+        ) : (
+          <div
+            className={`relative h-full shrink-0 overflow-hidden border-l ${
+              showInspector ? "border-line" : "border-transparent"
+            } ${resizingPanel === "right" ? "panel-shell-dragging" : "panel-shell"}`}
+            style={{ width: showInspector ? inspectorWidth : 0 }}
+            aria-hidden={!showInspector}
+          >
+            {showInspector && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize side panel"
+                title="Drag to resize · Double-click to reset"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  startResize("right", e.clientX);
+                }}
+                onDoubleClick={() => {
+                  setInspectorWidth(RIGHT_DEFAULT_WIDTH);
+                  try {
+                    localStorage.setItem("colony-sidepanel-width", String(RIGHT_DEFAULT_WIDTH));
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className={`group absolute bottom-0 left-0 top-0 z-30 w-1.5 cursor-col-resize transition-colors ${
+                  resizingPanel === "right" ? "bg-line2" : "bg-transparent hover:bg-line2/80"
+                }`}
+              />
+            )}
+            <div
+              className={`panel-content h-full ${
+                showInspector ? "translate-x-0 opacity-100" : "translate-x-4 opacity-0 pointer-events-none"
+              }`}
+              style={{ width: inspectorWidth }}
+            >
+              {inspectorMounted && <Inspector />}
             </div>
-          ))}
+          </div>
+        )}
       </div>
 
       <StatusBar />

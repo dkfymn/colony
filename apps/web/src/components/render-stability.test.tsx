@@ -6,12 +6,12 @@
  *
  * Environment jsdom hanya untuk file ini; konfigurasi global tidak diubah.
  */
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
 import { useStore } from "../store/useStore";
 import { Timeline } from "./Timeline";
 import { Composer } from "./Composer";
-import { TopBar } from "./TopBar";
 import { Sidebar } from "./Sidebar";
 import { Welcome } from "./Welcome";
 import { Inspector } from "./Inspector";
@@ -86,8 +86,8 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
     expect(screen.getByLabelText("Send")).not.toBeNull();
   });
 
-  it("TopBar, Sidebar, Welcome, Inspector, dan SettingsModal mount stabil tanpa loop", () => {
-    expect(() => render(<TopBar />)).not.toThrow();
+  it("App, Sidebar, Welcome, Inspector, dan SettingsModal mount stabil tanpa loop", () => {
+    expect(() => render(<App />)).not.toThrow();
     cleanup();
     expect(() => render(<Sidebar />)).not.toThrow();
     cleanup();
@@ -100,20 +100,23 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
 });
 
 describe("clean UI layout verification", () => {
-  it("TopBar menampilkan Colony dengan font-display di kiri dan toggle Side Panel di kanan", () => {
-    render(<TopBar />);
-    expect(screen.getByLabelText(/Toggle sidebar/i)).not.toBeNull();
-    const title = screen.getByText("Colony");
-    expect(title).not.toBeNull();
-    expect(title.className).toContain("font-display");
+  it("App tanpa TopBar, memiliki Colony + toggle sidebar, toggle Side Panel melayang, resize handle, dan animasi panel", () => {
+    useStore.setState({ sidebarOpen: true, inspectorOpen: true });
+    const { container } = render(<App />);
+    expect(container.querySelector("header")).toBeNull();
+    expect(screen.getAllByText("Colony").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByLabelText(/Toggle side panel/i)).not.toBeNull();
-    expect(screen.queryByRole("tab", { name: /Diff/i })).toBeNull();
-    expect(screen.queryByLabelText(/More actions/i)).toBeNull();
-    expect(screen.queryByLabelText("Settings")).toBeNull();
+    expect(screen.getByRole("separator", { name: "Resize left sidebar" })).not.toBeNull();
+    expect(screen.getByRole("separator", { name: "Resize side panel" })).not.toBeNull();
+    expect(container.querySelectorAll(".panel-shell").length).toBe(2);
   });
 
-  it("Sidebar menampilkan urutan menu New session, Search, Projects, Skills, MCP tanpa warna oranye", () => {
+  it("Sidebar menampilkan header Colony (font-display lebih besar) dan urutan menu New session, Search, Projects, Skills, MCP", () => {
     render(<Sidebar />);
+    const title = screen.getByText("Colony");
+    expect(title.className).toContain("font-display");
+    expect(title.className).toContain("text-[24px]");
+    expect(screen.getByLabelText(/Toggle sidebar/i)).not.toBeNull();
     const nav = screen.getByLabelText("Sidebar navigation");
     const buttons = Array.from(nav.querySelectorAll("button")).map((b) =>
       b.textContent?.trim(),
@@ -122,6 +125,7 @@ describe("clean UI layout verification", () => {
     const newSessionBtn = screen.getByRole("button", { name: "New session" });
     expect(newSessionBtn.className).toContain("bg-transparent");
     expect(newSessionBtn.className).toContain("text-ink");
+    expect(newSessionBtn.className).toContain("text-[15px]");
     expect(newSessionBtn.className).not.toContain("primary");
     expect(screen.queryByRole("button", { name: /Start a session/i })).toBeNull();
   });
@@ -167,6 +171,17 @@ describe("clean UI layout verification", () => {
     expect(bottomRow).not.toBeNull();
     expect(bottomRow?.contains(highBtn)).toBe(true);
     expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
+
+    // Dropdown Effort dan Ask terbuka ke BAWAH (top-full) secara default
+    fireEvent.click(highBtn);
+    const effortDialog = screen.getByRole("dialog", { name: /effort/i });
+    expect(effortDialog.className).toContain("top-full");
+    expect(effortDialog.className).not.toContain("bottom-full");
+
+    fireEvent.click(askBtn);
+    const modeDialog = screen.getByRole("dialog", { name: /Mode/i });
+    expect(modeDialog.className).toContain("top-full");
+    expect(modeDialog.className).not.toContain("bottom-full");
   });
 
   it("Side Panel (Inspector) berisi tab Diff, Files, Terminal, Preview, Logs, Undo, dan Chat", () => {

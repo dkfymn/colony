@@ -1418,9 +1418,9 @@ export function Inspector() {
   return (
     <aside
       aria-label="Side panel"
-      className="flex h-full w-[460px] max-w-[92vw] shrink-0 flex-col bg-well"
+      className="flex h-full w-full min-w-0 flex-col bg-well"
     >
-      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-side px-2">
+      <div className="flex h-12 shrink-0 items-center gap-1 border-b border-line bg-side px-2.5">
         <div className="flex min-w-0 flex-1 items-center overflow-x-auto" role="tablist" aria-label="Side panel tabs">
           {TABS.map((t) => {
             const active = tab === t.id;
@@ -1431,7 +1431,7 @@ export function Inspector() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => setTab(t.id)}
-                className={`relative h-10 shrink-0 px-2 text-[11.5px] transition-colors ${
+                className={`relative h-12 shrink-0 px-2.5 text-[12px] transition-colors ${
                   active ? "font-semibold text-ink" : "text-ink3 hover:text-ink2"
                 }`}
               >

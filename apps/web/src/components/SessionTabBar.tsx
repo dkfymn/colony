@@ -11,6 +11,7 @@ export function SessionTabBar() {
   const sessions = useStore((s) => s.sessions);
   const openTabIds = useStore((s) => s.openTabIds);
   const activeSessionId = useStore((s) => s.activeSessionId);
+  const sidebarOpen = useStore((s) => s.sidebarOpen);
   const setActiveSession = useStore((s) => s.setActiveSession);
   const closeTab = useStore((s) => s.closeTab);
   const openNewTab = useStore((s) => s.openNewTab);
@@ -25,7 +26,9 @@ export function SessionTabBar() {
     <div
       role="tablist"
       aria-label="Session tabs"
-      className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-side px-2"
+      className={`flex h-12 shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-side pr-14 transition-[padding] duration-200 ${
+        sidebarOpen ? "pl-3" : "pl-[132px]"
+      }`}
     >
       {openTabs.map((sess) => {
         const active = sess.sessionId === activeSessionId;

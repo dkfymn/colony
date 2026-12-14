@@ -245,6 +245,29 @@ button:disabled {
   }
 }
 
+/* Smooth side panel collapse/expand & slide animations */
+.panel-shell {
+  transition:
+    width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease-out;
+  will-change: width;
+}
+.panel-shell-dragging {
+  transition: none !important;
+}
+.panel-content {
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+}
+.panel-drawer {
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+}
+
 /* Drawer mobile slide-over */
 @keyframes drawer-in-left {
   from {
