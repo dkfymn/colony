@@ -7,15 +7,23 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  FileDiff,
   FileText,
   Folder,
   FolderGit2,
   FolderOpen,
+  Globe,
   History,
   Loader2,
+  Maximize2,
+  MessageSquarePlus,
+  Minimize2,
   Minus,
+  MoreVertical,
+  PanelRight,
   Paperclip,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -1393,73 +1401,508 @@ function CheckpointsTab() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Inspector shell                                                     */
+/* Right Side Panel shell (Antigravity-style dynamic tabs + launcher)  */
 /* ------------------------------------------------------------------ */
 
-const TABS: Array<{ id: InspectorTab; label: string }> = [
-  { id: "diff", label: "Diff" },
-  { id: "files", label: "Files" },
-  { id: "terminal", label: "Terminal" },
-  { id: "preview", label: "Preview" },
-  { id: "logs", label: "Logs" },
-  { id: "checkpoints", label: "Undo" },
-  { id: "chat", label: "Chat" },
-];
+type DynamicTabKind =
+  | "review"
+  | "files"
+  | "terminal"
+  | "browser"
+  | "side_question"
+  | "tasks"
+  | "checkpoints";
 
-export function Inspector() {
+interface DynamicPanelTab {
+  id: string;
+  kind: DynamicTabKind;
+  label: string;
+  filePath?: string;
+}
+
+interface SideQuestionThread {
+  id: string;
+  title: string;
+}
+
+function storeTabToDynamicKind(tab: InspectorTab): DynamicTabKind | null {
+  switch (tab) {
+    case "diff":
+      return "review";
+    case "files":
+      return "files";
+    case "terminal":
+      return "terminal";
+    case "preview":
+      return "browser";
+    case "chat":
+      return "side_question";
+    case "logs":
+      return "tasks";
+    case "checkpoints":
+      return "checkpoints";
+    default:
+      return null;
+  }
+}
+
+function dynamicKindToStoreTab(kind: DynamicTabKind): InspectorTab {
+  switch (kind) {
+    case "review":
+      return "diff";
+    case "files":
+      return "files";
+    case "terminal":
+      return "terminal";
+    case "browser":
+      return "preview";
+    case "side_question":
+      return "chat";
+    case "tasks":
+      return "logs";
+    case "checkpoints":
+      return "checkpoints";
+  }
+}
+
+function defaultLabelForKind(kind: DynamicTabKind): string {
+  switch (kind) {
+    case "review":
+      return "Review";
+    case "files":
+      return "Files";
+    case "terminal":
+      return "Terminal";
+    case "browser":
+      return "Browser";
+    case "side_question":
+      return "Side Question";
+    case "tasks":
+      return "Background Tasks";
+    case "checkpoints":
+      return "Restore";
+  }
+}
+
+function TabIcon({ kind, size = 14 }: { kind: DynamicTabKind; size?: number }) {
+  switch (kind) {
+    case "review":
+      return <FileDiff size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "files":
+      return <FileText size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "terminal":
+      return <TerminalIcon size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "browser":
+      return <Globe size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "side_question":
+      return <MessageSquarePlus size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "tasks":
+      return <TerminalIcon size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "checkpoints":
+      return <History size={size} strokeWidth={1.5} className="shrink-0" />;
+  }
+}
+
+function looksLikeUrl(input: string): string | null {
+  const q = input.trim();
+  if (!q || /\s/.test(q)) return null;
+  if (/^https?:\/\//i.test(q)) return q;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(q)) return `http://${q}`;
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(q) && /\.(com|org|net|io|dev|app|ai|local|co|id)(\/|$)/i.test(q)) {
+    return `https://${q}`;
+  }
+  return null;
+}
+
+function artifactDisplayName(filePath: string): string {
+  const base = filePath.split("/").pop() ?? filePath;
+  const stem = base.replace(/\.md$/i, "");
+  if (stem.toUpperCase() === stem && stem.length > 1) {
+    return stem.charAt(0).toUpperCase() + stem.slice(1).toLowerCase();
+  }
+  return stem
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export interface InspectorProps {
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
+}
+
+export function Inspector({ maximized = false, onToggleMaximize }: InspectorProps) {
+  const activeCwd = useActiveCwd();
   const tab = useStore((s) => s.inspectorTab);
   const setTab = useStore((s) => s.setInspectorTab);
   const setInspectorOpen = useStore((s) => s.setInspectorOpen);
-  const changedCount = useStore((s) => s.gitStatus?.files.length ?? 0);
-  const checkpointCount = useStore((s) => s.checkpoints.length);
+  const openSettingsRail = useStore((s) => s.openSettingsRail);
+  const setPreviewUrl = useStore((s) => s.setPreviewUrl);
+  const fileTree = useStore((s) => s.fileTree);
+  const selectedFile = useStore((s) => s.selectedFile);
+  const openWorkspaceFile = useStore((s) => s.openWorkspaceFile);
+  const refreshFileTree = useStore((s) => s.refreshFileTree);
+  const refreshGitStatus = useStore((s) => s.refreshGitStatus);
+  const refreshTransparentLogs = useStore((s) => s.refreshTransparentLogs);
+  const gitStatus = useStore((s) => s.gitStatus);
+  const claudeConfig = useStore((s) => s.claudeConfig);
+  const transparentLogs = useStore((s) => s.transparentLogs);
+  const activeSessionId = useStore((s) => s.activeSessionId);
+  const activeTimeline = useStore((s) => s.timelines[s.activeSessionId]);
+
+  const [openTabs, setOpenTabs] = useState<DynamicPanelTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [sideQuestions, setSideQuestions] = useState<SideQuestionThread[]>([]);
   const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
-  const changedBadge = changedCount > 99 ? "99+" : String(changedCount);
+  const [query, setQuery] = useState("");
+  const [showAllTasks, setShowAllTasks] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const openOrFocusDynamicTab = (
+    kind: DynamicTabKind,
+    opts?: { id?: string; label?: string; filePath?: string; forceNew?: boolean },
+  ) => {
+    const id = opts?.id ?? (opts?.forceNew ? `${kind}-${Date.now()}` : `tab-${kind}`);
+    const label = opts?.label ?? defaultLabelForKind(kind);
+    setOpenTabs((prev) => {
+      const existingIdx = prev.findIndex((t) => t.id === id);
+      if (existingIdx >= 0) {
+        const next = [...prev];
+        next[existingIdx] = {
+          ...next[existingIdx]!,
+          label,
+          ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}),
+        };
+        return next;
+      }
+      return [
+        ...prev,
+        { id, kind, label, ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}) },
+      ];
+    });
+    setActiveTabId(id);
+    setTab(dynamicKindToStoreTab(kind));
+  };
+
+  // Sync external store navigation (Ctrl+J Terminal, Ctrl+; Side Question, SwarmBoard Review, etc.)
+  useEffect(() => {
+    if (tab === "home") {
+      setActiveTabId(null);
+      return;
+    }
+    const kind = storeTabToDynamicKind(tab);
+    if (!kind) return;
+    setOpenTabs((prev) => {
+      if (activeTabId && prev.some((t) => t.id === activeTabId && t.kind === kind)) {
+        return prev;
+      }
+      const existing = prev.find((t) => t.kind === kind);
+      if (existing) {
+        setActiveTabId(existing.id);
+        return prev;
+      }
+      const nextTab: DynamicPanelTab = {
+        id: `tab-${kind}`,
+        kind,
+        label: kind === "files" && selectedFile ? (selectedFile.path.split("/").pop() ?? "Files") : defaultLabelForKind(kind),
+        ...(kind === "files" && selectedFile ? { filePath: selectedFile.path } : {}),
+      };
+      setActiveTabId(nextTab.id);
+      return [...prev, nextTab];
+    });
+  }, [tab, activeTabId, selectedFile]);
+
+  // Keep active file tab label updated when user clicks files inside FilesTab
+  useEffect(() => {
+    if (!selectedFile) return;
+    const base = selectedFile.path.split("/").pop() ?? selectedFile.path;
+    setOpenTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTabId && t.kind === "files"
+          ? { ...t, label: base, filePath: selectedFile.path }
+          : t,
+      ),
+    );
+  }, [selectedFile, activeTabId]);
+
+  const closeDynamicTab = (id: string) => {
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === id);
+      if (idx < 0) return prev;
+      const next = prev.filter((t) => t.id !== id);
+      if (activeTabId === id) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        if (fallback) {
+          setActiveTabId(fallback.id);
+          setTab(dynamicKindToStoreTab(fallback.kind));
+        } else {
+          setActiveTabId(null);
+          setTab("home");
+        }
+      }
+      return next;
+    });
+  };
+
+  const openArtifactFile = (filePath: string) => {
+    const base = filePath.split("/").pop() ?? filePath;
+    if (activeCwd) void openWorkspaceFile(filePath, activeCwd);
+    openOrFocusDynamicTab("files", {
+      id: `file-${filePath}`,
+      label: base,
+      filePath,
+    });
+  };
+
+  const openNewSideQuestion = (existing?: SideQuestionThread) => {
+    if (existing) {
+      openOrFocusDynamicTab("side_question", {
+        id: existing.id,
+        label: existing.title,
+      });
+      return;
+    }
+    const num = sideQuestions.length + 1;
+    const thread: SideQuestionThread = {
+      id: `sq-${Date.now()}`,
+      title: num === 1 ? "Side Question" : `Side Question ${num}`,
+    };
+    setSideQuestions((prev) => [thread, ...prev]);
+    openOrFocusDynamicTab("side_question", {
+      id: thread.id,
+      label: thread.title,
+    });
+  };
+
+  // Artifacts: markdown docs & project instruction files
+  const artifacts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Array<{ path: string; title: string }> = [];
+    const flatFiles = flattenFileNodes(fileTree?.entries ?? []);
+    for (const f of flatFiles) {
+      if (!/\.md$/i.test(f.path)) continue;
+      if (seen.has(f.path)) continue;
+      seen.add(f.path);
+      list.push({ path: f.path, title: artifactDisplayName(f.path) });
+      if (list.length >= 12) break;
+    }
+    for (const mdPath of claudeConfig?.claudeMdFiles ?? []) {
+      const rel = activeCwd && mdPath.startsWith(activeCwd)
+        ? mdPath.slice(activeCwd.length).replace(/^\/+/, "")
+        : mdPath;
+      if (!rel || seen.has(rel)) continue;
+      seen.add(rel);
+      list.push({ path: rel, title: artifactDisplayName(rel) });
+    }
+    return list;
+  }, [fileTree, claudeConfig, activeCwd]);
+
+  // Background Tasks: active session tool executions + transparent logs
+  const backgroundTasks = useMemo(() => {
+    const tasks: Array<{ id: string; label: string; status: string }> = [];
+    const seen = new Set<string>();
+    const timelineItems = activeTimeline ?? [];
+    for (let i = timelineItems.length - 1; i >= 0; i -= 1) {
+      const item = timelineItems[i];
+      if (item?.kind !== "tool") continue;
+      const cmdText =
+        typeof item.input["command"] === "string"
+          ? item.input["command"]
+          : typeof item.input["path"] === "string"
+            ? `${item.name} ${item.input["path"]}`
+            : item.name;
+      const label = cmdText.trim().slice(0, 72) || item.name;
+      if (seen.has(item.toolUseId)) continue;
+      seen.add(item.toolUseId);
+      tasks.push({ id: item.toolUseId, label, status: item.status });
+    }
+    for (let i = transparentLogs.length - 1; i >= 0; i -= 1) {
+      const log = transparentLogs[i];
+      if (!log) continue;
+      const key = `log-${log.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tasks.push({ id: key, label: log.title, status: log.kind });
+    }
+    return tasks;
+  }, [activeTimeline, transparentLogs]);
+
+  const q = query.trim().toLowerCase();
+  const changedCount = gitStatus?.files.length ?? 0;
+
+  const quickActions = [
+    {
+      id: "review",
+      label: "Review",
+      icon: FileDiff,
+      badge: changedCount > 0 ? (changedCount > 99 ? "99+" : String(changedCount)) : undefined,
+      run: () => openOrFocusDynamicTab("review", { label: "Review" }),
+    },
+    {
+      id: "open-file",
+      label: "Open File",
+      icon: FileText,
+      run: () => openOrFocusDynamicTab("files", { label: "Files" }),
+    },
+    {
+      id: "terminal",
+      label: "Terminal",
+      icon: TerminalIcon,
+      run: () => openOrFocusDynamicTab("terminal", { label: "Terminal" }),
+    },
+    {
+      id: "browser",
+      label: "Browser",
+      icon: Globe,
+      run: () => openOrFocusDynamicTab("browser", { label: "Browser" }),
+    },
+    {
+      id: "side-question",
+      label: "Side Question",
+      icon: MessageSquarePlus,
+      run: () => openNewSideQuestion(),
+    },
+    {
+      id: "plugins",
+      label: "Plugins",
+      icon: Puzzle,
+      hasChevron: true,
+      run: () => openSettingsRail("skills"),
+    },
+  ];
+
+  const filteredActions = q
+    ? quickActions.filter((a) => a.label.toLowerCase().includes(q))
+    : quickActions;
+  const filteredArtifacts = q
+    ? artifacts.filter(
+        (a) => a.title.toLowerCase().includes(q) || a.path.toLowerCase().includes(q),
+      )
+    : artifacts;
+  const filteredQuestions = q
+    ? sideQuestions.filter((sq) => sq.title.toLowerCase().includes(q))
+    : sideQuestions;
+  const filteredTasks = q
+    ? backgroundTasks.filter((tk) => tk.label.toLowerCase().includes(q))
+    : backgroundTasks;
+  const visibleTasks = showAllTasks ? filteredTasks : filteredTasks.slice(0, 4);
+
+  const matchingWorkspaceFiles = useMemo(() => {
+    if (!q) return [];
+    return flattenFileNodes(fileTree?.entries ?? [])
+      .filter((f) => f.path.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [fileTree, q]);
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = looksLikeUrl(query);
+    if (url) {
+      setPreviewUrl(url);
+      setQuery("");
+      openOrFocusDynamicTab("browser", { label: url.replace(/^https?:\/\//i, "").slice(0, 28) });
+      return;
+    }
+    if (matchingWorkspaceFiles.length > 0 && matchingWorkspaceFiles[0]) {
+      openArtifactFile(matchingWorkspaceFiles[0].path);
+      setQuery("");
+      return;
+    }
+    if (filteredActions.length > 0 && filteredActions[0]) {
+      filteredActions[0].run();
+      setQuery("");
+    }
+  };
+
+  const activeDynamicTab = openTabs.find((t) => t.id === activeTabId) ?? null;
 
   return (
     <aside
       aria-label="Side panel"
       className="flex h-full w-full min-w-0 flex-col bg-well"
     >
-      <div className="flex h-12 shrink-0 items-center gap-1 border-b border-line bg-side px-2.5">
-        <div className="flex min-w-0 flex-1 items-center overflow-x-auto" role="tablist" aria-label="Side panel tabs">
-          {TABS.map((t) => {
-            const active = tab === t.id;
+      {/* Top tab strip: dynamic open tabs + (+) launcher button + Maximize + Close */}
+      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-side px-2.5">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+          role="tablist"
+          aria-label="Side panel tabs"
+        >
+          {openTabs.map((item) => {
+            const active = tab !== "home" && activeTabId === item.id;
             return (
-              <button
-                key={t.id}
-                type="button"
+              <div
+                key={item.id}
                 role="tab"
                 aria-selected={active}
-                onClick={() => setTab(t.id)}
-                className={`relative h-12 shrink-0 px-2.5 text-[12px] transition-colors ${
-                  active ? "font-semibold text-ink" : "text-ink3 hover:text-ink2"
+                className={`group flex h-7 max-w-[190px] shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors ${
+                  active
+                    ? "bg-elev font-medium text-ink"
+                    : "text-ink2 hover:bg-hov hover:text-ink"
                 }`}
               >
-                {t.label}
-                {t.id === "diff" && changedCount > 0 && (
-                  <span className="ml-1 rounded-full bg-elev px-1.5 py-px font-mono text-[10px] font-medium leading-4 text-ink2 tabular-nums">
-                    {changedBadge}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTabId(item.id);
+                    if (item.kind === "files" && item.filePath && activeCwd) {
+                      void openWorkspaceFile(item.filePath, activeCwd);
+                    }
+                    setTab(dynamicKindToStoreTab(item.kind));
+                  }}
+                  title={item.filePath ?? item.label}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  <span className="text-ink3">
+                    <TabIcon kind={item.kind} size={13} />
                   </span>
-                )}
-                {t.id === "checkpoints" && checkpointCount > 0 && (
-                  <span className="ml-1 rounded-full bg-elev px-1.5 py-px font-mono text-[10px] font-medium leading-4 text-ink2 tabular-nums">
-                    {checkpointCount}
-                  </span>
-                )}
-                {active && <span className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-ink2" />}
-              </button>
+                  <span className="truncate">{item.label}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeDynamicTab(item.id);
+                  }}
+                  aria-label={`Close ${item.label}`}
+                  className="grid h-4 w-4 shrink-0 place-items-center rounded text-ink3 opacity-60 transition-opacity hover:bg-surface hover:text-ink group-hover:opacity-100"
+                >
+                  <X size={11} strokeWidth={1.6} />
+                </button>
+              </div>
             );
           })}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTabId(null);
+              setTab("home");
+              requestAnimationFrame(() => searchInputRef.current?.focus());
+            }}
+            title="New panel tab"
+            aria-label="New panel tab"
+            aria-pressed={tab === "home"}
+            className={`grid h-6 w-6 shrink-0 place-items-center rounded-full transition-colors ${
+              tab === "home"
+                ? "bg-elev text-ink"
+                : "bg-elev/70 text-ink2 hover:bg-elev hover:text-ink"
+            }`}
+          >
+            <Plus size={13} strokeWidth={1.8} />
+          </button>
         </div>
-        {tab === "diff" && (
-          <div className="flex items-center rounded-lg border border-line bg-elev p-0.5" aria-label="Diff mode">
+
+        {/* Diff mode switcher only when Review tab is active */}
+        {activeDynamicTab?.kind === "review" && tab !== "home" && (
+          <div className="flex items-center rounded-md border border-line bg-elev p-0.5" aria-label="Diff mode">
             {(["unified", "split"] as const).map((m) => (
               <button
                 key={m}
                 type="button"
                 onClick={() => setDiffMode(m)}
                 aria-pressed={diffMode === m}
-                className={`h-6 rounded-md px-2 text-[11px] capitalize transition-colors ${
+                className={`h-5 rounded px-1.5 text-[10.5px] capitalize transition-colors ${
                   diffMode === m ? "bg-surface font-semibold text-ink" : "text-ink3 hover:text-ink2"
                 }`}
               >
@@ -1468,24 +1911,305 @@ export function Inspector() {
             ))}
           </div>
         )}
+
+        {onToggleMaximize && (
+          <button
+            type="button"
+            onClick={onToggleMaximize}
+            title={maximized ? "Restore side panel width" : "Expand side panel"}
+            aria-label={maximized ? "Restore side panel width" : "Expand side panel"}
+            className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
+          >
+            {maximized ? <Minimize2 size={14} strokeWidth={1.6} /> : <Maximize2 size={14} strokeWidth={1.6} />}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setInspectorOpen(false)}
           title="Close side panel (Ctrl+Shift+B)"
           aria-label="Close side panel"
-          className="grid h-7 w-7 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
         >
-          <X size={14} strokeWidth={1.5} />
+          <PanelRight size={15} strokeWidth={1.6} />
         </button>
       </div>
 
-      {tab === "diff" && <DiffTab mode={diffMode} />}
-      {tab === "files" && <FilesTab />}
-      {tab === "terminal" && <TerminalTab />}
-      {tab === "preview" && <LivePreviewTab />}
-      {tab === "logs" && <TransparentLogsTab />}
-      {tab === "checkpoints" && <CheckpointsTab />}
-      {tab === "chat" && <SideChatTab />}
+      {/* Body: Launcher Home or Active Dynamic Tab */}
+      {tab === "home" || !activeDynamicTab ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          {/* Search or enter a URL pill bar */}
+          <div className="relative flex items-center gap-2">
+            <form onSubmit={handleSearchSubmit} className="relative min-w-0 flex-1">
+              <Search
+                size={15}
+                strokeWidth={1.6}
+                className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-ink3"
+              />
+              <input
+                ref={searchInputRef}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search or enter a URL"
+                aria-label="Search or enter a URL"
+                className="h-10 w-full rounded-full border border-line2 bg-surface pl-10 pr-8 text-[13.5px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 grid h-5 w-5 -translate-y-1/2 place-items-center rounded-full text-ink3 hover:text-ink"
+                >
+                  <X size={12} strokeWidth={1.6} />
+                </button>
+              )}
+            </form>
+
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                aria-label="Side panel options"
+                aria-expanded={menuOpen}
+                className="grid h-8 w-8 place-items-center rounded-lg text-ink3 transition-colors hover:bg-hov hover:text-ink"
+              >
+                <MoreVertical size={15} strokeWidth={1.6} />
+              </button>
+              {menuOpen && (
+                <>
+                  <button
+                    type="button"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    onClick={() => setMenuOpen(false)}
+                    className="fixed inset-0 z-20 cursor-default"
+                  />
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full z-30 mt-1 w-44 rounded-xl border border-line2 bg-surface p-1 shadow-[0_12px_28px_rgba(0,0,0,0.45)]"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        if (activeCwd) {
+                          void refreshFileTree(activeCwd);
+                          void refreshGitStatus(activeCwd);
+                        }
+                        if (activeSessionId) void refreshTransparentLogs(activeSessionId);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink2 hover:bg-hov hover:text-ink"
+                    >
+                      <RefreshCw size={13} strokeWidth={1.5} className="text-ink3" />
+                      <span>Refresh workspace</span>
+                    </button>
+                    {openTabs.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setOpenTabs([]);
+                          setActiveTabId(null);
+                          setTab("home");
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink2 hover:bg-hov hover:text-ink"
+                      >
+                        <X size={13} strokeWidth={1.5} className="text-ink3" />
+                        <span>Close all tabs</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Quick search URL shortcut when user types a URL */}
+          {looksLikeUrl(query) && (
+            <button
+              type="button"
+              onClick={() => {
+                const url = looksLikeUrl(query);
+                if (!url) return;
+                setPreviewUrl(url);
+                setQuery("");
+                openOrFocusDynamicTab("browser", {
+                  label: url.replace(/^https?:\/\//i, "").slice(0, 28),
+                });
+              }}
+              className="mt-3 flex h-9 w-full items-center gap-3 rounded-lg bg-elev px-3 text-left text-[13.5px] text-ink transition-colors hover:bg-hov"
+            >
+              <Globe size={15} strokeWidth={1.6} className="shrink-0 text-ink2" />
+              <span className="truncate">Open {looksLikeUrl(query)} in Browser</span>
+            </button>
+          )}
+
+          {/* Quick Actions (Review, Open File, Terminal, Browser, Side Question, Plugins) */}
+          <div className="mt-4 space-y-0.5">
+            {filteredActions.map((act) => {
+              const Icon = act.icon;
+              return (
+                <button
+                  key={act.id}
+                  type="button"
+                  onClick={act.run}
+                  className="flex h-9 w-full items-center gap-3 rounded-lg px-2.5 text-left text-[14px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                >
+                  <Icon size={16} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                  <span className="min-w-0 flex-1 truncate">{act.label}</span>
+                  {act.badge && (
+                    <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10.5px] text-ink3 tabular-nums">
+                      {act.badge}
+                    </span>
+                  )}
+                  {act.hasChevron && (
+                    <ChevronRight size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Matching files when searching */}
+          {matchingWorkspaceFiles.length > 0 && (
+            <section className="mt-5" aria-label="Matching Files">
+              <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+                <span>Files</span>
+                <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+                  {matchingWorkspaceFiles.length}
+                </span>
+              </div>
+              <div className="space-y-0.5">
+                {matchingWorkspaceFiles.map((f) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => openArtifactFile(f.path)}
+                    title={f.path}
+                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                  >
+                    <FileText size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <span className="truncate">{f.path}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Artifacts section */}
+          <section className="mt-6" aria-label="Artifacts">
+            <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+              <span>Artifacts</span>
+              <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+                {filteredArtifacts.length}
+              </span>
+            </div>
+            {filteredArtifacts.length === 0 ? (
+              <p className="px-2.5 py-1 text-[12.5px] text-ink3/80">No markdown artifacts in workspace.</p>
+            ) : (
+              <div className="space-y-0.5">
+                {filteredArtifacts.slice(0, 6).map((art) => (
+                  <button
+                    key={art.path}
+                    type="button"
+                    onClick={() => openArtifactFile(art.path)}
+                    title={art.path}
+                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                  >
+                    <FileText size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <span className="truncate">{art.title}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Side Questions section */}
+          <section className="mt-6" aria-label="Side Questions">
+            <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+              <span>Side Questions</span>
+              <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+                {filteredQuestions.length}
+              </span>
+            </div>
+            {filteredQuestions.length === 0 ? (
+              <p className="px-2.5 py-1 text-[12.5px] text-ink3/80">No side questions yet.</p>
+            ) : (
+              <div className="space-y-0.5">
+                {filteredQuestions.map((sq) => (
+                  <button
+                    key={sq.id}
+                    type="button"
+                    onClick={() => openNewSideQuestion(sq)}
+                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                  >
+                    <MessageSquarePlus size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <span className="truncate">{sq.title}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Background Tasks section */}
+          <section className="mt-6" aria-label="Background Tasks">
+            <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+              <span>Background Tasks</span>
+              <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+                {filteredTasks.length}
+              </span>
+            </div>
+            {filteredTasks.length === 0 ? (
+              <p className="px-2.5 py-1 text-[12.5px] text-ink3/80">No background tasks yet.</p>
+            ) : (
+              <div className="space-y-0.5">
+                {visibleTasks.map((tk) => (
+                  <button
+                    key={tk.id}
+                    type="button"
+                    onClick={() =>
+                      openOrFocusDynamicTab("tasks", {
+                        label: tk.label.slice(0, 26),
+                      })
+                    }
+                    title={tk.label}
+                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                  >
+                    <TerminalIcon size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <span className="truncate">{tk.label}</span>
+                  </button>
+                ))}
+                {filteredTasks.length > 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTasks((v) => !v)}
+                    className="mt-1 px-2.5 py-1 text-[12.5px] text-ink3 transition-colors hover:text-ink"
+                  >
+                    {showAllTasks ? "Show less" : "See all"}
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      ) : activeDynamicTab.kind === "review" ? (
+        <DiffTab mode={diffMode} />
+      ) : activeDynamicTab.kind === "files" ? (
+        <FilesTab />
+      ) : activeDynamicTab.kind === "terminal" ? (
+        <TerminalTab />
+      ) : activeDynamicTab.kind === "browser" ? (
+        <LivePreviewTab />
+      ) : activeDynamicTab.kind === "tasks" ? (
+        <TransparentLogsTab />
+      ) : activeDynamicTab.kind === "checkpoints" ? (
+        <CheckpointsTab />
+      ) : (
+        <SideChatTab key={activeDynamicTab.id} />
+      )}
     </aside>
   );
 }

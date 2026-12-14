@@ -10,7 +10,6 @@ import {
   PanelRight,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Settings,
   SlidersHorizontal,
@@ -115,7 +114,7 @@ function CommandPalette() {
       {
         id: "act-diff",
         group: "Actions",
-        label: "Open Diff Review",
+        label: "Review Changes",
         hint: "Side Panel",
         icon: GitBranch,
         run: () => s.setInspectorTab("diff"),
@@ -123,7 +122,7 @@ function CommandPalette() {
       {
         id: "act-files",
         group: "Actions",
-        label: "Open Files Explorer",
+        label: "Open File",
         hint: "Side Panel",
         icon: FileCode2,
         run: () => s.setInspectorTab("files"),
@@ -131,23 +130,15 @@ function CommandPalette() {
       {
         id: "act-terminal",
         group: "Actions",
-        label: "Open Integrated Terminal",
+        label: "Open Terminal",
         hint: "Ctrl+J",
         icon: Terminal,
         run: () => s.setInspectorTab("terminal"),
       },
       {
-        id: "act-checkpoints",
-        group: "Actions",
-        label: "Open Checkpoints / Undo Timeline",
-        hint: "Side Panel",
-        icon: RotateCcw,
-        run: () => s.setInspectorTab("checkpoints"),
-      },
-      {
         id: "act-preview",
         group: "Actions",
-        label: "Open Live Preview Panel",
+        label: "Open Browser",
         hint: "Side Panel",
         icon: FileCode2,
         run: () => s.setInspectorTab("preview"),
@@ -155,7 +146,7 @@ function CommandPalette() {
       {
         id: "act-logs",
         group: "Actions",
-        label: "Open Activity Logs",
+        label: "Background Tasks",
         hint: "Side Panel",
         icon: Terminal,
         run: () => s.setInspectorTab("logs"),
@@ -416,6 +407,7 @@ export default function App() {
   );
   const [resizingPanel, setResizingPanel] = useState<"left" | "right" | null>(null);
   const [inspectorMounted, setInspectorMounted] = useState(inspectorOpen);
+  const [inspectorMaximized, setInspectorMaximized] = useState(false);
   const dragRef = useRef<{
     panel: "left" | "right";
     startX: number;
@@ -423,13 +415,26 @@ export default function App() {
     latestWidth: number;
   } | null>(null);
 
+  const effectiveInspectorWidth = inspectorMaximized
+    ? Math.max(
+        RIGHT_DEFAULT_WIDTH,
+        Math.min(
+          1040,
+          typeof window !== "undefined" ? Math.floor(window.innerWidth * 0.7) : 780,
+        ),
+      )
+    : inspectorWidth;
+
   useEffect(() => {
     if (inspectorOpen) setInspectorMounted(true);
   }, [inspectorOpen]);
 
   const startResize = useCallback(
     (panel: "left" | "right", clientX: number) => {
-      const startWidth = panel === "left" ? sidebarWidth : inspectorWidth;
+      if (panel === "right" && inspectorMaximized) {
+        setInspectorMaximized(false);
+      }
+      const startWidth = panel === "left" ? sidebarWidth : effectiveInspectorWidth;
       dragRef.current = {
         panel,
         startX: clientX,
@@ -438,7 +443,7 @@ export default function App() {
       };
       setResizingPanel(panel);
     },
-    [sidebarWidth, inspectorWidth],
+    [sidebarWidth, effectiveInspectorWidth, inspectorMaximized],
   );
 
   useEffect(() => {
@@ -664,15 +669,17 @@ export default function App() {
             </span>
           </div>
 
-          {/* Floating top-right Side Panel toggle (Ctrl+Shift+B) */}
+          {/* Floating top-right Side Panel toggle (hidden smoothly while Side Panel is open) */}
           <button
             type="button"
+            tabIndex={showInspector ? -1 : 0}
+            aria-hidden={showInspector}
             onClick={() => setInspectorOpen(!inspectorOpen)}
             title={t.topbar.toggleSidePanel}
             aria-label={t.topbar.toggleSidePanel}
             aria-pressed={inspectorOpen}
-            className={`absolute right-3 top-2.5 z-20 grid h-8 w-8 place-items-center rounded-lg transition-colors ${
-              inspectorOpen ? "bg-elev text-ink" : "text-ink2 hover:bg-hov hover:text-ink"
+            className={`absolute right-3 top-2.5 z-20 grid h-8 w-8 place-items-center rounded-lg text-ink2 transition-[opacity,transform,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-hov hover:text-ink ${
+              showInspector ? "pointer-events-none translate-x-2 opacity-0" : "translate-x-0 opacity-100"
             }`}
           >
             <PanelRight size={18} strokeWidth={1.6} />
@@ -722,7 +729,7 @@ export default function App() {
             className={`relative h-full shrink-0 overflow-hidden border-l ${
               showInspector ? "border-line" : "border-transparent"
             } ${resizingPanel === "right" ? "panel-shell-dragging" : "panel-shell"}`}
-            style={{ width: showInspector ? inspectorWidth : 0 }}
+            style={{ width: showInspector ? effectiveInspectorWidth : 0 }}
             aria-hidden={!showInspector}
           >
             {showInspector && (
@@ -736,6 +743,7 @@ export default function App() {
                   startResize("right", e.clientX);
                 }}
                 onDoubleClick={() => {
+                  setInspectorMaximized(false);
                   setInspectorWidth(RIGHT_DEFAULT_WIDTH);
                   try {
                     localStorage.setItem("colony-sidepanel-width", String(RIGHT_DEFAULT_WIDTH));
@@ -752,9 +760,14 @@ export default function App() {
               className={`panel-content h-full ${
                 showInspector ? "translate-x-0 opacity-100" : "translate-x-4 opacity-0 pointer-events-none"
               }`}
-              style={{ width: inspectorWidth }}
+              style={{ width: effectiveInspectorWidth }}
             >
-              {inspectorMounted && <Inspector />}
+              {inspectorMounted && (
+                <Inspector
+                  maximized={inspectorMaximized}
+                  onToggleMaximize={() => setInspectorMaximized((v) => !v)}
+                />
+              )}
             </div>
           </div>
         )}

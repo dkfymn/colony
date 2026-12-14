@@ -210,6 +210,7 @@ const DEFAULT_BUILTIN_COMMANDS: UnifiedSlashCommand[] = [
 export type Density = "summary" | "normal" | "verbose";
 export type Theme = "dark" | "light";
 export type InspectorTab =
+  | "home"
   | "diff"
   | "files"
   | "terminal"
@@ -831,8 +832,8 @@ export const useStore = create<StoreState>()((set, get) => ({
   density: "normal",
   composerSwarmMode: false,
   sidebarOpen: true,
-  inspectorOpen: IS_MOCK_BOOT,
-  inspectorTab: "diff",
+  inspectorOpen: false,
+  inspectorTab: "home",
   settingsOpen: false,
   settingsRail: "general",
   sideChatOpen: false,
@@ -3213,7 +3214,12 @@ export const useStore = create<StoreState>()((set, get) => ({
     }));
     if (open && resolveBackendMode() !== "mock") {
       const tab = get().inspectorTab;
-      if (tab === "diff") void get().refreshGitStatus();
+      if (tab === "home") {
+        void get().refreshFileTree();
+        void get().refreshGitStatus();
+        void get().refreshTransparentLogs();
+        void get().refreshClaudeConfig();
+      } else if (tab === "diff") void get().refreshGitStatus();
       else if (tab === "files") void get().refreshFileTree();
       else if (tab === "checkpoints") void get().refreshCheckpoints();
       else if (tab === "logs") void get().refreshTransparentLogs();

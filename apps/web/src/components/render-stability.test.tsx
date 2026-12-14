@@ -106,6 +106,7 @@ describe("clean UI layout verification", () => {
     expect(container.querySelector("header")).toBeNull();
     expect(screen.getAllByText("Colony").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByLabelText(/Toggle side panel/i)).not.toBeNull();
+    expect(screen.getByLabelText("Close side panel")).not.toBeNull();
     expect(screen.getByRole("separator", { name: "Resize left sidebar" })).not.toBeNull();
     expect(screen.getByRole("separator", { name: "Resize side panel" })).not.toBeNull();
     expect(container.querySelectorAll(".panel-shell").length).toBe(2);
@@ -184,9 +185,31 @@ describe("clean UI layout verification", () => {
     expect(modeDialog.className).not.toContain("bottom-full");
   });
 
-  it("Side Panel (Inspector) berisi tab Diff, Files, Terminal, Preview, Logs, Undo, dan Chat", () => {
+  it("Side Panel (Inspector) bergaya Antigravity: tanpa tab statis Diff/Preview/Logs/Undo, dengan launcher & tab dinamis", () => {
+    useStore.setState({ inspectorTab: "home" });
     render(<Inspector />);
-    const tabs = screen.getAllByRole("tab").map((el) => el.textContent?.trim());
-    expect(tabs).toEqual(["Diff", "Files", "Terminal", "Preview", "Logs", "Undo", "Chat"]);
+    // Tidak ada tab statis Diff, Preview, Logs, Undo di tab bar
+    expect(screen.queryByRole("tab", { name: "Diff" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Preview" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Undo" })).toBeNull();
+
+    // Halaman launcher menampilkan search/URL bar, aksi cepat, dan 3 section
+    expect(screen.getByPlaceholderText("Search or enter a URL")).not.toBeNull();
+    expect(screen.getByRole("button", { name: /Review/i })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Open File" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Terminal" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Browser" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Side Question" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Plugins" })).not.toBeNull();
+    expect(screen.getByText("Artifacts")).not.toBeNull();
+    expect(screen.getByText("Side Questions")).not.toBeNull();
+    expect(screen.getByText("Background Tasks")).not.toBeNull();
+
+    // Klik Open File membuka tab dinamis, dan klik + kembali ke launcher
+    fireEvent.click(screen.getByRole("button", { name: "Open File" }));
+    expect(screen.getByRole("tab", { name: /Files/i })).not.toBeNull();
+    fireEvent.click(screen.getByLabelText("New panel tab"));
+    expect(screen.getByPlaceholderText("Search or enter a URL")).not.toBeNull();
   });
 });
