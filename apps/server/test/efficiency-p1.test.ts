@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { CheckpointManager } from "../src/checkpoint-manager.js";
 import { loadConfig } from "../src/config.js";
-import { ModelRouter, UsageTracker } from "../src/efficiency-manager.js";
+import { inferDefaultContextWindow, ModelRouter, UsageTracker } from "../src/efficiency-manager.js";
+import { shouldSuggestSkillDiscovery } from "../src/skill-selector.js";
 import { SafetyPolicyStore } from "../src/safety-policy.js";
 import { SessionManager, type EngineFactory } from "../src/session-manager.js";
 import type { SdkEngine } from "../src/sdk-engine.js";
@@ -496,5 +497,19 @@ describe("P1 Cost & Token Efficiency (F06–F10)", () => {
       await app.request(`/v1/sessions/${sessionId}/context`, { headers: headers() })
     ).json()) as { loopAlert: unknown };
     expect(ctxAfter.loopAlert).toBeNull();
+  });
+
+  it("inferDefaultContextWindow mengenali suffix [1m]/[200k] dan shouldSuggestSkillDiscovery memfilter prompt singkat", () => {
+    expect(inferDefaultContextWindow("top-models[1m]")).toBe(1_000_000);
+    expect(inferDefaultContextWindow("claude-opus-4-6[1m]")).toBe(1_000_000);
+    expect(inferDefaultContextWindow("custom-combo[200k]")).toBe(200_000);
+    expect(inferDefaultContextWindow("gpt-4o")).toBe(128_000);
+
+    expect(shouldSuggestSkillDiscovery("tes")).toBe(false);
+    expect(shouldSuggestSkillDiscovery("hapus top bar nya")).toBe(false);
+    expect(shouldSuggestSkillDiscovery("/skills find docker")).toBe(false);
+    expect(
+      shouldSuggestSkillDiscovery("Write a short haiku about autumn clouds over Kyoto"),
+    ).toBe(true);
   });
 });

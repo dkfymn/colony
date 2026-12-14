@@ -20,7 +20,6 @@ import {
   Minimize2,
   Minus,
   MoreVertical,
-  PanelRight,
   Paperclip,
   Plus,
   Puzzle,
@@ -38,6 +37,7 @@ import { client, useStore, type InspectorTab } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type { FileTreeNode, GitChangedFile } from "../lib/transport/types";
 import { LivePreviewTab } from "./LivePreviewTab";
+import { PanelRightIcon } from "./PanelToggleIcons";
 import { SideChatTab } from "./SideChatTab";
 import { TransparentLogsTab } from "./TransparentLogsTab";
 
@@ -1528,9 +1528,15 @@ function artifactDisplayName(filePath: string): string {
 export interface InspectorProps {
   maximized?: boolean;
   onToggleMaximize?: () => void;
+  /** Desktop App pins one stationary top-right toggle above the panel so it never moves with the slide animation. */
+  hideCloseButton?: boolean;
 }
 
-export function Inspector({ maximized = false, onToggleMaximize }: InspectorProps) {
+export function Inspector({
+  maximized = false,
+  onToggleMaximize,
+  hideCloseButton = false,
+}: InspectorProps) {
   const activeCwd = useActiveCwd();
   const tab = useStore((s) => s.inspectorTab);
   const setTab = useStore((s) => s.setInspectorTab);
@@ -1822,7 +1828,11 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
       className="flex h-full w-full min-w-0 flex-col bg-well"
     >
       {/* Top tab strip: dynamic open tabs + (+) launcher button + Maximize + Close */}
-      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-side px-2.5">
+      <div
+        className={`flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-side pl-2.5 ${
+          hideCloseButton ? "pr-11" : "pr-2.5"
+        }`}
+      >
         <div
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
           role="tablist"
@@ -1853,8 +1863,8 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
                   title={item.filePath ?? item.label}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                 >
-                  <span className="text-ink3">
-                    <TabIcon kind={item.kind} size={13} />
+                  <span className={item.kind === "files" ? "text-primary" : "text-ink3"}>
+                    <TabIcon kind={item.kind} size={14} />
                   </span>
                   <span className="truncate">{item.label}</span>
                 </button>
@@ -1883,13 +1893,11 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
             title="New panel tab"
             aria-label="New panel tab"
             aria-pressed={tab === "home"}
-            className={`grid h-6 w-6 shrink-0 place-items-center rounded-full transition-colors ${
-              tab === "home"
-                ? "bg-elev text-ink"
-                : "bg-elev/70 text-ink2 hover:bg-elev hover:text-ink"
+            className={`grid h-7 w-7 shrink-0 place-items-center rounded-full bg-transparent transition-colors hover:bg-hov hover:text-ink ${
+              tab === "home" ? "text-ink" : "text-ink2"
             }`}
           >
-            <Plus size={13} strokeWidth={1.8} />
+            <Plus size={14} strokeWidth={1.8} />
           </button>
         </div>
 
@@ -1920,19 +1928,21 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
             aria-label={maximized ? "Restore side panel width" : "Expand side panel"}
             className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
           >
-            {maximized ? <Minimize2 size={14} strokeWidth={1.6} /> : <Maximize2 size={14} strokeWidth={1.6} />}
+            {maximized ? <Minimize2 size={15} strokeWidth={1.6} /> : <Maximize2 size={15} strokeWidth={1.6} />}
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={() => setInspectorOpen(false)}
-          title="Close side panel (Ctrl+Shift+B)"
-          aria-label="Close side panel"
-          className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
-        >
-          <PanelRight size={15} strokeWidth={1.6} />
-        </button>
+        {!hideCloseButton && (
+          <button
+            type="button"
+            onClick={() => setInspectorOpen(false)}
+            title="Close side panel (Ctrl+Shift+B)"
+            aria-label="Close side panel"
+            className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+          >
+            <PanelRightIcon size={18} filled />
+          </button>
+        )}
       </div>
 
       {/* Body: Launcher Home or Active Dynamic Tab */}
@@ -2048,7 +2058,7 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
           )}
 
           {/* Quick Actions (Review, Open File, Terminal, Browser, Side Question, Plugins) */}
-          <div className="mt-4 space-y-0.5">
+          <div className="mt-5 space-y-0.5">
             {filteredActions.map((act) => {
               const Icon = act.icon;
               return (
@@ -2056,17 +2066,17 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
                   key={act.id}
                   type="button"
                   onClick={act.run}
-                  className="flex h-9 w-full items-center gap-3 rounded-lg px-2.5 text-left text-[14px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                  className="flex h-8 w-full items-center gap-[11px] rounded-lg px-2 text-left text-[13.5px] leading-[18px] text-ink transition-colors hover:bg-hov"
                 >
-                  <Icon size={16} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                  <Icon size={16} strokeWidth={1.6} className="shrink-0 text-ink3" />
                   <span className="min-w-0 flex-1 truncate">{act.label}</span>
                   {act.badge && (
-                    <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10.5px] text-ink3 tabular-nums">
+                    <span className="rounded-full bg-elev px-[7px] py-px text-[11px] font-medium leading-[15px] text-ink3 tabular-nums">
                       {act.badge}
                     </span>
                   )}
                   {act.hasChevron && (
-                    <ChevronRight size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <ChevronRight size={14} strokeWidth={1.6} className="shrink-0 text-disabled" />
                   )}
                 </button>
               );
@@ -2076,9 +2086,9 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
           {/* Matching files when searching */}
           {matchingWorkspaceFiles.length > 0 && (
             <section className="mt-5" aria-label="Matching Files">
-              <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+              <div className="mb-1 flex items-center gap-2 px-2 text-[12px] font-medium text-ink3">
                 <span>Files</span>
-                <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+                <span className="rounded-full bg-surface px-1.5 py-px text-[10.5px] font-medium leading-[14px] text-ink3 tabular-nums">
                   {matchingWorkspaceFiles.length}
                 </span>
               </div>
@@ -2089,9 +2099,9 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
                     type="button"
                     onClick={() => openArtifactFile(f.path)}
                     title={f.path}
-                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                    className="flex h-7 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
                   >
-                    <FileText size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <FileText size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
                     <span className="truncate">{f.path}</span>
                   </button>
                 ))}
@@ -2100,26 +2110,26 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
           )}
 
           {/* Artifacts section */}
-          <section className="mt-6" aria-label="Artifacts">
-            <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+          <section className="mt-5" aria-label="Artifacts">
+            <div className="mb-1 flex items-center gap-2 px-2 text-[12px] font-medium text-ink3">
               <span>Artifacts</span>
-              <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+              <span className="rounded-full bg-surface px-1.5 py-px text-[10.5px] font-medium leading-[14px] text-ink3 tabular-nums">
                 {filteredArtifacts.length}
               </span>
             </div>
             {filteredArtifacts.length === 0 ? (
-              <p className="px-2.5 py-1 text-[12.5px] text-ink3/80">No markdown artifacts in workspace.</p>
+              <p className="px-2 py-1 text-[12.5px] text-ink3/80">No markdown artifacts in workspace.</p>
             ) : (
-              <div className="space-y-0.5">
+              <div className="space-y-1">
                 {filteredArtifacts.slice(0, 6).map((art) => (
                   <button
                     key={art.path}
                     type="button"
                     onClick={() => openArtifactFile(art.path)}
                     title={art.path}
-                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                    className="flex h-7 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
                   >
-                    <FileText size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <FileText size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
                     <span className="truncate">{art.title}</span>
                   </button>
                 ))}
@@ -2128,25 +2138,25 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
           </section>
 
           {/* Side Questions section */}
-          <section className="mt-6" aria-label="Side Questions">
-            <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+          <section className="mt-5" aria-label="Side Questions">
+            <div className="mb-1 flex items-center gap-2 px-2 text-[12px] font-medium text-ink3">
               <span>Side Questions</span>
-              <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+              <span className="rounded-full bg-surface px-1.5 py-px text-[10.5px] font-medium leading-[14px] text-ink3 tabular-nums">
                 {filteredQuestions.length}
               </span>
             </div>
             {filteredQuestions.length === 0 ? (
-              <p className="px-2.5 py-1 text-[12.5px] text-ink3/80">No side questions yet.</p>
+              <p className="px-2 py-1 text-[12.5px] text-ink3/80">No side questions yet.</p>
             ) : (
-              <div className="space-y-0.5">
+              <div className="space-y-1">
                 {filteredQuestions.map((sq) => (
                   <button
                     key={sq.id}
                     type="button"
                     onClick={() => openNewSideQuestion(sq)}
-                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                    className="flex h-7 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
                   >
-                    <MessageSquarePlus size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <MessageSquarePlus size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
                     <span className="truncate">{sq.title}</span>
                   </button>
                 ))}
@@ -2155,17 +2165,17 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
           </section>
 
           {/* Background Tasks section */}
-          <section className="mt-6" aria-label="Background Tasks">
-            <div className="mb-1.5 flex items-center gap-2 px-2.5 text-[12px] font-medium text-ink3">
+          <section className="mt-5" aria-label="Background Tasks">
+            <div className="mb-1 flex items-center gap-2 px-2 text-[12px] font-medium text-ink3">
               <span>Background Tasks</span>
-              <span className="rounded-full bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3 tabular-nums">
+              <span className="rounded-full bg-surface px-1.5 py-px text-[10.5px] font-medium leading-[14px] text-ink3 tabular-nums">
                 {filteredTasks.length}
               </span>
             </div>
             {filteredTasks.length === 0 ? (
-              <p className="px-2.5 py-1 text-[12.5px] text-ink3/80">No background tasks yet.</p>
+              <p className="px-2 py-1 text-[12.5px] text-ink3/80">No background tasks yet.</p>
             ) : (
-              <div className="space-y-0.5">
+              <div className="space-y-1">
                 {visibleTasks.map((tk) => (
                   <button
                     key={tk.id}
@@ -2176,9 +2186,9 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
                       })
                     }
                     title={tk.label}
-                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                    className="flex h-7 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
                   >
-                    <TerminalIcon size={14} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                    <TerminalIcon size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
                     <span className="truncate">{tk.label}</span>
                   </button>
                 ))}
@@ -2186,7 +2196,7 @@ export function Inspector({ maximized = false, onToggleMaximize }: InspectorProp
                   <button
                     type="button"
                     onClick={() => setShowAllTasks((v) => !v)}
-                    className="mt-1 px-2.5 py-1 text-[12.5px] text-ink3 transition-colors hover:text-ink"
+                    className="mt-0.5 px-2 py-0.5 text-[12px] font-medium leading-[16px] text-ink3 transition-colors hover:text-ink"
                   >
                     {showAllTasks ? "Show less" : "See all"}
                   </button>

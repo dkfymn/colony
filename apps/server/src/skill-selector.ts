@@ -386,6 +386,19 @@ export function createRouterSmallModelRanker(options: {
   };
 }
 
+export function shouldSuggestSkillDiscovery(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (trimmed.length < 36) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 5) return false;
+  // Jangan sarankan cari skill untuk sapaan/tes singkat/obrolan kasual atau slash command
+  if (trimmed.startsWith("/")) return false;
+  if (/^(tes|test|halo|hello|hi|hai|ok|oke|lanjut|lanjutkan|thanks|terima kasih)\b/i.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
 export interface SelectSkillOutcome {
   selection: ActiveSkillSelection;
   promptBlock: string;
@@ -510,7 +523,7 @@ export async function selectSkillForTask(
         score: 0,
         method: "none",
         noMatch: true,
-        suggestDiscovery: input.prompt.trim().length >= 16,
+        suggestDiscovery: shouldSuggestSkillDiscovery(input.prompt),
         tokensLoaded: 0,
         tokenBudget: maxSkillTokens,
         candidates: [],
@@ -583,7 +596,7 @@ export async function selectSkillForTask(
         score: winner?.score ?? 0,
         method: "none",
         noMatch: true,
-        suggestDiscovery: input.prompt.trim().length >= 16,
+        suggestDiscovery: shouldSuggestSkillDiscovery(input.prompt),
         tokensLoaded: 0,
         tokenBudget: maxSkillTokens,
         candidates,

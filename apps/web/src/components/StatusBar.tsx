@@ -8,9 +8,6 @@ export function StatusBar() {
   const routerError = useStore((s) => s.routerError);
   const routerLoading = useStore((s) => s.routerLoading);
   const refreshRouter = useStore((s) => s.refreshRouterStatus);
-  const activeSession = useStore((s) =>
-    s.sessions.find((x) => x.sessionId === s.activeSessionId),
-  );
   const newSessionOptions = useStore((s) => s.newSessionOptions);
   const sessionContext = useStore((s) => s.sessionContext);
   const usageSummary = useStore((s) => s.usageSummary);
@@ -23,12 +20,6 @@ export function StatusBar() {
   const [routerPopover, setRouterPopover] = useState(false);
 
   const isOnline = routerStatus?.online === true;
-  const activeModel =
-    sessionContext?.activeModel ||
-    activeSession?.model ||
-    newSessionOptions.model ||
-    routerStatus?.aliases.opus ||
-    "—";
   const effectiveMode = composerSwarmMode ? "swarm" : newSessionOptions.permissionMode;
   const contextPct = sessionContext?.usagePct ?? 0;
   const todayTokens = usageSummary
@@ -37,17 +28,17 @@ export function StatusBar() {
   const todayRequests = usageSummary?.today.requests ?? 0;
 
   return (
-    <footer className="relative flex h-7 shrink-0 items-center justify-between gap-3 border-t border-line bg-side px-3 text-[12px] text-ink3 select-none">
+    <footer className="relative flex h-[26px] shrink-0 items-center justify-between gap-3 border-t border-line bg-side px-3 font-mono text-[11px] leading-[16px] text-ink3 select-none">
       {/* Kiri: 9Router Status interaktif */}
       <div className="relative flex items-center gap-2">
         <button
           type="button"
           onClick={() => setRouterPopover((v) => !v)}
           aria-expanded={routerPopover}
-          className="inline-flex h-5 items-center gap-1.5 rounded px-1.5 text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+          className="inline-flex h-5 items-center gap-1.5 rounded px-1 font-mono text-[11px] text-ink3 transition-colors hover:bg-hov hover:text-ink"
         >
           <span
-            className={`h-2 w-2 rounded-full ${
+            className={`h-[7px] w-[7px] rounded-full ${
               routerStatus === null
                 ? "bg-warning animate-pulse"
                 : isOnline
@@ -140,38 +131,34 @@ export function StatusBar() {
         )}
       </div>
 
-      {/* Tengah: model aktif + badge mode jika berisiko */}
-      <div className="flex min-w-0 items-center gap-2">
-        <button
-          type="button"
-          onClick={() => openSettingsRail("router")}
-          title={activeModel}
-          className="max-w-[260px] truncate rounded px-1.5 py-0.5 font-mono text-[11.5px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
-        >
-          {activeModel}
-        </button>
-        {effectiveMode === "bypassPermissions" && (
-          <span className="rounded-full bg-danger-bg px-2 py-0.5 text-[11px] font-medium text-danger">
-            Bypass
-          </span>
-        )}
-        {(effectiveMode === "acceptEdits" || effectiveMode === "auto") && (
-          <span className="rounded-full bg-warning-bg px-2 py-0.5 text-[11px] font-medium text-warning">
-            Auto-accept
-          </span>
-        )}
-      </div>
+      {/* Tengah: kosong secara default (sesuai Figma); hanya badge keamanan jika mode berisiko aktif */}
+      {(effectiveMode === "bypassPermissions" ||
+        effectiveMode === "acceptEdits" ||
+        effectiveMode === "auto") && (
+        <div className="flex min-w-0 items-center gap-2 font-sans">
+          {effectiveMode === "bypassPermissions" && (
+            <span className="rounded-full bg-danger-bg px-2 py-0.5 text-[10.5px] font-medium text-danger">
+              Bypass
+            </span>
+          )}
+          {(effectiveMode === "acceptEdits" || effectiveMode === "auto") && (
+            <span className="rounded-full bg-warning-bg px-2 py-0.5 text-[10.5px] font-medium text-warning">
+              Auto-accept
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Kanan: Context % + Usage + Notifications */}
-      <div className="flex items-center gap-3 tabular-nums">
+      <div className="flex items-center gap-2.5 tabular-nums">
         {sessionContext && (
           <button
             type="button"
             onClick={() => openSettingsRail("usage")}
             title={`${t.statusBar.context}: ${contextPct}% (${sessionContext.estimatedTokens.toLocaleString()} / ${sessionContext.contextBudget.toLocaleString()})`}
-            className="hidden items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-hov sm:inline-flex"
+            className="hidden items-center gap-1.5 rounded px-1.5 py-0.5 font-sans hover:bg-hov sm:inline-flex"
           >
-            <span className="text-ink3">{t.statusBar.context}</span>
+            <span className="text-[11px] text-ink3">{t.statusBar.context}</span>
             <span className="h-1.5 w-14 overflow-hidden rounded-full bg-elev">
               <span
                 className={`block h-full rounded-full transition-all ${
@@ -184,17 +171,17 @@ export function StatusBar() {
                 style={{ width: `${Math.min(100, Math.max(4, contextPct))}%` }}
               />
             </span>
-            <span className="font-mono text-[11px] text-ink2">{contextPct}%</span>
+            <span className="font-mono text-[11px] text-ink3">{contextPct}%</span>
           </button>
         )}
 
         <button
           type="button"
           onClick={() => openSettingsRail("usage")}
-          className="hidden items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-[11px] text-ink2 hover:bg-hov md:inline-flex"
+          className="hidden items-center gap-1.5 rounded px-1 py-0.5 font-mono text-[11px] text-ink3 transition-colors hover:bg-hov hover:text-ink md:inline-flex"
         >
           <span>{todayRequests} {t.statusBar.requestsToday}</span>
-          <span className="text-ink3">·</span>
+          <span>·</span>
           <span>{todayTokens.toLocaleString()} {t.statusBar.tokensToday}</span>
         </button>
 

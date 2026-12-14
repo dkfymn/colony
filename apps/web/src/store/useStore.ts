@@ -94,6 +94,7 @@ export interface ThinkingItem {
   kind: "thinking";
   id: string;
   text: string;
+  startedAt?: number;
   durationMs?: number;
   done?: boolean;
 }
@@ -3269,9 +3270,26 @@ export const useStore = create<StoreState>()((set, get) => ({
 /* ------------------------------------------------------------------ */
 
 function finalizeStreaming(items: TimelineItem[]): TimelineItem[] {
-  return items.map((item) =>
-    item.kind === "text" && item.streaming ? { ...item, streaming: false } : item,
-  );
+  const now = Date.now();
+  return items.map((item) => {
+    if (item.kind === "text" && item.streaming) {
+      return { ...item, streaming: false };
+    }
+    if (item.kind === "thinking" && !item.done) {
+      const elapsed =
+        item.durationMs && item.durationMs > 0
+          ? item.durationMs
+          : item.startedAt
+            ? Math.max(100, now - item.startedAt)
+            : undefined;
+      return {
+        ...item,
+        done: true,
+        ...(elapsed !== undefined ? { durationMs: elapsed } : {}),
+      };
+    }
+    return item;
+  });
 }
 
 function applyEvent(event: UiEvent): void {
@@ -3299,18 +3317,36 @@ function applyEvent(event: UiEvent): void {
         const idx = items.findIndex((i) => i.id === id);
         if (idx >= 0) {
           const cur = items[idx];
-          if (cur.kind === "thinking") items[idx] = { ...cur, text: cur.text + event.text };
+          if (cur.kind === "thinking") {
+            items[idx] = {
+              ...cur,
+              text: cur.text + event.text,
+              startedAt: cur.startedAt ?? Date.now(),
+            };
+          }
         } else {
-          items.push({ kind: "thinking", id, text: event.text });
+          items.push({ kind: "thinking", id, text: event.text, startedAt: Date.now() });
         }
         break;
       }
       case "thinking_done": {
-        items = items.map((i) =>
-          i.id === `th-${event.segmentId}` && i.kind === "thinking"
-            ? { ...i, done: true, durationMs: event.durationMs }
-            : i,
-        );
+        const now = Date.now();
+        items = items.map((i) => {
+          if (i.id !== `th-${event.segmentId}` || i.kind !== "thinking") return i;
+          const realMs =
+            event.durationMs && event.durationMs > 0
+              ? event.durationMs
+              : i.durationMs && i.durationMs > 0
+                ? i.durationMs
+                : i.startedAt
+                  ? Math.max(100, now - i.startedAt)
+                  : undefined;
+          return {
+            ...i,
+            done: true,
+            ...(realMs !== undefined ? { durationMs: realMs } : {}),
+          };
+        });
         break;
       }
       case "text_delta": {
@@ -3508,6 +3544,7 @@ function applyEvent(event: UiEvent): void {
 const lastSeqBySession = new Map<string, number>();
 const subscribedSessions = new Map<string, () => void>();
 const thinkingSegmentByBlock = new Map<string, string>();
+const thinkingStartedAtBySegment = new Map<string, number>();
 const lastThinkingSegmentBySession = new Map<string, string>();
 const turnCounterBySession = new Map<string, number>();
 const streamedMsgIds = new Set<string>();
@@ -3606,7 +3643,21 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
         if (raw.content_block.type === "thinking") {
           const segmentId = `${prefix}-idx-${raw.index}`;
           thinkingSegmentByBlock.set(`${sessionId}:${raw.index}`, segmentId);
+          thinkingStartedAtBySegment.set(segmentId, Date.now());
           lastThinkingSegmentBySession.set(sessionId, segmentId);
+          return [{ type: "thinking_delta", sessionId, segmentId, text: "" }];
+        }
+        return [];
+      }
+      if (raw.type === "content_block_stop") {
+        const blockKey = `${sessionId}:${raw.index}`;
+        const segId = thinkingSegmentByBlock.get(blockKey);
+        if (segId) {
+          thinkingSegmentByBlock.delete(blockKey);
+          const startedAt = thinkingStartedAtBySegment.get(segId);
+          thinkingStartedAtBySegment.delete(segId);
+          const durationMs = startedAt ? Math.max(100, Date.now() - startedAt) : 0;
+          return [{ type: "thinking_done", sessionId, segmentId: segId, durationMs }];
         }
         return [];
       }
@@ -3618,6 +3669,10 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
           return [{ type: "text_delta", sessionId, segmentId, text: raw.delta.text }];
         }
         if (raw.delta.type === "thinking_delta") {
+          if (!thinkingStartedAtBySegment.has(segmentId)) {
+            thinkingStartedAtBySegment.set(segmentId, Date.now());
+          }
+          lastThinkingSegmentBySession.set(sessionId, segmentId);
           return [{ type: "thinking_delta", sessionId, segmentId, text: raw.delta.thinking }];
         }
         return [];
@@ -3634,13 +3689,24 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
         out.push({ type: "model_used", sessionId, model: assistantModel });
       }
       const thinkingSegment = lastThinkingSegmentBySession.get(sessionId);
-      if (event.thinking_duration_ms !== undefined && thinkingSegment) {
-        out.push({
-          type: "thinking_done",
-          sessionId,
-          segmentId: thinkingSegment,
-          durationMs: event.thinking_duration_ms,
-        });
+      if (thinkingSegment) {
+        const startedAt = thinkingStartedAtBySegment.get(thinkingSegment);
+        const reportedMs =
+          event.thinking_duration_ms !== undefined && event.thinking_duration_ms > 0
+            ? event.thinking_duration_ms
+            : undefined;
+        const computedMs =
+          reportedMs ?? (startedAt !== undefined ? Math.max(100, Date.now() - startedAt) : undefined);
+        if (computedMs !== undefined) {
+          thinkingStartedAtBySegment.delete(thinkingSegment);
+          lastThinkingSegmentBySession.delete(sessionId);
+          out.push({
+            type: "thinking_done",
+            sessionId,
+            segmentId: thinkingSegment,
+            durationMs: computedMs,
+          });
+        }
       }
       const msgId = typeof event.message.id === "string" ? event.message.id : undefined;
       const alreadyStreamed =

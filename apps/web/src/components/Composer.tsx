@@ -149,6 +149,39 @@ const PERMISSION_OPTIONS: Array<{
 type OpenMenu = "attach" | "project" | "model" | "effort" | "permission" | null;
 
 const MODEL_FILTER_CAP = 40;
+const SKILL_DISCOVERY_COOLDOWN_KEY = "colony-skill-discovery-dismissed-until";
+const SKILL_DISCOVERY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}k`;
+  }
+  return String(tokens);
+}
+
+function isSkillDiscoveryInCooldown(): boolean {
+  try {
+    const raw = localStorage.getItem(SKILL_DISCOVERY_COOLDOWN_KEY);
+    if (!raw) return false;
+    const until = Number.parseInt(raw, 10);
+    return Number.isFinite(until) && Date.now() < until;
+  } catch {
+    return false;
+  }
+}
+
+function isSpecializedWorkflowQuery(query: string): boolean {
+  const clean = query.trim();
+  if (clean.length < 40) return false;
+  if (clean.split(/\s+/).filter(Boolean).length < 6) return false;
+  return /\b(skill|workflow|pipeline|deploy|docker|kubernetes|k8s|terraform|prisma|drizzle|supabase|firebase|stripe|graphql|figma|playwright|selenium|scrape|scraping|pdf|excel|xlsx|docx|rust|swift|flutter|android|ios|nextjs|laravel|django|fastapi|postgres|postgresql|redis|kafka|oauth|security|audit|migration|migrasi|benchmark|integrasi|otomasi|otomatis|ci\/cd|github actions|mcp)\b/i.test(
+    clean,
+  );
+}
 
 function Pill({
   icon,
@@ -254,6 +287,25 @@ export function Composer() {
   const [copiedError, setCopiedError] = useState(false);
   const [acIdx, setAcIdx] = useState(0);
   const [resolvingRef, setResolvingRef] = useState(false);
+  const [dismissedDiscoverySessions, setDismissedDiscoverySessions] = useState<Record<string, boolean>>({});
+  const [discoveryCooldownActive, setDiscoveryCooldownActive] = useState(() =>
+    isSkillDiscoveryInCooldown(),
+  );
+
+  const dismissSkillDiscovery = () => {
+    if (activeSessionId) {
+      setDismissedDiscoverySessions((prev) => ({ ...prev, [activeSessionId]: true }));
+    }
+    setDiscoveryCooldownActive(true);
+    try {
+      localStorage.setItem(
+        SKILL_DISCOVERY_COOLDOWN_KEY,
+        String(Date.now() + SKILL_DISCOVERY_COOLDOWN_MS),
+      );
+    } catch {
+      // localStorage unavailable
+    }
+  };
 
   const worktree = Boolean(newSessionOptions.worktree);
   const isStreaming = session?.status === "running" || session?.status === "waiting_approval";
@@ -611,8 +663,8 @@ export function Composer() {
                 />
               </div>
               <span className="font-mono text-ink2">
-                {sessionContext.usagePct}% ({Math.round(sessionContext.estimatedTokens / 1000)}k/
-                {Math.round(sessionContext.contextBudget / 1000)}k)
+                {sessionContext.usagePct}% ({formatCompactTokens(sessionContext.estimatedTokens)}/
+                {formatCompactTokens(sessionContext.contextBudget)})
               </span>
               <button
                 type="button"
@@ -678,8 +730,13 @@ export function Composer() {
       )}
 
       {!isMockMode &&
+        Boolean(activeSessionId) &&
+        !isStreaming &&
+        !discoveryCooldownActive &&
+        !dismissedDiscoverySessions[activeSessionId] &&
         !sessionSkillState?.activeSelection?.skillName &&
-        sessionSkillState?.activeSelection?.suggestDiscovery && (
+        sessionSkillState?.activeSelection?.suggestDiscovery &&
+        isSpecializedWorkflowQuery(sessionSkillState.activeSelection.taskQuery ?? "") && (
           <div
             role="status"
             className="flex flex-wrap items-center gap-2 rounded-[12px] border border-line2 bg-well px-3 py-1.5 text-[11px]"
@@ -692,12 +749,22 @@ export function Composer() {
               type="button"
               onClick={() => {
                 const q = sessionSkillState.activeSelection?.taskQuery || "";
+                dismissSkillDiscovery();
                 openSettingsRail("skills");
                 if (q) void discoverGitHubSkills(q);
               }}
               className="rounded-md border border-primary-border bg-primary-subtle px-2 py-0.5 text-[10.5px] font-medium text-primary hover:bg-primary hover:text-on-primary"
             >
               Cari Skill di GitHub
+            </button>
+            <button
+              type="button"
+              onClick={dismissSkillDiscovery}
+              title="Tutup saran (jangan tampilkan lagi 24 jam)"
+              aria-label="Tutup saran cari skill"
+              className="grid h-5 w-5 shrink-0 place-items-center rounded text-ink3 transition-colors hover:bg-hov hover:text-ink"
+            >
+              <X size={12} strokeWidth={1.6} />
             </button>
           </div>
         )}

@@ -245,26 +245,33 @@ button:disabled {
   }
 }
 
-/* Smooth side panel collapse/expand & slide animations */
+/* Smooth side panel glide open/close animations (matched to 360ms quart-out curve) */
 .panel-shell {
   transition:
-    width 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 200ms ease-out;
+    width 360ms cubic-bezier(0.25, 1, 0.5, 1),
+    border-color 280ms cubic-bezier(0.25, 1, 0.5, 1);
   will-change: width;
+  contain: layout style;
 }
 .panel-shell-dragging {
   transition: none !important;
 }
 .panel-content {
-  transition:
-    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform, opacity;
+  will-change: opacity;
+}
+.panel-content-open {
+  opacity: 1;
+  transition: opacity 180ms ease-out;
+}
+.panel-content-closed {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease-out;
 }
 .panel-drawer {
   transition:
-    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform 360ms cubic-bezier(0.25, 1, 0.5, 1),
+    opacity 220ms ease-out;
   will-change: transform, opacity;
 }
 

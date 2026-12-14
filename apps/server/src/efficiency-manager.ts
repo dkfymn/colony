@@ -37,6 +37,15 @@ export function inferProviderFromModel(modelId: string): string {
 
 export function inferDefaultContextWindow(modelId: string): number {
   const lower = modelId.toLowerCase();
+  // Hormati suffix kapasitas eksplisit pada nama model/combo (mis. top-models[1m], claude-opus-4-6[1m], model[200k])
+  const explicitMatch = /\[(\d+(?:\.\d+)?)(m|k)\]/i.exec(lower);
+  if (explicitMatch) {
+    const amount = Number.parseFloat(explicitMatch[1]!);
+    const unit = explicitMatch[2]!.toLowerCase();
+    if (Number.isFinite(amount) && amount > 0) {
+      return Math.round(amount * (unit === "m" ? 1_000_000 : 1_000));
+    }
+  }
   if (lower.includes("gemini")) return 256_000;
   if (lower.includes("claude")) return 200_000;
   if (lower.includes("gpt-4o") || lower.includes("gpt-4.1") || lower.includes("o3") || lower.includes("o4")) {
@@ -402,7 +411,14 @@ export class ModelRouter {
 
   private getOrCreateProfile(data: PersistedRoutingFile, modelId: string): ModelProfile {
     const existing = data.profiles[modelId];
-    if (existing) return existing;
+    if (existing) {
+      // Auto-heal stale 64k fallback from older versions when modelId explicitly declares [1m]/[200k]/etc.
+      if (existing.contextWindow === 64_000 && /\[(\d+(?:\.\d+)?)(m|k)\]/i.test(modelId)) {
+        const inferred = inferDefaultContextWindow(modelId);
+        if (inferred !== 64_000) existing.contextWindow = inferred;
+      }
+      return existing;
+    }
     const created: ModelProfile = {
       modelId,
       provider: inferProviderFromModel(modelId),

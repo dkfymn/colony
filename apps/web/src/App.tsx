@@ -6,7 +6,6 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Moon,
-  PanelLeft,
   PanelRight,
   Plus,
   RefreshCw,
@@ -19,7 +18,7 @@ import {
 } from "lucide-react";
 import { Composer } from "./components/Composer";
 import { Inspector } from "./components/Inspector";
-import { SessionTabBar } from "./components/SessionTabBar";
+import { PanelLeftIcon, PanelRightIcon } from "./components/PanelToggleIcons";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SwarmBoard } from "./components/SwarmBoard";
@@ -426,8 +425,15 @@ export default function App() {
     : inspectorWidth;
 
   useEffect(() => {
-    if (inspectorOpen) setInspectorMounted(true);
-  }, [inspectorOpen]);
+    if (inspectorOpen) {
+      setInspectorMounted(true);
+      return;
+    }
+    if (inspectorMounted) return;
+    // Pre-mount after initial paint so the first Side Panel open glides at 60fps without mount hitch
+    const timer = window.setTimeout(() => setInspectorMounted(true), 250);
+    return () => window.clearTimeout(timer);
+  }, [inspectorOpen, inspectorMounted]);
 
   const startResize = useCallback(
     (panel: "left" | "right", clientX: number) => {
@@ -580,7 +586,19 @@ export default function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas font-sans text-ink">
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
+        {/* Stationary top-right Side Panel toggle: stays locked in place while the Side Panel glides open/closed */}
+        <button
+          type="button"
+          onClick={() => setInspectorOpen(!inspectorOpen)}
+          title={showInspector ? "Close side panel (Ctrl+Shift+B)" : t.topbar.toggleSidePanel}
+          aria-label={showInspector ? "Close side panel" : t.topbar.toggleSidePanel}
+          aria-pressed={inspectorOpen}
+          data-stationary-sidepanel-toggle="true"
+          className="absolute right-2.5 top-2 z-30 grid h-7 w-7 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+        >
+          <PanelRightIcon size={18} filled={showInspector} />
+        </button>
         {/* Left Sidebar: smoothly animated + resizable on desktop, slide-over on <1024px */}
         {isMobile ? (
           <>
@@ -603,15 +621,15 @@ export default function App() {
           </>
         ) : (
           <div
-            className={`relative h-full shrink-0 overflow-hidden border-r ${
+            className={`relative h-full shrink-0 overflow-hidden border-r bg-side ${
               showSidebar ? "border-line" : "border-transparent"
             } ${resizingPanel === "left" ? "panel-shell-dragging" : "panel-shell"}`}
             style={{ width: showSidebar ? sidebarWidth : 0 }}
             aria-hidden={!showSidebar}
           >
             <div
-              className={`panel-content h-full ${
-                showSidebar ? "translate-x-0 opacity-100" : "-translate-x-4 opacity-0 pointer-events-none"
+              className={`panel-content absolute inset-y-0 right-0 ${
+                showSidebar ? "panel-content-open" : "panel-content-closed"
               }`}
               style={{ width: sidebarWidth }}
             >
@@ -647,10 +665,10 @@ export default function App() {
         <main className="relative flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
           {/* Floating top-left Colony + sidebar toggle when Left Sidebar is closed */}
           <div
-            className={`absolute left-3 top-2.5 z-20 flex items-center gap-2 transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`absolute left-3 top-2.5 z-20 flex items-center gap-[7px] transition-opacity ${
               showSidebar
-                ? "pointer-events-none -translate-x-2 opacity-0"
-                : "translate-x-0 opacity-100"
+                ? "pointer-events-none opacity-0 duration-150"
+                : "opacity-100 delay-150 duration-200"
             }`}
             aria-hidden={showSidebar}
           >
@@ -662,30 +680,13 @@ export default function App() {
               aria-label={t.topbar.toggleSidebar}
               className="grid h-8 w-8 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
             >
-              <PanelLeft size={19} strokeWidth={1.6} />
+              <PanelLeftIcon size={19} filled={false} />
             </button>
-            <span className="font-display text-[22px] font-normal leading-none tracking-[-0.01em] text-ink">
+            <span className="font-display text-[24px] font-normal leading-none tracking-[-0.01em] text-ink">
               Colony
             </span>
           </div>
 
-          {/* Floating top-right Side Panel toggle (hidden smoothly while Side Panel is open) */}
-          <button
-            type="button"
-            tabIndex={showInspector ? -1 : 0}
-            aria-hidden={showInspector}
-            onClick={() => setInspectorOpen(!inspectorOpen)}
-            title={t.topbar.toggleSidePanel}
-            aria-label={t.topbar.toggleSidePanel}
-            aria-pressed={inspectorOpen}
-            className={`absolute right-3 top-2.5 z-20 grid h-8 w-8 place-items-center rounded-lg text-ink2 transition-[opacity,transform,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-hov hover:text-ink ${
-              showInspector ? "pointer-events-none translate-x-2 opacity-0" : "translate-x-0 opacity-100"
-            }`}
-          >
-            <PanelRight size={18} strokeWidth={1.6} />
-          </button>
-
-          <SessionTabBar />
           {swarmBoardOpen ? (
             <SwarmBoard />
           ) : timelineLength === 0 ? (
@@ -726,7 +727,7 @@ export default function App() {
           )
         ) : (
           <div
-            className={`relative h-full shrink-0 overflow-hidden border-l ${
+            className={`relative h-full shrink-0 overflow-hidden border-l bg-well ${
               showInspector ? "border-line" : "border-transparent"
             } ${resizingPanel === "right" ? "panel-shell-dragging" : "panel-shell"}`}
             style={{ width: showInspector ? effectiveInspectorWidth : 0 }}
@@ -757,13 +758,14 @@ export default function App() {
               />
             )}
             <div
-              className={`panel-content h-full ${
-                showInspector ? "translate-x-0 opacity-100" : "translate-x-4 opacity-0 pointer-events-none"
+              className={`panel-content absolute inset-y-0 left-0 ${
+                showInspector ? "panel-content-open" : "panel-content-closed"
               }`}
               style={{ width: effectiveInspectorWidth }}
             >
               {inspectorMounted && (
                 <Inspector
+                  hideCloseButton
                   maximized={inspectorMaximized}
                   onToggleMaximize={() => setInspectorMaximized((v) => !v)}
                 />

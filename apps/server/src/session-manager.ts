@@ -879,7 +879,9 @@ export class SessionManager {
 
   async getSessionContextState(sessionId: string): Promise<SessionContextState> {
     const record = this.getRecord(sessionId);
-    const contextBudget = await this.modelRouter.getEffectiveContextBudget(record.activeModel);
+    const contextBudget = await this.modelRouter.getEffectiveContextBudget(
+      record.activeModel ?? record.model,
+    );
     const usagePct = Math.min(100, Math.round((record.estimatedContextTokens / contextBudget) * 100));
     return {
       sessionId: record.sessionId,

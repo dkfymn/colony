@@ -18,6 +18,7 @@ import {
   Copy,
   GitFork,
   History,
+  Loader2,
   Paperclip,
   Play,
   RefreshCw,
@@ -26,12 +27,12 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useStore, type TextItem, type ThinkingItem, type TimelineItem } from "../store/useStore";
+import { useStore, type TextItem, type ThinkingItem, type TimelineItem, type ToolItem } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type { RewindMode } from "../lib/transport/types";
 import { PermissionCard } from "./PermissionCard";
 import { BrandMark } from "./BrandMark";
-import { ToolCard } from "./ToolCard";
+import { ToolProcessGroup } from "./ToolCard";
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -68,12 +69,12 @@ function PreBlock({ children }: { children?: ReactNode }) {
   const lang = langMatch?.[1] ?? "code";
   const text = first ? extractText(first.props.children) : "";
   return (
-    <div className="my-3 overflow-hidden rounded-lg border border-line bg-well">
-      <div className="flex h-8 items-center justify-between border-b border-line bg-surface px-3">
-        <span className="font-mono text-[11px] uppercase tracking-wide text-ink3">{lang}</span>
+    <div className="my-3 overflow-hidden rounded-[10px] border border-line bg-well">
+      <div className="flex items-center justify-between border-b border-line bg-side px-3 py-[7px]">
+        <span className="font-mono text-[11.5px] leading-[15px] text-ink3">{lang}</span>
         <CopyCodeButton text={text} />
       </div>
-      <pre className="overflow-x-auto px-3.5 py-3 font-mono text-[13px] leading-[1.55] text-ink">{children}</pre>
+      <pre className="overflow-x-auto px-3.5 py-3 font-mono text-[13px] leading-[20px] text-ink">{children}</pre>
     </div>
   );
 }
@@ -102,27 +103,106 @@ function Markdown({ text }: { text: string }) {
   );
 }
 
+function formatThoughtDuration(ms: number): string {
+  const secs = Math.max(0.1, ms / 1000);
+  return `${secs.toFixed(1)}s`;
+}
+
 function ThinkingBlock({ item, density }: { item: ThinkingItem; density: string }) {
   const [open, setOpen] = useState(density === "verbose");
+  const fallbackStartRef = useRef<number>(item.startedAt ?? Date.now());
+  const [liveMs, setLiveMs] = useState<number>(() =>
+    item.done ? (item.durationMs ?? 0) : Math.max(0, Date.now() - (item.startedAt ?? fallbackStartRef.current)),
+  );
+
+  useEffect(() => {
+    if (item.done) {
+      if (item.durationMs !== undefined && item.durationMs > 0) {
+        setLiveMs(item.durationMs);
+      }
+      return;
+    }
+    const origin = item.startedAt ?? fallbackStartRef.current;
+    const tick = () => setLiveMs(Math.max(0, Date.now() - origin));
+    tick();
+    const timer = window.setInterval(tick, 100);
+    return () => window.clearInterval(timer);
+  }, [item.done, item.durationMs, item.startedAt]);
+
+  const effectiveDoneMs =
+    item.durationMs !== undefined && item.durationMs >= 100
+      ? item.durationMs
+      : liveMs >= 100
+        ? liveMs
+        : undefined;
+
   const label = item.done
-    ? `Thought for ${((item.durationMs ?? 0) / 1000).toFixed(1)}s`
-    : "Thinking…";
+    ? effectiveDoneMs !== undefined
+      ? `Thought for ${formatThoughtDuration(effectiveDoneMs)}`
+      : "Thought"
+    : liveMs >= 100
+      ? `Thinking… ${formatThoughtDuration(liveMs)}`
+      : "Thinking…";
+
+  const hasBody = item.text.trim().length > 0;
+
   return (
     <div>
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        className="flex h-7 items-center gap-1.5 text-[12px] text-ink3 transition-colors hover:text-ink2"
+        onClick={() => hasBody && setOpen((v) => !v)}
+        aria-expanded={hasBody ? open : undefined}
+        className={`flex items-center gap-1.5 py-0.5 text-[13.5px] leading-[20px] text-ink3 transition-colors ${
+          hasBody ? "hover:text-ink2" : "cursor-default"
+        }`}
       >
-        <ChevronRight size={13} strokeWidth={1.5} className={`transition-transform ${open ? "rotate-90" : ""}`} />
-        {label}
+        {!item.done && <Loader2 size={13} strokeWidth={1.7} className="shrink-0 animate-spin text-ink3" />}
+        <span>{label}</span>
+        {hasBody && (
+          <ChevronRight
+            size={14}
+            strokeWidth={1.6}
+            className={`shrink-0 text-ink3/75 transition-transform duration-150 ${open ? "rotate-90" : ""}`}
+          />
+        )}
       </button>
-      {open && (
-        <div className="ml-1 max-h-60 overflow-y-auto border-l-2 border-line2 pb-1 pl-3 text-[13px] leading-relaxed text-ink2">
+      {open && hasBody && (
+        <div className="ml-1 mt-1.5 max-h-60 overflow-y-auto border-l-2 border-line2 pb-1 pl-3 text-[13px] leading-relaxed text-ink2">
           <p className="whitespace-pre-wrap">{item.text}</p>
         </div>
       )}
+    </div>
+  );
+}
+
+function PendingThinkingIndicator({ modelLabel }: { modelLabel: string }) {
+  const startedAtRef = useRef<number>(Date.now());
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    startedAtRef.current = Date.now();
+    setElapsedMs(0);
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - startedAtRef.current));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <div className="flex flex-col gap-2.5" role="status" aria-live="polite">
+      <div className="flex items-center gap-2">
+        <BrandMark size={20} className="shrink-0" />
+        <span className="text-[13.5px] font-semibold leading-[18px] text-ink">Colony</span>
+        <span className="max-w-[280px] truncate rounded-[6px] border border-line bg-surface px-[7px] py-[2px] font-mono text-[11px] leading-[16px] text-ink3">
+          {modelLabel}
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5 py-0.5 text-[13.5px] leading-[20px] text-ink3">
+        <Loader2 size={13} strokeWidth={1.7} className="shrink-0 animate-spin text-ink3" />
+        <span>
+          {elapsedMs >= 100 ? `Thinking… ${formatThoughtDuration(elapsedMs)}` : "Thinking…"}
+        </span>
+      </div>
     </div>
   );
 }
@@ -146,12 +226,35 @@ function fmtTokens(n: number): string {
  */
 const EMPTY_TIMELINE: TimelineItem[] = [];
 
+type GroupedTimelineEntry =
+  | { kind: "item"; item: TimelineItem; firstIndex: number }
+  | { kind: "tool_group"; id: string; tools: ToolItem[]; firstIndex: number };
+
+function groupTimelineItems(items: TimelineItem[]): GroupedTimelineEntry[] {
+  const out: GroupedTimelineEntry[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (item.kind === "tool") {
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "tool_group") {
+        prev.tools.push(item);
+      } else {
+        out.push({ kind: "tool_group", id: item.id, tools: [item], firstIndex: i });
+      }
+    } else {
+      out.push({ kind: "item", item, firstIndex: i });
+    }
+  }
+  return out;
+}
+
 export function Timeline() {
   const activeSessionId = useStore((s) => s.activeSessionId);
   const activeSession = useStore((s) => s.sessions.find((x) => x.sessionId === s.activeSessionId));
   const preferredModel = useStore((s) => s.newSessionOptions.model);
   const items = useStore((s) => s.timelines[s.activeSessionId] ?? EMPTY_TIMELINE);
   const density = useStore((s) => s.density);
+  const locale = useStore((s) => s.locale);
   const sendMessage = useStore((s) => s.sendMessage);
   const newSession = useStore((s) => s.newSession);
   const setDraft = useStore((s) => s.setDraft);
@@ -216,7 +319,7 @@ export function Timeline() {
 
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-5 px-6 py-5">
+      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-5 px-6 pb-5 pt-12 lg:pt-7">
         {lastRestoreNotice && (
           <div
             role="status"
@@ -276,14 +379,16 @@ export function Timeline() {
             </div>
           </div>
         )}
-        {items.map((item, i) => {
+        {groupTimelineItems(items).map((entry) => {
+          const i = entry.firstIndex;
           const prev = items[i - 1];
-          const isAssistant = item.kind !== "user";
+          const isAssistant = entry.kind === "tool_group" || entry.item.kind !== "user";
           const showHeader =
             isAssistant &&
             (i === 0 || prev === undefined || prev.kind === "user" || prev.kind === "result" || prev.kind === "error");
+          const item = entry.kind === "item" ? entry.item : null;
           const userTurnIndex =
-            item.kind === "user"
+            item?.kind === "user"
               ? items.slice(0, i).filter((x) => x.kind === "user").length
               : -1;
           let turnModelLabel = modelLabel;
@@ -299,13 +404,13 @@ export function Timeline() {
           }
 
           return (
-            <div key={item.id} className="flex flex-col gap-3">
+            <div key={entry.kind === "tool_group" ? `tg-${entry.id}` : entry.item.id} className="flex flex-col gap-3">
               {showHeader && (
                 <div className="flex items-center gap-2">
-                  <BrandMark size={18} className="shrink-0" />
-                  <span className="text-[13px] font-semibold text-ink">Claude</span>
+                  <BrandMark size={20} className="shrink-0" />
+                  <span className="text-[13.5px] font-semibold leading-[18px] text-ink">Colony</span>
                   <span
-                    className="max-w-[280px] truncate rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink2"
+                    className="max-w-[280px] truncate rounded-[6px] border border-line bg-surface px-[7px] py-[2px] font-mono text-[11px] leading-[16px] text-ink3"
                     title={`Model yang menjawab turn ini: ${turnModelLabel}`}
                   >
                     {turnModelLabel}
@@ -313,9 +418,18 @@ export function Timeline() {
                 </div>
               )}
 
-              {item.kind === "user" && (
-                <div className="group relative w-fit max-w-[85%]">
-                  <div className="rounded-xl border border-line bg-surface px-4 py-3">
+              {entry.kind === "tool_group" && (
+                <ToolProcessGroup
+                  key={`tg-${entry.id}-${density}`}
+                  tools={entry.tools}
+                  density={density}
+                  locale={locale}
+                />
+              )}
+
+              {item?.kind === "user" && (
+                <div className="group relative ml-auto flex max-w-[78%] flex-col items-end">
+                  <div className="w-fit max-w-full rounded-[14px] bg-elev px-4 py-2.5">
                     {item.attachments && item.attachments.length > 0 && (
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {item.attachments.map((name) => (
@@ -341,10 +455,10 @@ export function Timeline() {
                         ))}
                       </div>
                     )}
-                    <p className="whitespace-pre-wrap text-[14px] leading-[1.6] text-ink">{item.text}</p>
+                    <p className="whitespace-pre-wrap text-left text-[15px] leading-[24px] text-ink">{item.text}</p>
                   </div>
                   {isRealBackend && (
-                    <div className="mt-1 flex justify-start gap-2 opacity-0 transition-opacity group-hover:opacity-100">
+                    <div className="mt-1 flex justify-end gap-2 opacity-0 transition-opacity group-hover:opacity-100">
                       <button
                         type="button"
                         onClick={() => void navigator.clipboard?.writeText(item.text)}
@@ -366,7 +480,7 @@ export function Timeline() {
                     </div>
                   )}
                   {rewindMenuId === item.id && (
-                    <div className="absolute left-0 z-20 mt-1 w-[220px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
+                    <div className="absolute right-0 top-full z-20 mt-1 w-[220px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
                       <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-ink3">
                         Rewind ke sebelum pesan #{userTurnIndex + 1}
                       </div>
@@ -399,15 +513,12 @@ export function Timeline() {
                 </div>
               )}
 
-              {item.kind === "thinking" && (
+              {item?.kind === "thinking" && (
                 <ThinkingBlock key={`${item.id}-${density}`} item={item} density={density} />
               )}
-              {item.kind === "text" && <TextBlock item={item} />}
-              {item.kind === "tool" && (
-                <ToolCard key={`${item.id}-${density}`} item={item} density={density} />
-              )}
-              {item.kind === "permission" && <PermissionCard item={item} />}
-              {item.kind === "error" && (
+              {item?.kind === "text" && <TextBlock item={item} />}
+              {item?.kind === "permission" && <PermissionCard item={item} />}
+              {item?.kind === "error" && (
                 <div className="flex items-start gap-2 rounded-lg border border-danger bg-danger-bg px-3 py-2.5 text-[12px] leading-relaxed text-danger">
                   <AlertCircle size={14} strokeWidth={1.5} className="mt-0.5 shrink-0" />
                   <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.message}</span>
@@ -439,7 +550,7 @@ export function Timeline() {
                   </button>
                 </div>
               )}
-              {item.kind === "result" && item.permissionDenials.length > 0 && (
+              {item?.kind === "result" && item.permissionDenials.length > 0 && (
                 <div
                   className="rounded-[10px] border border-warning bg-warning-bg px-3 py-2.5"
                   role="status"
@@ -469,7 +580,7 @@ export function Timeline() {
                   </ul>
                 </div>
               )}
-              {item.kind === "result" && (
+              {item?.kind === "result" && (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-[11px] text-ink3">
                   <span className="inline-flex items-center gap-1.5">
                     {item.permissionDenials.length > 0 ? (
@@ -561,6 +672,10 @@ export function Timeline() {
             </div>
           );
         })}
+
+        {isRunning && items[items.length - 1]?.kind === "user" && (
+          <PendingThinkingIndicator modelLabel={modelLabel} />
+        )}
 
         {showPlanApprove && (
           <div className="rounded-xl border border-primary-border bg-primary-subtle/50 px-4 py-3 text-[12px]">
