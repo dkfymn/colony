@@ -117,6 +117,7 @@ import {
   usageLimitsSchema,
   usageSummarySchema,
   verifyRunResultSchema,
+  welcomeGreetingResultSchema,
   workspaceFolderSchema,
   type SessionEventEnvelope,
   type TerminalEvent,
@@ -206,6 +207,13 @@ export function createApp(deps: AppDeps): Hono {
   app.get("/v1/router/status", async (c) => {
     const status = await router.getRouterStatus();
     return c.json(routerStatusSchema.parse(status));
+  });
+
+  app.get("/v1/router/greeting", async (c) => {
+    const localeParam = c.req.query("locale");
+    const locale = localeParam === "id" ? "id" : "en";
+    const result = await router.generateGreeting({ locale });
+    return c.json(welcomeGreetingResultSchema.parse(result));
   });
 
   app.get("/v1/models", async (c) => {

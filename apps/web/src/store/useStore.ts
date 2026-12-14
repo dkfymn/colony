@@ -469,6 +469,12 @@ interface StoreState {
   routerLoading: boolean;
   /** Pesan generik tanpa detail token; null bila tidak ada masalah. */
   routerError: string | null;
+  welcomeGreeting: {
+    status: "idle" | "loading" | "ready" | "error";
+    text: string | null;
+    model?: string;
+    error?: string;
+  };
   newSessionOptions: NewSessionOptions;
 
   /* Data workspace nyata (workspaces, git diff, files, claude config). */
@@ -663,6 +669,7 @@ interface StoreState {
   runSubagent(role: SubagentRole, prompt: string): Promise<void>;
   clearSubagentResults(): void;
   refreshRouterStatus(): Promise<RouterStatus | null>;
+  refreshWelcomeGreeting(): Promise<void>;
   refreshModels(refresh?: boolean): Promise<void>;
   saveAliases(input: UpdateRouterAliasesInput): Promise<boolean>;
   /** Mulai polling status router; kembalikan cleanup. No-op di mode mock. */
@@ -836,6 +843,9 @@ export const useStore = create<StoreState>()((set, get) => ({
   routerModels: null,
   routerLoading: false,
   routerError: null,
+  welcomeGreeting: IS_MOCK_BOOT
+    ? { status: "error", text: null, error: "9Router Offline (mock mode)" }
+    : { status: "loading", text: null },
   newSessionOptions: { ...DEFAULT_NEW_SESSION },
 
   workspaces: [],
@@ -1759,6 +1769,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const mode = resolveBackendMode();
     if (mode !== "mock") {
       get().startRouterPolling();
+      void get().refreshWelcomeGreeting();
       void get().refreshModels();
       void get().refreshUsageSummary();
       void get().refreshRoutingState();
@@ -2491,7 +2502,19 @@ export const useStore = create<StoreState>()((set, get) => ({
     try {
       const status = await client.getRouterStatus();
       routerFailureStreak = 0;
+      const prevGreeting = get().welcomeGreeting;
       set({ routerStatus: status, routerError: null, routerLoading: false });
+      if (status.online && (prevGreeting.status === "error" || prevGreeting.status === "idle")) {
+        void get().refreshWelcomeGreeting();
+      } else if (!status.online && prevGreeting.status !== "loading") {
+        set({
+          welcomeGreeting: {
+            status: "error",
+            text: null,
+            error: status.error ?? "9Router tidak dapat dijangkau",
+          },
+        });
+      }
       return status;
     } catch {
       routerFailureStreak += 1;
@@ -2501,8 +2524,62 @@ export const useStore = create<StoreState>()((set, get) => ({
         routerStatus: next,
         routerError: ROUTER_ERROR_MESSAGE,
         routerLoading: false,
+        welcomeGreeting: {
+          status: "error",
+          text: null,
+          error: next?.error ?? ROUTER_ERROR_MESSAGE,
+        },
       });
       return next;
+    }
+  },
+
+  async refreshWelcomeGreeting() {
+    if (typeof client.getWelcomeGreeting !== "function") {
+      set({
+        welcomeGreeting: {
+          status: "error",
+          text: null,
+          error: "9Router greeting endpoint unavailable",
+        },
+      });
+      return;
+    }
+    const locale = get().locale;
+    set((s) => ({
+      welcomeGreeting: {
+        status: "loading",
+        text: s.welcomeGreeting.text,
+      },
+    }));
+    try {
+      const res = await client.getWelcomeGreeting(locale);
+      if (res.ok && res.greeting && res.greeting.trim()) {
+        set({
+          welcomeGreeting: {
+            status: "ready",
+            text: res.greeting.trim(),
+            ...(res.model !== undefined ? { model: res.model } : {}),
+          },
+        });
+      } else {
+        set({
+          welcomeGreeting: {
+            status: "error",
+            text: null,
+            ...(res.model !== undefined ? { model: res.model } : {}),
+            error: res.error ?? "9Router tidak dapat menghasilkan greeting",
+          },
+        });
+      }
+    } catch {
+      set({
+        welcomeGreeting: {
+          status: "error",
+          text: null,
+          error: "9Router tidak dapat dijangkau",
+        },
+      });
     }
   },
 
@@ -3108,6 +3185,9 @@ export const useStore = create<StoreState>()((set, get) => ({
     } catch {
       // abaikan
     }
+    if (resolveBackendMode() !== "mock") {
+      void get().refreshWelcomeGreeting();
+    }
   },
 
   setComposerSwarmMode(enabled) {
@@ -3369,7 +3449,7 @@ function applyEvent(event: UiEvent): void {
   // Side effects non-blocking: Notifikasi Desktop, Live Preview Auto-Reload, & Refresh Logs
   const stateNow = useStore.getState();
   const sessTitle =
-    stateNow.sessions.find((s) => s.sessionId === event.sessionId)?.title ?? "Claude Code";
+    stateNow.sessions.find((s) => s.sessionId === event.sessionId)?.title ?? "Colony";
 
   if (event.type === "tool_result" && !event.isError) {
     const edited = (stateNow.timelines[event.sessionId] ?? []).some(

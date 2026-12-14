@@ -169,6 +169,7 @@ export type {
   UserHook,
   VerifyCheckResult,
   VerifyRunResult,
+  WelcomeGreetingResult,
   WorkspaceFolder,
 } from "@claude-gui/shared";
 

@@ -11,7 +11,7 @@ export function TopBar() {
 
   return (
     <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-side px-3">
-      {/* Left: sidebar toggle + Claude Code */}
+      {/* Left: sidebar toggle + Colony (display serif matching Welcome headline) */}
       <button
         type="button"
         onClick={toggleSidebar}
@@ -22,7 +22,9 @@ export function TopBar() {
         <PanelLeft size={16} strokeWidth={1.5} />
       </button>
 
-      <span className="shrink-0 text-[13px] font-semibold text-ink">Claude Code</span>
+      <span className="shrink-0 font-display text-[18px] font-normal leading-none tracking-[-0.01em] text-ink">
+        Colony
+      </span>
 
       {/* Calm center spacer */}
       <div className="flex-1" />

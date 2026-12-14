@@ -568,6 +568,8 @@ export function Composer() {
 
   const popoverClass =
     "absolute bottom-full left-0 z-30 mb-2 w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
+  const rightPopoverClass =
+    "absolute bottom-full right-0 z-30 mb-2 w-[280px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
   const optionClass =
     "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -1021,7 +1023,7 @@ export function Composer() {
             }
           }}
           placeholder={t.composer.placeholder}
-          aria-label="Message Claude Code"
+          aria-label="Message Colony"
           className="max-h-[200px] min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[24px] text-ink outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none placeholder:text-ink3"
         />
 
@@ -1280,41 +1282,57 @@ export function Composer() {
         </div>
         </div>
 
-        {/* Below container (left): Effort + Permission (Ask) */}
-        <div className="relative z-20 mt-1.5 flex flex-wrap items-center gap-1 pl-1">
-          {/* Effort */}
-          <div className="relative">
-            <Pill
-              icon={<Gauge size={13} strokeWidth={1.5} />}
-              label={effortLabel}
-              title={`${t.composer.effort}${sourceTitle}`}
-              tone="neutral"
-              expanded={openMenu === "effort"}
-              onClick={() => toggleMenu("effort")}
-            />
-            {openMenu === "effort" && (
-              <div className={popoverClass} role="dialog" aria-label="Pilih effort reasoning" style={{ width: 200 }}>
-                <div role="listbox" aria-label="Effort reasoning">
-                  {EFFORT_OPTIONS.map((o) => (
-                    <button
-                      key={o.value}
-                      type="button"
-                      role="option"
-                      aria-selected={newSessionOptions.effort === o.value}
-                      onClick={() => choose({ effort: o.value })}
-                      className={optionClass}
-                    >
-                      <span className="flex-1">{o.label}</span>
-                      <span className="font-mono text-[10px] text-ink3">{o.value}</span>
-                    </button>
-                  ))}
+        {/* Below container: Effort (+ active worktree badge) on left, Permission (Ask) on right */}
+        <div className="relative z-20 mt-1.5 flex items-center justify-between gap-2 px-1">
+          <div className="flex flex-wrap items-center gap-1">
+            {/* Effort */}
+            <div className="relative">
+              <Pill
+                icon={<Gauge size={13} strokeWidth={1.5} />}
+                label={effortLabel}
+                title={`${t.composer.effort}${sourceTitle}`}
+                tone="neutral"
+                expanded={openMenu === "effort"}
+                onClick={() => toggleMenu("effort")}
+              />
+              {openMenu === "effort" && (
+                <div className={popoverClass} role="dialog" aria-label="Pilih effort reasoning" style={{ width: 200 }}>
+                  <div role="listbox" aria-label="Effort reasoning">
+                    {EFFORT_OPTIONS.map((o) => (
+                      <button
+                        key={o.value}
+                        type="button"
+                        role="option"
+                        aria-selected={newSessionOptions.effort === o.value}
+                        onClick={() => choose({ effort: o.value })}
+                        className={optionClass}
+                      >
+                        <span className="flex-1">{o.label}</span>
+                        <span className="font-mono text-[10px] text-ink3">{o.value}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
+            </div>
+
+            {/* Subtle badge shown ONLY when user toggled /worktree on */}
+            {worktree && (
+              <button
+                type="button"
+                onClick={() => setNewSessionOptions({ worktree: false })}
+                title="Worktree mode enabled via /worktree — click to disable"
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 font-mono text-[11px] text-ink2 transition-colors hover:text-ink"
+              >
+                <GitBranch size={11} strokeWidth={1.5} />
+                <span>worktree</span>
+                <X size={10} strokeWidth={1.6} />
+              </button>
             )}
           </div>
 
-          {/* Permission / Mode (Ask / Plan / Auto-accept / Swarm / Bypass) */}
-          <div className="relative">
+          {/* Permission / Mode (Ask / Plan / Auto-accept / Swarm / Bypass) — right aligned */}
+          <div className="relative shrink-0">
             <Pill
               icon={
                 composerSwarmMode ? (
@@ -1330,7 +1348,7 @@ export function Composer() {
               onClick={() => toggleMenu("permission")}
             />
             {openMenu === "permission" && (
-              <div className={popoverClass} role="dialog" aria-label={t.composer.mode} style={{ width: 280 }}>
+              <div className={rightPopoverClass} role="dialog" aria-label={t.composer.mode}>
                 <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
                   {PERMISSION_OPTIONS.map((o) => {
                     const selected = effectivePermissionValue === o.value;
@@ -1404,20 +1422,6 @@ export function Composer() {
               </div>
             )}
           </div>
-
-          {/* Subtle badge shown ONLY when user toggled /worktree on */}
-          {worktree && (
-            <button
-              type="button"
-              onClick={() => setNewSessionOptions({ worktree: false })}
-              title="Worktree mode enabled via /worktree — click to disable"
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 font-mono text-[11px] text-ink2 transition-colors hover:text-ink"
-            >
-              <GitBranch size={11} strokeWidth={1.5} />
-              <span>worktree</span>
-              <X size={10} strokeWidth={1.6} />
-            </button>
-          )}
         </div>
       </div>
 

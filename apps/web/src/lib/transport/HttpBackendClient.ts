@@ -72,6 +72,7 @@ import {
   updateRouterAliasesResultSchema,
   usageSummarySchema,
   verifyRunResultSchema,
+  welcomeGreetingResultSchema,
   workspaceFolderSchema,
   type ActivateQuarantinedSkillInput,
   type ActiveSkillSelection,
@@ -159,6 +160,7 @@ import {
   type UsageLimits,
   type UsageSummary,
   type VerifyRunResult,
+  type WelcomeGreetingResult,
   type TerminalEvent,
   type Unsubscribe,
   type UpdateRouterAliasesInput,
@@ -426,6 +428,13 @@ export class HttpBackendClient implements BackendClient {
   async getRouterStatus(): Promise<RouterStatus> {
     return this.requestJson("/v1/router/status", { method: "GET" }, (value) =>
       routerStatusSchema.parse(value),
+    );
+  }
+
+  async getWelcomeGreeting(locale: "en" | "id" = "en"): Promise<WelcomeGreetingResult> {
+    const q = encodeURIComponent(locale);
+    return this.requestJson(`/v1/router/greeting?locale=${q}`, { method: "GET" }, (value) =>
+      welcomeGreetingResultSchema.parse(value),
     );
   }
 

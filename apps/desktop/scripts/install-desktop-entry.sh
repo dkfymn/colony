@@ -40,9 +40,9 @@ cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Claude GUI
-GenericName=Claude Code GUI
-Comment=Antarmuka grafis lokal untuk Claude Code CLI (server SDK 9Router)
+Name=Colony
+GenericName=Colony
+Comment=Colony — Local coding agent workspace (9Router)
 Exec="$APPIMAGE_ABS" %U
 Icon=$ICON_NAME
 Terminal=false

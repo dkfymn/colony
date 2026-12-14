@@ -79,7 +79,7 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
   it("Composer selesai mount dan textarea utama ada", () => {
     const { container } = render(<Composer />);
 
-    const textarea = screen.getByLabelText("Message Claude Code");
+    const textarea = screen.getByLabelText("Message Colony");
     expect(textarea).not.toBeNull();
     expect(container.contains(textarea)).toBe(true);
     // Kontrol utama Composer (kirim) ikut ter-render.
@@ -100,10 +100,12 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
 });
 
 describe("clean UI layout verification", () => {
-  it("TopBar hanya menampilkan toggle sidebar + Claude Code di kiri dan toggle Side Panel di kanan", () => {
+  it("TopBar menampilkan Colony dengan font-display di kiri dan toggle Side Panel di kanan", () => {
     render(<TopBar />);
     expect(screen.getByLabelText(/Toggle sidebar/i)).not.toBeNull();
-    expect(screen.getByText("Claude Code")).not.toBeNull();
+    const title = screen.getByText("Colony");
+    expect(title).not.toBeNull();
+    expect(title.className).toContain("font-display");
     expect(screen.getByLabelText(/Toggle side panel/i)).not.toBeNull();
     expect(screen.queryByRole("tab", { name: /Diff/i })).toBeNull();
     expect(screen.queryByLabelText(/More actions/i)).toBeNull();
@@ -124,19 +126,31 @@ describe("clean UI layout verification", () => {
     expect(screen.queryByRole("button", { name: /Start a session/i })).toBeNull();
   });
 
-  it("Welcome tidak menampilkan tombol Open Folder dan memakai logo L2 Swarm Cluster (7 lingkaran)", () => {
+  it("Welcome memakai logo L2, tidak menampilkan Open Folder / starter chips, dan menampilkan status/greeting live 9Router", () => {
     useStore.setState({
       workspaces: [{ name: "claude-GUI", path: "/home/dkaary/Documents/Code/claude-GUI", isGit: true, branch: "main" }],
+      welcomeGreeting: { status: "ready", text: "Ready to craft something sharp?" },
     });
     const { container } = render(<Welcome />);
     expect(screen.queryByText(/Open Folder/i)).toBeNull();
+    expect(screen.queryByText(/Inspect codebase/i)).toBeNull();
+    expect(screen.queryByText(/Fix a failing test/i)).toBeNull();
+    expect(screen.getByText("Ready to craft something sharp?")).not.toBeNull();
     const heroMark = container.querySelector('svg[viewBox="0 0 128 128"]');
     expect(heroMark).not.toBeNull();
     expect(heroMark?.querySelectorAll("circle").length).toBe(7);
     expect(heroMark?.querySelectorAll("line").length).toBe(0);
+
+    cleanup();
+    useStore.setState({
+      welcomeGreeting: { status: "error", text: null, error: "9Router tidak dapat dijangkau" },
+    });
+    render(<Welcome />);
+    expect(screen.getByText("9Router Offline")).not.toBeNull();
+    expect(screen.getByText("9Router tidak dapat dijangkau")).not.toBeNull();
   });
 
-  it("Composer menaruh hanya +, folder, dan model di dalam container serta Effort dan Ask di bawah container", () => {
+  it("Composer menaruh hanya +, folder, dan model di dalam container serta Effort di kiri dan Ask di kanan bawah container", () => {
     const { container } = render(<Composer />);
     const shell = container.querySelector(".composer-shell");
     expect(shell).not.toBeNull();
@@ -144,8 +158,14 @@ describe("clean UI layout verification", () => {
     expect(shell?.textContent).not.toContain("High");
     expect(shell?.textContent).not.toContain("Ask");
     expect(shell?.textContent).not.toContain("Worktree");
-    expect(screen.getByRole("button", { name: "High" })).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Ask" })).not.toBeNull();
+    const highBtn = screen.getByRole("button", { name: "High" });
+    const askBtn = screen.getByRole("button", { name: "Ask" });
+    expect(highBtn).not.toBeNull();
+    expect(askBtn).not.toBeNull();
+    // Ask berada dalam baris justify-between di kanan bawah kontainer
+    const bottomRow = askBtn.closest("div.justify-between");
+    expect(bottomRow).not.toBeNull();
+    expect(bottomRow?.contains(highBtn)).toBe(true);
     expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
   });
 

@@ -51,7 +51,9 @@ export interface LocaleStrings {
     notifications: string;
   };
   welcome: {
-    greeting: string;
+    connectingRouter: string;
+    routerErrorTitle: string;
+    retryGreeting: string;
     subtitle: string;
     moreProjects: string;
     openFolder: string;
@@ -146,7 +148,9 @@ const EN: LocaleStrings = {
     notifications: "Desktop notifications",
   },
   welcome: {
-    greeting: "What are we building today?",
+    connectingRouter: "Connecting to 9Router…",
+    routerErrorTitle: "9Router Offline",
+    retryGreeting: "Retry",
     subtitle: "Pick a project folder and describe your goal.",
     moreProjects: "More…",
     openFolder: "Open Folder…",
@@ -242,7 +246,9 @@ const ID: LocaleStrings = {
     notifications: "Notifikasi desktop",
   },
   welcome: {
-    greeting: "Apa yang kita bangun hari ini?",
+    connectingRouter: "Menghubungkan ke 9Router…",
+    routerErrorTitle: "9Router Offline",
+    retryGreeting: "Coba lagi",
     subtitle: "Pilih folder proyek lalu tulis tugas atau pertanyaan Anda.",
     moreProjects: "Lainnya…",
     openFolder: "Buka Folder…",

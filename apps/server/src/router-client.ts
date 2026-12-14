@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
@@ -7,6 +8,7 @@ import type {
   RouterStatus,
   UpdateRouterAliasesInput,
   UpdateRouterAliasesResult,
+  WelcomeGreetingResult,
 } from "@claude-gui/shared";
 import { internalError, upstreamError } from "./errors.js";
 
@@ -28,6 +30,7 @@ const MODELS_CACHE_MS = 30_000;
 /** Status & daftar model ke router lokal (±2,7-7s saat dingin): 15s. */
 const STATUS_TIMEOUT_MS = 15000;
 const MODELS_TIMEOUT_MS = 15000;
+const GREETING_TIMEOUT_MS = 12000;
 
 export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -41,6 +44,7 @@ export interface RouterClient {
   getRouterStatus(): Promise<RouterStatus>;
   listModels(refresh?: boolean): Promise<ListModelsResult>;
   updateAliases(partial: UpdateRouterAliasesInput): Promise<UpdateRouterAliasesResult>;
+  generateGreeting(options?: { locale?: "en" | "id" }): Promise<WelcomeGreetingResult>;
 }
 
 interface SettingsSnapshot {
@@ -66,6 +70,62 @@ function stringOrUndefined(value: unknown): string | undefined {
 
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
+}
+
+function normalizeV1Base(baseUrl: string): string {
+  const clean = stripTrailingSlash(baseUrl);
+  return clean.endsWith("/v1") ? clean : `${clean}/v1`;
+}
+
+function sanitizeGreetingText(raw: string): string | null {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const firstLine = withoutThink
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^#+\s*/, "")
+        .replace(/^[-*•]\s*/, "")
+        .replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, "")
+        .replace(/\*\*|__/g, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .find((line) => line.length >= 3);
+  if (!firstLine) return null;
+  return firstLine.length > 72 ? `${firstLine.slice(0, 69).trimEnd()}…` : firstLine;
+}
+
+function extractOpenAiContent(body: unknown): string {
+  if (!isRecord(body) || !Array.isArray(body["choices"])) return "";
+  const first = body["choices"][0];
+  if (!isRecord(first)) return "";
+  const msg = first["message"];
+  if (isRecord(msg) && typeof msg["content"] === "string") return msg["content"];
+  if (typeof first["text"] === "string") return first["text"];
+  return "";
+}
+
+function extractAnthropicContent(body: unknown): string {
+  if (!isRecord(body) || !Array.isArray(body["content"])) return "";
+  return (body["content"] as unknown[])
+    .filter((b): b is { type: "text"; text: string } => isRecord(b) && b["type"] === "text" && typeof b["text"] === "string")
+    .map((b) => b.text)
+    .join("\n");
+}
+
+function timeContextLabel(ms: number): { period: string; weekday: string } {
+  const d = new Date(ms);
+  const hour = d.getHours();
+  const period =
+    hour >= 5 && hour < 12
+      ? "morning"
+      : hour >= 12 && hour < 17
+        ? "afternoon"
+        : hour >= 17 && hour < 22
+          ? "evening"
+          : "late night";
+  const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  return { period, weekday: days[d.getDay()] ?? "today" };
 }
 
 function aliasesFromEnv(env: Record<string, unknown>): RouterAliases {
@@ -262,6 +322,165 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
         throw internalError("Gagal menulis settings CLI");
       }
       return { aliases: aliasesFromEnv(env) };
+    },
+
+    async generateGreeting(options?: { locale?: "en" | "id" }): Promise<WelcomeGreetingResult> {
+      let snapshot: SettingsSnapshot;
+      try {
+        snapshot = await readSnapshot();
+      } catch {
+        return {
+          ok: false,
+          latencyMs: null,
+          error: "Settings CLI tidak dapat dibaca",
+        };
+      }
+
+      const v1Base = normalizeV1Base(snapshot.baseUrl);
+      const started = now();
+
+      // Pilih model tercepat dari alias; jika belum dikonfigurasi, ambil model pertama dari /models.
+      let modelId =
+        snapshot.aliases.fable ??
+        snapshot.aliases.haiku ??
+        snapshot.aliases.sonnet ??
+        snapshot.aliases.opus;
+
+      if (!modelId) {
+        try {
+          const modelsRes = await fetchImpl(`${v1Base}/models`, {
+            headers: authHeaders(snapshot),
+            signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+          });
+          if (!modelsRes.ok) {
+            return {
+              ok: false,
+              latencyMs: null,
+              error: `9Router merespons HTTP ${String(modelsRes.status)}`,
+            };
+          }
+          const parsed = parseModelsBody((await modelsRes.json()) as unknown);
+          modelId = parsed[0]?.id;
+        } catch {
+          return {
+            ok: false,
+            latencyMs: null,
+            error: "9Router tidak dapat dijangkau",
+          };
+        }
+      }
+
+      if (!modelId) {
+        return {
+          ok: false,
+          latencyMs: null,
+          error: "Tidak ada model tersedia di 9Router",
+        };
+      }
+
+      const locale = options?.locale === "id" ? "id" : "en";
+      const { period, weekday } = timeContextLabel(now());
+      const nonce = randomUUID().slice(0, 8);
+      const langInstruction =
+        locale === "id"
+          ? "Write in natural, warm Indonesian."
+          : "Write in natural, warm English.";
+
+      const systemPrompt =
+        "You write the single short welcome headline on the home screen of Colony, a calm local AI coding workshop. " +
+        "Produce ONE fresh, original, inviting question or short thought for a software builder (3 to 7 words). " +
+        "Vary the angle creatively every time (crafting, shipping, refactoring, debugging, exploring ideas, calm focus). " +
+        "Avoid clichés like 'What are we building today?' or 'How can I help?'. " +
+        "Output ONLY the plain headline text — no quotes, no emojis, no markdown, no explanation.";
+
+      const userPrompt = `${langInstruction} Local context: ${weekday} ${period}. Fresh variation seed: ${nonce}.`;
+
+      try {
+        // 1. Jalur utama: OpenAI-compatible POST /v1/chat/completions
+        let response = await fetchImpl(`${v1Base}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...authHeaders(snapshot),
+          },
+          body: JSON.stringify({
+            model: modelId,
+            temperature: 1.05,
+            max_tokens: 96,
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
+        });
+
+        let rawText = "";
+        if (response.ok) {
+          const json = (await response.json()) as unknown;
+          rawText = extractOpenAiContent(json);
+        } else if (response.status === 404 || response.status === 405) {
+          // 2. Fallback kompatibilitas Anthropic POST /v1/messages
+          response = await fetchImpl(`${v1Base}/messages`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "anthropic-version": "2023-06-01",
+              ...(snapshot.token !== undefined ? { "x-api-key": snapshot.token } : {}),
+              ...authHeaders(snapshot),
+            },
+            body: JSON.stringify({
+              model: modelId,
+              max_tokens: 96,
+              temperature: 1.0,
+              system: systemPrompt,
+              messages: [{ role: "user", content: userPrompt }],
+            }),
+            signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
+          });
+          if (!response.ok) {
+            return {
+              ok: false,
+              model: modelId,
+              latencyMs: null,
+              error: `9Router merespons HTTP ${String(response.status)}`,
+            };
+          }
+          const json = (await response.json()) as unknown;
+          rawText = extractAnthropicContent(json);
+        } else {
+          return {
+            ok: false,
+            model: modelId,
+            latencyMs: null,
+            error: `9Router merespons HTTP ${String(response.status)}`,
+          };
+        }
+
+        const greeting = sanitizeGreetingText(rawText);
+        if (!greeting) {
+          return {
+            ok: false,
+            model: modelId,
+            latencyMs: Math.max(0, Math.round(now() - started)),
+            error: "9Router mengembalikan teks greeting kosong",
+          };
+        }
+
+        return {
+          ok: true,
+          greeting,
+          model: modelId,
+          latencyMs: Math.max(0, Math.round(now() - started)),
+        };
+      } catch {
+        return {
+          ok: false,
+          model: modelId,
+          latencyMs: null,
+          error: "9Router tidak dapat dijangkau",
+        };
+      }
     },
   };
 }

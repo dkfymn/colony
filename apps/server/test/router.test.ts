@@ -300,4 +300,65 @@ describe("endpoint router lewat app + auth boundary", () => {
     expect(names.filter((n) => n.includes(".tmp"))).toEqual([]);
     void vi;
   });
+
+  it("GET /v1/router/greeting mengambil greeting dinamis dari 9Router (membersihkan <think>/kutip) dan gagal eksplisit saat offline tanpa fallback teks acak", async () => {
+    const fixture = await writeSettings(baseSettings());
+    let callUrl = "";
+    const routerOnline = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        callUrl = url;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: '<think>picking a warm workshop line</think>\n"Which module gets sharper tonight?"',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const config = loadConfig({
+      CLAUDE_GUI_TOKEN: HTTP_TOKEN,
+      CLAUDE_GUI_ALLOWED_ROOTS: "/fixture",
+    } as NodeJS.ProcessEnv);
+    const fake = createFakeHarness();
+    const sessions = new SessionManager({
+      config,
+      createEngine: fake.factory,
+      cwdExists: async () => true,
+    });
+    const appOnline = createApp({ config, sessions, router: routerOnline });
+
+    const resOk = await appOnline.request("/v1/router/greeting?locale=en", { headers: auth });
+    expect(resOk.status).toBe(200);
+    const okText = await resOk.text();
+    expect(okText).not.toContain(FAKE_TOKEN);
+    expect(callUrl).toBe("http://127.0.0.1:20128/v1/chat/completions");
+    expect(JSON.parse(okText)).toMatchObject({
+      ok: true,
+      greeting: "Which module gets sharper tonight?",
+      model: "haiku-lama",
+    });
+
+    const routerOffline = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async () => {
+        throw new Error(`connect ECONNREFUSED ${FAKE_TOKEN}`);
+      },
+    });
+    const appOffline = createApp({ config, sessions, router: routerOffline });
+    const resErr = await appOffline.request("/v1/router/greeting?locale=id", { headers: auth });
+    expect(resErr.status).toBe(200);
+    const errText = await resErr.text();
+    expect(errText).not.toContain(FAKE_TOKEN);
+    const parsedErr = JSON.parse(errText) as { ok: boolean; greeting?: string; error?: string };
+    expect(parsedErr.ok).toBe(false);
+    expect(parsedErr.greeting).toBeUndefined();
+    expect(parsedErr.error).toBeTruthy();
+  });
 });

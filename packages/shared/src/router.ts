@@ -61,3 +61,17 @@ export const updateRouterAliasesResultSchema = z.object({
   aliases: routerAliasesSchema,
 });
 export type UpdateRouterAliasesResult = z.infer<typeof updateRouterAliasesResultSchema>;
+
+/**
+ * Hasil greeting dinamis dari 9Router saat aplikasi dibuka.
+ * Tidak pernah memakai teks hardcode acak: bila 9Router offline/error,
+ * `ok: false` + `error` dikembalikan agar langsung menjadi penanda status.
+ */
+export const welcomeGreetingResultSchema = z.object({
+  ok: z.boolean(),
+  greeting: z.string().optional(),
+  model: z.string().optional(),
+  latencyMs: z.number().nullable().optional(),
+  error: z.string().optional(),
+});
+export type WelcomeGreetingResult = z.infer<typeof welcomeGreetingResultSchema>;

@@ -5,6 +5,7 @@ import type {
   RouterStatus,
   UpdateRouterAliasesInput,
   UpdateRouterAliasesResult,
+  WelcomeGreetingResult,
 } from "./router.js";
 import type {
   ClaudeConfigSummary,
@@ -361,6 +362,8 @@ export interface BackendClient {
   ): Unsubscribe;
   /** Status koneksi 9Router (online/latency/alias). Token tidak pernah ikut. */
   getRouterStatus(): Promise<RouterStatus>;
+  /** Greeting dinamis langsung dari 9Router tiap buka app (tanpa fallback teks acak). */
+  getWelcomeGreeting?(locale?: "en" | "id"): Promise<WelcomeGreetingResult>;
   /** Daftar model router; `refresh:true` memaksa fetch ulang melewati cache 30s server. */
   listModels(refresh?: boolean): Promise<ListModelsResult>;
   /** Perbarui sebagian alias model di settings.json; hanya field yang diberikan berubah. */

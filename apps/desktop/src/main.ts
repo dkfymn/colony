@@ -165,7 +165,7 @@ function createWindow(paths: DesktopPaths, port: number, token: string): Browser
     height: 900,
     minWidth: 900,
     minHeight: 600,
-    title: "Claude GUI",
+    title: "Colony",
     backgroundColor: "#141413",
     autoHideMenuBar: true,
     icon: paths.iconPath,
@@ -241,7 +241,7 @@ function createWindow(paths: DesktopPaths, port: number, token: string): Browser
       const title =
         typeof payload?.title === "string" && payload.title.trim() !== ""
           ? payload.title.trim().slice(0, 120)
-          : "Claude GUI";
+          : "Colony";
       const body =
         typeof payload?.body === "string" ? payload.body.trim().slice(0, 300) : "";
       const n = new Notification({
@@ -340,7 +340,7 @@ async function bootstrap(): Promise<void> {
     token = booted.token;
   } catch {
     dialog.showErrorBox(
-      "Claude GUI gagal start",
+      "Colony gagal start",
       "Server lokal tidak dapat dimulai. Periksa log terminal / jalankan npm run build dari root repo.",
     );
     app.quit();

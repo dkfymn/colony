@@ -371,6 +371,14 @@ export class MockBackendClient implements BackendClient {
     };
   }
 
+  async getWelcomeGreeting(): Promise<{ ok: boolean; error?: string; latencyMs?: number | null }> {
+    return {
+      ok: false,
+      latencyMs: null,
+      error: "9Router Offline (mock mode)",
+    };
+  }
+
   async listModels(refresh?: boolean): Promise<ListModelsResult> {
     void refresh;
     return {
