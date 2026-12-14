@@ -30,7 +30,7 @@ import { useStore, type TextItem, type ThinkingItem, type TimelineItem } from ".
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type { RewindMode } from "../lib/transport/types";
 import { PermissionCard } from "./PermissionCard";
-import { Starburst } from "./Starburst";
+import { BrandMark } from "./BrandMark";
 import { ToolCard } from "./ToolCard";
 
 function extractText(node: ReactNode): string {
@@ -302,7 +302,7 @@ export function Timeline() {
             <div key={item.id} className="flex flex-col gap-3">
               {showHeader && (
                 <div className="flex items-center gap-2">
-                  <Starburst size={18} className="shrink-0 text-primary" />
+                  <BrandMark size={18} className="shrink-0" />
                   <span className="text-[13px] font-semibold text-ink">Claude</span>
                   <span
                     className="max-w-[280px] truncate rounded bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink2"

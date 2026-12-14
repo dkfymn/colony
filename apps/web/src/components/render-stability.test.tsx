@@ -124,12 +124,16 @@ describe("clean UI layout verification", () => {
     expect(screen.queryByRole("button", { name: /Start a session/i })).toBeNull();
   });
 
-  it("Welcome tidak menampilkan tombol Open Folder", () => {
+  it("Welcome tidak menampilkan tombol Open Folder dan memakai logo L2 Swarm Cluster (7 lingkaran)", () => {
     useStore.setState({
       workspaces: [{ name: "claude-GUI", path: "/home/dkaary/Documents/Code/claude-GUI", isGit: true, branch: "main" }],
     });
-    render(<Welcome />);
+    const { container } = render(<Welcome />);
     expect(screen.queryByText(/Open Folder/i)).toBeNull();
+    const heroMark = container.querySelector('svg[viewBox="0 0 128 128"]');
+    expect(heroMark).not.toBeNull();
+    expect(heroMark?.querySelectorAll("circle").length).toBe(7);
+    expect(heroMark?.querySelectorAll("line").length).toBe(0);
   });
 
   it("Composer menaruh hanya +, folder, dan model di dalam container serta Effort dan Ask di bawah container", () => {

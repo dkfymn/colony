@@ -4,7 +4,7 @@ import { useStore } from "../store/useStore";
 import { getLocaleStrings } from "../lib/i18n";
 import { projectLabel } from "../lib/transport/types";
 import { Composer } from "./Composer";
-import { Starburst } from "./Starburst";
+import { BrandMark } from "./BrandMark";
 
 const MAX_VISIBLE_PROJECTS = 4;
 
@@ -87,7 +87,7 @@ export function Welcome() {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col items-center justify-center px-6 py-12">
-        <Starburst size={32} className="text-primary" />
+        <BrandMark size={38} />
         <h1 className="mt-4 text-center font-display text-[32px] font-normal leading-[40px] tracking-[-0.01em] text-ink">
           {t.welcome.greeting}
         </h1>

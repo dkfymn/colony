@@ -3,7 +3,7 @@ import { ArrowUp, Loader2, RotateCcw, Square } from "lucide-react";
 import { client, useStore } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import type { SessionEventEnvelope } from "../lib/transport/types";
-import { Starburst } from "./Starburst";
+import { BrandMark } from "./BrandMark";
 
 interface SideMsg {
   id: string;
@@ -238,7 +238,7 @@ export function SideChatTab() {
           >
             {m.role === "assistant" && (
               <span className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
-                <Starburst size={12} className="text-primary" /> Claude
+                <BrandMark size={14} /> Claude
               </span>
             )}
             <span className={m.streaming ? "stream-caret" : undefined}>{m.text}</span>
