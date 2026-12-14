@@ -41,6 +41,14 @@ const IGNORED_DIRS = new Set([
 const MAX_TREE_NODES = 1200;
 const MAX_FILE_BYTES = 256 * 1024;
 
+function isIgnoredStatusPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.some((seg) => IGNORED_DIRS.has(seg))) return true;
+  const base = segments[segments.length - 1] ?? "";
+  return base === ".DS_Store" || base === "Thumbs.db";
+}
+
 async function runGit(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string; ok: boolean }> {
   try {
     const res = await execFileAsync("git", args, {
@@ -246,6 +254,7 @@ export async function getGitStatus(config: ServerConfig, cwd: string): Promise<G
     if (filePath.startsWith("\"") && filePath.endsWith("\"")) {
       filePath = filePath.slice(1, -1);
     }
+    if (isIgnoredStatusPath(filePath)) continue;
     const { status, staged } = mapPorcelainStatus(xy);
     let additions = stats.get(filePath)?.additions ?? 0;
     let deletions = stats.get(filePath)?.deletions ?? 0;

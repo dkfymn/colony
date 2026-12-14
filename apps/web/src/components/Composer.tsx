@@ -23,15 +23,18 @@ import {
   GitBranch,
   Globe,
   ImagePlus,
+  Layers,
   Minimize2,
   Paperclip,
+  Plus,
   Shield,
   Sparkles,
   Square,
   Terminal,
   X,
 } from "lucide-react";
-import { useStore, type NewSessionOptions } from "../store/useStore";
+import { client, useStore, type NewSessionOptions } from "../store/useStore";
+import { getLocaleStrings } from "../lib/i18n";
 import {
   modelSupportsVision,
   projectLabel,
@@ -131,15 +134,19 @@ const EFFORT_OPTIONS: Array<{ label: string; value: SessionEffort }> = [
   { label: "Max", value: "max" },
 ];
 
-const PERMISSION_OPTIONS: Array<{ label: string; value: SessionPermissionMode }> = [
-  { label: "Ask", value: "manual" },
-  { label: "Accept Edits", value: "acceptEdits" },
-  { label: "Plan", value: "plan" },
-  { label: "Auto", value: "auto" },
-  { label: "Don't Ask", value: "dontAsk" },
+const PERMISSION_OPTIONS: Array<{
+  label: string;
+  value: SessionPermissionMode | "swarm";
+  tone: "neutral" | "warning" | "danger" | "accent";
+}> = [
+  { label: "Ask", value: "manual", tone: "neutral" },
+  { label: "Plan", value: "plan", tone: "neutral" },
+  { label: "Auto-accept", value: "acceptEdits", tone: "warning" },
+  { label: "Swarm", value: "swarm", tone: "accent" },
+  { label: "Bypass", value: "bypassPermissions", tone: "danger" },
 ];
 
-type OpenMenu = "project" | "model" | "effort" | "permission" | null;
+type OpenMenu = "attach" | "project" | "model" | "effort" | "permission" | null;
 
 const MODEL_FILTER_CAP = 40;
 
@@ -147,17 +154,25 @@ function Pill({
   icon,
   label,
   onClick,
-  active,
+  tone = "neutral",
   title,
   expanded,
 }: {
   icon: ReactNode;
   label: string;
   onClick?: () => void;
-  active?: boolean;
+  tone?: "neutral" | "warning" | "danger" | "accent";
   title?: string;
   expanded?: boolean;
 }) {
+  const toneCls =
+    tone === "danger"
+      ? "bg-danger-bg text-danger hover:brightness-110"
+      : tone === "warning"
+        ? "bg-warning-bg text-warning hover:brightness-110"
+        : tone === "accent"
+          ? "bg-primary-subtle text-primary hover:brightness-110"
+          : "bg-transparent text-ink2 hover:bg-hov hover:text-ink";
   return (
     <button
       type="button"
@@ -165,15 +180,11 @@ function Pill({
       aria-haspopup="dialog"
       aria-expanded={expanded ?? false}
       title={title}
-      className={`inline-flex h-[30px] items-center gap-1.5 rounded-[10px] border px-2.5 text-[12px] transition-colors ${
-        active
-          ? "border-primary-border bg-primary-subtle text-primary"
-          : "border-line bg-elev text-ink2 hover:border-line2 hover:text-ink"
-      }`}
+      className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors ${toneCls}`}
     >
-      <span className={active ? "text-primary" : "text-ink3"}>{icon}</span>
-      <span className="max-w-[180px] truncate">{label}</span>
-      <ChevronDown size={12} strokeWidth={1.5} className={active ? "text-primary" : "text-ink3"} />
+      <span className="shrink-0 opacity-85">{icon}</span>
+      <span className="max-w-[160px] truncate">{label}</span>
+      <ChevronDown size={12} strokeWidth={1.5} className="shrink-0 opacity-70" />
     </button>
   );
 }
@@ -197,6 +208,13 @@ export function Composer() {
   const swapActiveSkill = useStore((s) => s.swapActiveSkill);
   const openSettingsRail = useStore((s) => s.openSettingsRail);
   const discoverGitHubSkills = useStore((s) => s.discoverGitHubSkills);
+  const locale = useStore((s) => s.locale);
+  const composerSwarmMode = useStore((s) => s.composerSwarmMode);
+  const setComposerSwarmMode = useStore((s) => s.setComposerSwarmMode);
+  const setSwarmBoardOpen = useStore((s) => s.setSwarmBoardOpen);
+  const t = getLocaleStrings(locale);
+
+  const [bypassModalOpen, setBypassModalOpen] = useState(false);
   const clearSkillOverrides = useStore((s) => s.clearSkillOverrides);
   const setDraft = useStore((s) => s.setDraft);
   const removeAttachment = useStore((s) => s.removeAttachment);
@@ -290,11 +308,15 @@ export function Composer() {
     "Pilih model";
   const effortLabel =
     EFFORT_OPTIONS.find((o) => o.value === newSessionOptions.effort)?.label ?? "High";
-  const permissionLabel =
-    PERMISSION_OPTIONS.find((o) => o.value === newSessionOptions.permissionMode)?.label ?? "Ask";
+  const effectivePermissionValue: SessionPermissionMode | "swarm" = composerSwarmMode
+    ? "swarm"
+    : (newSessionOptions.permissionMode ?? "manual");
+  const activeModeDef =
+    PERMISSION_OPTIONS.find((o) => o.value === effectivePermissionValue) ?? PERMISSION_OPTIONS[0]!;
+  const permissionLabel = activeModeDef.label;
   const projectPillLabel = session
     ? projectLabel(session.cwd)
-    : (newSessionOptions.cwd ? projectLabel(newSessionOptions.cwd) : "Pilih folder");
+    : (newSessionOptions.cwd ? projectLabel(newSessionOptions.cwd) : t.composer.selectFolder);
 
   const query = modelQuery.trim().toLowerCase();
   const filteredAliases = ALIAS_DEFS.filter((def) => {
@@ -797,8 +819,8 @@ export function Composer() {
         onDragOver={handleDragOver}
         onDragLeave={() => setDragActive(false)}
         onDrop={handleDrop}
-        className={`relative w-full rounded-[18px] border bg-surface px-4 pb-2.5 pt-3 shadow-[0_10px_30px_rgba(0,0,0,0.35)] transition-colors focus-within:border-primary ${
-          dragActive ? "border-primary ring-2 ring-primary/30" : "border-line2"
+        className={`composer-shell relative w-full rounded-[18px] bg-surface px-4 pb-2.5 pt-3 ${
+          dragActive ? "!border-primary ring-2 ring-primary/30" : ""
         }`}
       >
         {/* Autocomplete popover untuk @ References dan / Slash Commands & Skills */}
@@ -987,12 +1009,12 @@ export function Composer() {
               submit();
             }
           }}
-          placeholder="Tulis pesan, ketik @ untuk file/git-diff/url/terminal, / untuk command, atau paste screenshot…"
+          placeholder={t.composer.placeholder}
           aria-label="Message Claude Code"
-          className="max-h-[200px] min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.6] text-ink outline-none placeholder:text-ink3"
+          className="max-h-[200px] min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[24px] text-ink outline-none focus:outline-none focus-visible:outline-none placeholder:text-ink3"
         />
 
-        <div className="relative mt-1 flex flex-wrap items-center justify-between gap-2">
+        <div className="relative mt-1.5 flex flex-wrap items-center justify-between gap-2">
           {openMenu && (
             <button
               type="button"
@@ -1002,14 +1024,74 @@ export function Composer() {
               onMouseDown={() => setOpenMenu(null)}
             />
           )}
-          <div className="relative z-20 flex flex-wrap items-center gap-1.5">
+          <div className="relative z-20 flex flex-wrap items-center gap-1">
+            {/* + Attach (file, image, @ reference) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => toggleMenu("attach")}
+                aria-expanded={openMenu === "attach"}
+                title={t.composer.attach}
+                aria-label={t.composer.attach}
+                className="grid h-7 w-7 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
+              >
+                <Plus size={15} strokeWidth={1.5} />
+              </button>
+              {openMenu === "attach" && (
+                <div
+                  className={popoverClass}
+                  role="menu"
+                  aria-label={t.composer.attach}
+                  style={{ width: 220 }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      void attachFilesDialog();
+                    }}
+                    className={optionClass}
+                  >
+                    <Paperclip size={13} strokeWidth={1.5} className="text-ink3" />
+                    <span>Attach file…</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      imageInputRef.current?.click();
+                    }}
+                    className={optionClass}
+                  >
+                    <ImagePlus size={13} strokeWidth={1.5} className="text-ink3" />
+                    <span>Attach image / screenshot…</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setDraft(draftKey, `${draft}${draft && !draft.endsWith(" ") ? " " : ""}@`);
+                      textareaRef.current?.focus();
+                    }}
+                    className={optionClass}
+                  >
+                    <FileCode2 size={13} strokeWidth={1.5} className="text-ink3" />
+                    <span>Insert @ reference</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* Project / cwd */}
             <div className="relative">
               <Pill
                 icon={<Folder size={13} strokeWidth={1.5} />}
                 label={projectPillLabel}
-                title={`Folder proyek (cwd): ${session?.cwd ?? newSessionOptions.cwd}`}
-                active={openMenu === "project"}
+                title={`Workspace: ${session?.cwd ?? newSessionOptions.cwd}`}
+                tone="neutral"
                 expanded={openMenu === "project"}
                 onClick={() => toggleMenu("project")}
               />
@@ -1083,8 +1165,8 @@ export function Composer() {
               <Pill
                 icon={<Cpu size={13} strokeWidth={1.5} />}
                 label={modelLabel}
-                title={`Model untuk sesi baru${sourceTitle}`}
-                active={Boolean(newSessionOptions.model)}
+                title={`${t.composer.model}${sourceTitle}`}
+                tone="neutral"
                 expanded={openMenu === "model"}
                 onClick={() => toggleMenu("model")}
               />
@@ -1159,8 +1241,8 @@ export function Composer() {
               <Pill
                 icon={<Gauge size={13} strokeWidth={1.5} />}
                 label={effortLabel}
-                title={`Effort reasoning sesi baru${sourceTitle}`}
-                active={Boolean(newSessionOptions.effort)}
+                title={`${t.composer.effort}${sourceTitle}`}
+                tone="neutral"
                 expanded={openMenu === "effort"}
                 onClick={() => toggleMenu("effort")}
               />
@@ -1185,51 +1267,112 @@ export function Composer() {
               )}
             </div>
 
-            {/* Permission */}
+            {/* Mode (Ask / Plan / Auto-accept / Swarm / Bypass) */}
             <div className="relative">
               <Pill
-                icon={<Shield size={13} strokeWidth={1.5} />}
+                icon={
+                  composerSwarmMode ? (
+                    <Layers size={13} strokeWidth={1.5} />
+                  ) : (
+                    <Shield size={13} strokeWidth={1.5} />
+                  )
+                }
                 label={permissionLabel}
-                title={`Permission mode sesi baru${sourceTitle}`}
-                active={Boolean(newSessionOptions.permissionMode)}
+                title={`${t.composer.mode}${sourceTitle}`}
+                tone={activeModeDef.tone}
                 expanded={openMenu === "permission"}
                 onClick={() => toggleMenu("permission")}
               />
               {openMenu === "permission" && (
-                <div className={popoverClass} role="dialog" aria-label="Pilih permission mode" style={{ width: 220 }}>
-                  <div role="listbox" aria-label="Permission mode">
-                    {PERMISSION_OPTIONS.map((o) => (
-                      <button
-                        key={o.value}
-                        type="button"
-                        role="option"
-                        aria-selected={newSessionOptions.permissionMode === o.value}
-                        onClick={() => choose({ permissionMode: o.value })}
-                        className={optionClass}
-                      >
-                        <span className="flex-1">{o.label}</span>
-                        <span className="font-mono text-[10px] text-ink3">{o.value}</span>
-                      </button>
-                    ))}
+                <div className={popoverClass} role="dialog" aria-label={t.composer.mode} style={{ width: 280 }}>
+                  <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
+                    {PERMISSION_OPTIONS.map((o) => {
+                      const selected = effectivePermissionValue === o.value;
+                      const desc =
+                        o.value === "manual"
+                          ? t.composer.modeAskDesc
+                          : o.value === "plan"
+                            ? t.composer.modePlanDesc
+                            : o.value === "acceptEdits"
+                              ? t.composer.modeAcceptEditsDesc
+                              : o.value === "swarm"
+                                ? t.composer.modeSwarmDesc
+                                : t.composer.modeBypassDesc;
+                      return (
+                        <button
+                          key={o.value}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => {
+                            if (o.value === "swarm") {
+                              setComposerSwarmMode(true);
+                              setOpenMenu(null);
+                              setSwarmBoardOpen(true);
+                              return;
+                            }
+                            if (o.value === "bypassPermissions") {
+                              setOpenMenu(null);
+                              setBypassModalOpen(true);
+                              return;
+                            }
+                            setComposerSwarmMode(false);
+                            choose({ permissionMode: o.value });
+                            if (session?.sessionId && typeof client.setSessionPermissionMode === "function") {
+                              void client.setSessionPermissionMode(session.sessionId, o.value);
+                            }
+                          }}
+                          className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hov ${
+                            selected ? "bg-hov" : ""
+                          }`}
+                        >
+                          <span
+                            className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                              o.tone === "danger"
+                                ? "bg-danger"
+                                : o.tone === "warning"
+                                  ? "bg-warning"
+                                  : o.tone === "accent"
+                                    ? "bg-primary"
+                                    : "bg-ink3/50"
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className={`text-[13px] font-medium ${
+                                o.tone === "danger"
+                                  ? "text-danger"
+                                  : o.tone === "warning"
+                                    ? "text-warning"
+                                    : "text-ink"
+                              }`}
+                            >
+                              {o.label}
+                            </div>
+                            <div className="text-[11px] leading-snug text-ink3">{desc}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Worktree (REAL!) */}
+            {/* Worktree */}
             <button
               type="button"
               onClick={() => setNewSessionOptions({ worktree: !worktree })}
               aria-pressed={worktree}
-              title="Isolasi sesi baru dalam Git Worktree terpisah"
-              className={`inline-flex h-[30px] items-center gap-1.5 rounded-[10px] border px-2.5 text-[12px] transition-colors ${
+              title={worktree ? t.composer.worktreeOn : t.composer.worktreeOff}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors ${
                 worktree
-                  ? "border-primary-border bg-primary-subtle text-primary"
-                  : "border-line bg-elev text-ink2 hover:border-line2 hover:text-ink"
+                  ? "bg-primary-subtle text-primary"
+                  : "bg-transparent text-ink2 hover:bg-hov hover:text-ink"
               }`}
             >
-              <GitBranch size={13} strokeWidth={1.5} className={worktree ? "text-primary" : "text-ink3"} />
-              Worktree
+              <GitBranch size={13} strokeWidth={1.5} />
+              <span>Worktree</span>
             </button>
           </div>
 
@@ -1245,49 +1388,76 @@ export function Composer() {
                 e.target.value = "";
               }}
             />
-            <button
-              type="button"
-              onClick={() => imageInputRef.current?.click()}
-              title="Lampirkan gambar / screenshot (bisa juga Paste atau Drag & Drop)"
-              aria-label="Lampirkan gambar"
-              className="grid h-8 w-8 place-items-center rounded-[10px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
-            >
-              <ImagePlus size={15} strokeWidth={1.5} />
-            </button>
-            <button
-              type="button"
-              onClick={() => void attachFilesDialog()}
-              title="Lampirkan file proyek ke prompt"
-              aria-label="Lampirkan file"
-              className="grid h-8 w-8 place-items-center rounded-[10px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
-            >
-              <Paperclip size={15} strokeWidth={1.5} />
-            </button>
             {isStreaming ? (
               <button
                 type="button"
                 onClick={stopStreaming}
-                title="Hentikan segera (Esc / Stop)"
+                title={t.composer.stop}
                 aria-label="Stop"
-                className="grid h-8 w-8 place-items-center rounded-[10px] border border-danger bg-danger-bg text-danger transition-colors hover:brightness-125"
+                className="grid h-9 w-9 place-items-center rounded-xl border border-danger bg-danger-bg text-danger transition-colors hover:brightness-110"
               >
-                <Square size={13} strokeWidth={1.5} fill="currentColor" />
+                <Square size={14} strokeWidth={1.5} fill="currentColor" />
               </button>
             ) : (
               <button
                 type="button"
                 onClick={submit}
                 disabled={!draft.trim() && images.length === 0 && resolvedRefs.length === 0}
-                title="Send (Enter)"
+                title={t.composer.send}
                 aria-label="Send"
-                className="grid h-8 w-8 place-items-center rounded-[10px] bg-primary text-on-primary transition-colors hover:bg-primary-hover disabled:bg-elev disabled:text-ink3"
+                className="grid h-9 w-9 place-items-center rounded-xl bg-primary-strong text-on-primary transition-colors hover:bg-primary-hover disabled:bg-elev disabled:text-disabled"
               >
-                <ArrowUp size={16} strokeWidth={1.5} />
+                <ArrowUp size={16} strokeWidth={1.6} />
               </button>
             )}
           </div>
         </div>
       </div>
+
+      {/* Dialog konfirmasi Bypass mode */}
+      {bypassModalOpen && (
+        <div
+          className="fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.composer.bypassConfirmTitle}
+        >
+          <div className="w-full max-w-[420px] rounded-xl border border-danger/40 bg-surface p-5 shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle size={18} strokeWidth={1.6} className="mt-0.5 shrink-0 text-danger" />
+              <div>
+                <h3 className="text-[15px] font-semibold text-ink">{t.composer.bypassConfirmTitle}</h3>
+                <p className="mt-1.5 text-[13px] leading-relaxed text-ink2">
+                  {t.composer.bypassConfirmBody}
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBypassModalOpen(false)}
+                className="h-8 rounded-lg border border-line bg-elev px-3 text-[13px] text-ink2 hover:text-ink"
+              >
+                {t.composer.bypassConfirmCancel}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBypassModalOpen(false);
+                  setComposerSwarmMode(false);
+                  choose({ permissionMode: "bypassPermissions" });
+                  if (session?.sessionId && typeof client.setSessionPermissionMode === "function") {
+                    void client.setSessionPermissionMode(session.sessionId, "bypassPermissions");
+                  }
+                }}
+                className="h-8 rounded-lg bg-danger px-3 text-[13px] font-semibold text-white hover:brightness-110"
+              >
+                {t.composer.bypassConfirmAccept}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 

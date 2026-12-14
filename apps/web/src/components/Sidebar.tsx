@@ -4,16 +4,19 @@ import {
   ChevronRight,
   Circle,
   Loader2,
+  MessageSquare,
   Moon,
   Pencil,
   Plus,
   Search,
+  Settings,
   Sun,
   Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import { useStore } from "../store/useStore";
+import { getLocaleStrings } from "../lib/i18n";
 import { projectLabel, type UiSession } from "../lib/transport/types";
 
 type Filter = "all" | "waiting" | "running";
@@ -49,7 +52,8 @@ export function Sidebar() {
   const setTheme = useStore((s) => s.setTheme);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
   const setCommandPaletteOpen = useStore((s) => s.setCommandPaletteOpen);
-  const routerStatus = useStore((s) => s.routerStatus);
+  const locale = useStore((s) => s.locale);
+  const t = getLocaleStrings(locale);
 
   const [filter, setFilter] = useState<Filter>("all");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -59,6 +63,7 @@ export function Sidebar() {
   const [editTitle, setEditTitle] = useState("");
 
   const waitingCount = sessions.filter((s) => s.status === "waiting_approval").length;
+  const runningCount = sessions.filter((s) => s.status === "running").length;
 
   const waitingSessions = useMemo(
     () =>
@@ -95,17 +100,10 @@ export function Sidebar() {
   };
 
   const FILTERS: Array<{ id: Filter; label: string; count?: number }> = [
-    { id: "all", label: "All" },
-    { id: "waiting", label: "Waiting", count: waitingCount },
-    { id: "running", label: "Running" },
+    { id: "all", label: t.sidebar.filterAll },
+    { id: "waiting", label: t.sidebar.filterWaiting, count: waitingCount },
+    { id: "running", label: t.sidebar.filterRunning, count: runningCount },
   ];
-
-  const isOnline = routerStatus?.online === true;
-  const routerLabel = routerStatus
-    ? isOnline
-      ? `9Router Online${routerStatus.latencyMs != null ? ` · ${routerStatus.latencyMs}ms` : ""}`
-      : "9Router Offline"
-    : "9Router · Checking…";
 
   return (
     <div className="flex h-full w-[260px] shrink-0 flex-col bg-side">
@@ -114,22 +112,22 @@ export function Sidebar() {
         <button
           type="button"
           onClick={() => void newSession()}
-          title="New Session (Ctrl+N)"
-          className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[10px] border border-line2 bg-elev text-[13px] font-medium text-ink transition-colors hover:border-primary-border hover:text-primary"
+          title={`${t.sidebar.newSession} (Ctrl+N)`}
+          className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-primary-border bg-primary-subtle text-[13px] font-medium text-primary transition-colors hover:bg-primary/20"
         >
           <Plus size={15} strokeWidth={1.5} />
-          New Session
+          {t.sidebar.newSession}
         </button>
         <button
           type="button"
           onClick={() => setSearchOpen((v) => !v)}
           onDoubleClick={() => setCommandPaletteOpen(true)}
-          title="Cari sesi (Ctrl+K untuk Command Palette)"
-          aria-label="Cari sesi"
-          className={`grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border transition-colors ${
+          title={`${t.sidebar.searchPlaceholder} (Ctrl+K)`}
+          aria-label={t.sidebar.searchPlaceholder}
+          className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg border transition-colors ${
             searchOpen
               ? "border-primary-border bg-primary-subtle text-primary"
-              : "border-line2 bg-elev text-ink2 hover:text-ink"
+              : "border-line bg-surface text-ink2 hover:text-ink"
           }`}
         >
           <Search size={15} strokeWidth={1.5} />
@@ -144,8 +142,8 @@ export function Sidebar() {
               autoFocus
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter judul sesi…"
-              className="h-8 w-full rounded-lg border border-line bg-well pl-8 pr-7 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
+              placeholder={t.sidebar.searchPlaceholder}
+              className="h-8 w-full rounded-lg border border-line bg-well pl-8 pr-7 text-[13px] text-ink outline-none placeholder:text-ink3 focus:border-primary"
             />
             {query && (
               <button
@@ -191,8 +189,19 @@ export function Sidebar() {
       {/* Scrollable groups */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {sessions.length === 0 && (
-          <div className="px-3 py-8 text-center text-[12px] text-ink3">
-            Belum ada sesi aktif. Pilih proyek dan kirim pesan untuk mulai.
+          <div className="flex flex-col items-center gap-3 px-4 py-10 text-center">
+            <div className="grid h-10 w-10 place-items-center rounded-xl border border-line bg-surface text-ink3">
+              <MessageSquare size={18} strokeWidth={1.5} />
+            </div>
+            <p className="text-[13px] leading-relaxed text-ink2">{t.sidebar.emptyTitle}</p>
+            <button
+              type="button"
+              onClick={() => void newSession()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary-strong px-3 text-[13px] font-medium text-on-primary hover:bg-primary-hover"
+            >
+              <Plus size={14} strokeWidth={1.5} />
+              {t.sidebar.startSession}
+            </button>
           </div>
         )}
 
@@ -288,10 +297,18 @@ export function Sidebar() {
                     return (
                       <div
                         key={session.sessionId}
-                        className={`group flex h-9 items-center gap-1 rounded-lg px-2 transition-colors ${
-                          active ? "bg-elev text-ink" : "text-ink2 hover:bg-hov hover:text-ink"
+                        className={`group relative flex h-9 items-center gap-1 rounded-lg px-2 transition-colors ${
+                          active
+                            ? "bg-primary-subtle text-ink"
+                            : "text-ink2 hover:bg-hov hover:text-ink"
                         }`}
                       >
+                        {active && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-full bg-primary"
+                          />
+                        )}
                         <button
                           type="button"
                           onClick={() => setActiveSession(session.sessionId)}
@@ -336,29 +353,25 @@ export function Sidebar() {
         })}
       </div>
 
-      {/* Sticky Footer: 9Router Status + Theme Toggle */}
-      <div className="flex h-[42px] shrink-0 items-center justify-between border-t border-line px-3">
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          title={routerStatus?.error ?? routerStatus?.baseUrl ?? "Buka pengaturan 9Router"}
-          className="flex min-w-0 items-center gap-2 text-left text-[12px] text-ink2 transition-colors hover:text-ink"
-        >
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              routerStatus === null ? "bg-warning" : isOnline ? "bg-success" : "bg-danger"
-            }`}
-          />
-          <span className="truncate">{routerLabel}</span>
-        </button>
+      {/* Sticky Footer: Theme Toggle + Settings */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-t border-line px-3">
         <button
           type="button"
           onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          title={theme === "dark" ? "Beralih ke Warm Light Mode" : "Beralih ke Warm Dark Mode"}
-          aria-label="Toggle tema"
-          className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink2 transition-colors hover:bg-hov hover:text-ink"
+          title={theme === "dark" ? t.sidebar.themeLight : t.sidebar.themeDark}
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
         >
           {theme === "dark" ? <Sun size={14} strokeWidth={1.5} /> : <Moon size={14} strokeWidth={1.5} />}
+          <span>{theme === "dark" ? t.sidebar.themeLight : t.sidebar.themeDark}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          title={t.sidebar.settings}
+          aria-label={t.sidebar.settings}
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
+        >
+          <Settings size={14} strokeWidth={1.5} />
         </button>
       </div>
     </div>

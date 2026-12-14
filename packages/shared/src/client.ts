@@ -121,6 +121,7 @@ export type SessionPermissionMode =
   | "plan"
   | "auto"
   | "dontAsk"
+  | "bypassPermissions"
   | "default";
 
 export const sessionPermissionModeSchema = z.enum([
@@ -129,6 +130,7 @@ export const sessionPermissionModeSchema = z.enum([
   "plan",
   "auto",
   "dontAsk",
+  "bypassPermissions",
   "default",
 ]);
 

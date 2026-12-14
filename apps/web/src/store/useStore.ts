@@ -10,6 +10,7 @@ import {
   saveNotificationSettings,
   type DesktopNotifySettings,
 } from "../lib/notifications";
+import type { AppLocale } from "../lib/i18n";
 import type {
   ActionClass,
   ActivateQuarantinedSkillInput,
@@ -230,6 +231,14 @@ function initialTheme(): Theme {
   }
 }
 
+function initialLocale(): AppLocale {
+  try {
+    return localStorage.getItem("claude-gui-locale") === "id" ? "id" : "en";
+  } catch {
+    return "en";
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Data seed mock Fase 1                                               */
 /* ------------------------------------------------------------------ */
@@ -439,7 +448,9 @@ interface StoreState {
   drafts: Record<string, string>;
   attachments: Record<string, string[]>;
   theme: Theme;
+  locale: AppLocale;
   density: Density;
+  composerSwarmMode: boolean;
   sidebarOpen: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
@@ -666,6 +677,8 @@ interface StoreState {
   addUserMessage(text: string): void;
   clearActionError(): void;
   setTheme(theme: Theme): void;
+  setLocale(locale: AppLocale): void;
+  setComposerSwarmMode(enabled: boolean): void;
   cycleDensity(): void;
   toggleSidebar(): void;
   setSidebarOpen(open: boolean): void;
@@ -804,7 +817,9 @@ export const useStore = create<StoreState>()((set, get) => ({
   drafts: {},
   attachments: {},
   theme: initialTheme(),
+  locale: initialLocale(),
   density: "normal",
+  composerSwarmMode: false,
   sidebarOpen: true,
   inspectorOpen: IS_MOCK_BOOT,
   inspectorTab: "diff",
@@ -2822,6 +2837,12 @@ export const useStore = create<StoreState>()((set, get) => ({
       }
     }
 
+    if (get().composerSwarmMode && !trimmed.startsWith("/")) {
+      set((s) => ({ drafts: { ...s.drafts, [draftKey]: "" } }));
+      await get().startSwarm(trimmed);
+      return;
+    }
+
     // Jika belum ada sesi aktif (mis. dari layar Welcome), buat sesi baru dulu!
     if (!sessionId || !state.sessions.some((x) => x.sessionId === sessionId)) {
       const createdId = await get().newSession();
@@ -3031,6 +3052,19 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   setTheme(theme) {
     set({ theme });
+  },
+
+  setLocale(locale) {
+    set({ locale });
+    try {
+      localStorage.setItem("claude-gui-locale", locale);
+    } catch {
+      // abaikan
+    }
+  },
+
+  setComposerSwarmMode(enabled) {
+    set({ composerSwarmMode: enabled });
   },
 
   cycleDensity() {

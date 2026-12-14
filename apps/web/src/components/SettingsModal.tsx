@@ -178,6 +178,8 @@ export function SettingsModal() {
   const notificationSettings = useStore((s) => s.notificationSettings);
   const updateNotificationSettings = useStore((s) => s.updateNotificationSettings);
   const settingsRail = useStore((s) => s.settingsRail);
+  const locale = useStore((s) => s.locale);
+  const setLocale = useStore((s) => s.setLocale);
   const autoLearnState = useStore((s) => s.autoLearnState);
   const refreshAutoLearn = useStore((s) => s.refreshAutoLearn);
 
@@ -1410,6 +1412,36 @@ export function SettingsModal() {
                     }`}
                   >
                     <Sun size={13} strokeWidth={1.5} /> Warm Light
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <span className="mb-1.5 block text-[12px] font-medium text-ink2">Language / Bahasa</span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setLocale("en")}
+                    aria-pressed={locale === "en"}
+                    className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-[12px] transition-colors ${
+                      locale === "en"
+                        ? "border-primary-border bg-primary-subtle text-primary"
+                        : "border-line2 bg-elev text-ink2 hover:text-ink"
+                    }`}
+                  >
+                    English (Default)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLocale("id")}
+                    aria-pressed={locale === "id"}
+                    className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-[12px] transition-colors ${
+                      locale === "id"
+                        ? "border-primary-border bg-primary-subtle text-primary"
+                        : "border-line2 bg-elev text-ink2 hover:text-ink"
+                    }`}
+                  >
+                    Bahasa Indonesia
                   </button>
                 </div>
               </div>

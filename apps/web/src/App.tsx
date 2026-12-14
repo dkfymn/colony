@@ -26,6 +26,7 @@ import { SessionTabBar } from "./components/SessionTabBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SwarmBoard } from "./components/SwarmBoard";
+import { StatusBar } from "./components/StatusBar";
 import { Timeline } from "./components/Timeline";
 import { TopBar } from "./components/TopBar";
 import { Welcome } from "./components/Welcome";
@@ -696,6 +697,7 @@ export default function App() {
   // Terapkan tema ke <html class="dark"> + persist.
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
+    document.documentElement.setAttribute("data-theme", theme);
     try {
       localStorage.setItem("claude-gui-theme", theme);
     } catch {
@@ -793,8 +795,8 @@ export default function App() {
           ) : (
             <>
               <Timeline key={activeSessionId} />
-              <div className="shrink-0 px-4 pb-4 pt-2 sm:px-6">
-                <div className="mx-auto w-full max-w-[820px]">
+              <div className="shrink-0 px-6 pb-4 pt-2">
+                <div className="mx-auto w-full max-w-[768px]">
                   <Composer />
                 </div>
               </div>
@@ -823,6 +825,8 @@ export default function App() {
             </div>
           ))}
       </div>
+
+      <StatusBar />
 
       {settingsOpen && <SettingsModal />}
       {commandPaletteOpen && <CommandPalette />}

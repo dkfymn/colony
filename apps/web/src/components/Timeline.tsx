@@ -216,7 +216,7 @@ export function Timeline() {
 
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-[820px] flex-col gap-5 px-4 py-5 sm:px-6">
+      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-5 px-6 py-5">
         {lastRestoreNotice && (
           <div
             role="status"
@@ -314,8 +314,8 @@ export function Timeline() {
               )}
 
               {item.kind === "user" && (
-                <div className="group relative ml-auto w-fit max-w-[85%]">
-                  <div className="rounded-[14px] border border-line2 bg-elev px-4 py-3">
+                <div className="group relative w-fit max-w-[85%]">
+                  <div className="rounded-xl border border-line bg-surface px-4 py-3">
                     {item.attachments && item.attachments.length > 0 && (
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {item.attachments.map((name) => (
@@ -344,21 +344,29 @@ export function Timeline() {
                     <p className="whitespace-pre-wrap text-[14px] leading-[1.6] text-ink">{item.text}</p>
                   </div>
                   {isRealBackend && (
-                    <div className="mt-1 flex justify-end">
+                    <div className="mt-1 flex justify-start gap-2 opacity-0 transition-opacity group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => void navigator.clipboard?.writeText(item.text)}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink3 hover:bg-hov hover:text-ink"
+                      >
+                        <Copy size={11} strokeWidth={1.5} />
+                        Copy
+                      </button>
                       <button
                         type="button"
                         disabled={rewinding}
                         onClick={() => setRewindMenuId((cur) => (cur === item.id ? null : item.id))}
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink3 opacity-70 transition-all hover:bg-hov hover:text-ink group-hover:opacity-100"
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink3 hover:bg-hov hover:text-ink"
                         title="Rewind percakapan atau kode ke titik sebelum pesan ini"
                       >
                         <History size={11} strokeWidth={1.5} />
-                        Rewind
+                        Restore
                       </button>
                     </div>
                   )}
                   {rewindMenuId === item.id && (
-                    <div className="absolute right-0 z-20 mt-1 w-[220px] rounded-xl border border-line2 bg-surface p-1.5 shadow-xl">
+                    <div className="absolute left-0 z-20 mt-1 w-[220px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
                       <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-ink3">
                         Rewind ke sebelum pesan #{userTurnIndex + 1}
                       </div>

@@ -111,7 +111,7 @@ function DiffLines({ lines }: { lines: string[] }) {
 }
 
 export function ToolCard({ item, density }: { item: ToolItem; density: Density }) {
-  const [open, setOpen] = useState(density === "verbose");
+  const [open, setOpen] = useState(false);
   const name = item.name;
   const isReadLike = name === "Read" || name === "Glob" || name === "Grep";
   const isEdit = name === "Edit" || name === "Write";

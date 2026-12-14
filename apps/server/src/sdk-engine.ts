@@ -136,6 +136,7 @@ export function toSdkPermissionMode(
     case "dontAsk":
       return mode;
     case "manual":
+    case "bypassPermissions":
     case "default":
     case undefined:
       return "default";

@@ -2358,6 +2358,13 @@ export class SessionManager {
       return;
     }
 
+    // Mode Bypass tetap menjaga blokir file rahasia & batas sandbox (sudah dievaluasi di atas),
+    // namun mengizinkan tool di dalam workspace tanpa prompt konfirmasi interaktif.
+    if (record.permissionMode === "bypassPermissions" && !verdict.forceAsk) {
+      respond({ behavior: "allow" });
+      return;
+    }
+
     const payload = buildPermissionPayload(ctx, verdict);
     const pendingRecord: pendingPermissionRecord = { payload, respond, settled: false };
     record.pending.set(ctx.toolUseID, pendingRecord);
