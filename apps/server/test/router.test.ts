@@ -338,7 +338,7 @@ describe("endpoint router lewat app + auth boundary", () => {
     expect(resOk.status).toBe(200);
     const okText = await resOk.text();
     expect(okText).not.toContain(FAKE_TOKEN);
-    expect(callUrl).toBe("http://127.0.0.1:20128/v1/chat/completions");
+    expect(callUrl).toBe("http://127.0.0.1:20128/v1/messages");
     expect(JSON.parse(okText)).toMatchObject({
       ok: true,
       greeting: "Which module gets sharper tonight?",
@@ -360,5 +360,92 @@ describe("endpoint router lewat app + auth boundary", () => {
     expect(parsedErr.ok).toBe(false);
     expect(parsedErr.greeting).toBeUndefined();
     expect(parsedErr.error).toBeTruthy();
+  });
+
+  it("greeting: respons Anthropic SSE di /messages diurai menjadi teks (jalur utama)", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const urls: string[] = [];
+    const client = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        urls.push(url);
+        const sse = [
+          "event: message_start",
+          'data: {"type":"message_start","message":{"content":[]}}',
+          "",
+          "event: content_block_delta",
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Which module "}}',
+          "",
+          "event: content_block_delta",
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"gets sharper tonight?"}}',
+          "",
+          "event: message_stop",
+          'data: {"type":"message_stop"}',
+          "",
+        ].join("\n");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+
+    const res = await client.generateGreeting({ locale: "en" });
+
+    expect(urls[0]).toBe("http://127.0.0.1:20128/v1/messages");
+    expect(res.ok).toBe(true);
+    expect(res.greeting).toBe("Which module gets sharper tonight?");
+    expect(res.model).toBe("haiku-lama");
+  });
+
+  it("greeting: /messages gagal (HTTP 500) lalu fallback /chat/completions JSON berhasil", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const urls: string[] = [];
+    const client = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        urls.push(url);
+        if (url.endsWith("/v1/messages")) {
+          return new Response(JSON.stringify({ error: "boom" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "Fallback headline works" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const res = await client.generateGreeting({ locale: "en" });
+
+    expect(urls).toEqual([
+      "http://127.0.0.1:20128/v1/messages",
+      "http://127.0.0.1:20128/v1/chat/completions",
+    ]);
+    expect(res.ok).toBe(true);
+    expect(res.greeting).toBe("Fallback headline works");
+  });
+
+  it("greeting: SSE OpenAI di /chat/completions (setelah /messages throw) diurai dari delta", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const client = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/v1/messages")) throw new Error("messages down");
+        const sse = [
+          'data: {"choices":[{"delta":{"content":"Streamed "}}]}',
+          "",
+          'data: {"choices":[{"delta":{"content":"headline here"}}]}',
+          "",
+          "data: [DONE]",
+          "",
+        ].join("\n");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+
+    const res = await client.generateGreeting({ locale: "en" });
+
+    expect(res.ok).toBe(true);
+    expect(res.greeting).toBe("Streamed headline here");
   });
 });

@@ -1,3 +1,4 @@
+import { userInfo } from "node:os";
 import { Hono } from "hono";
 import type { ServerConfig } from "./config.js";
 import { createAuthMiddleware } from "./auth.js";
@@ -116,6 +117,7 @@ import {
   updateRouterAliasesResultSchema,
   usageLimitsSchema,
   usageSummarySchema,
+  userProfileSchema,
   verifyRunResultSchema,
   welcomeGreetingResultSchema,
   workspaceFolderSchema,
@@ -768,6 +770,10 @@ export function createApp(deps: AppDeps): Hono {
     const cwd = c.req.query("cwd");
     const result = await getClaudeConfig(deps.config, cwd);
     return c.json(claudeConfigSummarySchema.parse(result));
+  });
+
+  app.get("/v1/user-profile", (c) => {
+    return c.json(userProfileSchema.parse({ username: userInfo().username }));
   });
 
   /* ---- Real Interactive PTY Terminals ---- */

@@ -246,6 +246,22 @@ describe("store.initializeFromBackend", () => {
     expect(useStore.getState().sessions).toStrictEqual(before);
   });
 
+  it("startup: hidrasi sesi server tetap di Welcome (activeSessionId kosong, bukan sesi pertama)", async () => {
+    useStore.setState({ sessions: [], activeSessionId: "", timelines: {}, openTabIds: [] });
+    vi.spyOn(client, "listSessions").mockResolvedValue({
+      sessions: [
+        { sessionId: "srv-9", cwd: "/home/dkaary/my-app", status: "idle" },
+      ],
+    });
+    vi.spyOn(
+      client as { getSessionHistory: NonNullable<BackendClient["getSessionHistory"]> },
+      "getSessionHistory",
+    ).mockRejectedValue(new Error("404 history"));
+    await useStore.getState().initializeFromBackend();
+    expect(useStore.getState().sessions).toHaveLength(1);
+    expect(useStore.getState().activeSessionId).toBe("");
+  });
+
   it("merge sesi server: sesi baru masuk, pendingPermission menjadi kartu pending, history gagal ditoleransi", async () => {
     vi.spyOn(client, "listSessions").mockResolvedValue({
       sessions: [
@@ -278,6 +294,75 @@ describe("store.initializeFromBackend", () => {
     );
     expect(item).toMatchObject({ toolUseId: "toolu_srv", status: "pending" });
   });
+
+  it("history sesi pulih menjadi item timeline (user, teks assistant, tool + hasil)", async () => {
+    vi.spyOn(client, "listSessions").mockResolvedValue({
+      sessions: [{ sessionId: "srv-hist", cwd: "/home/dkaary/my-app", status: "idle" }],
+    });
+    vi.spyOn(
+      client as { getSessionHistory: NonNullable<BackendClient["getSessionHistory"]> },
+      "getSessionHistory",
+    ).mockResolvedValue({
+      sessionId: "srv-hist",
+      entries: [
+        {
+          kind: "user",
+          uuid: "u-1",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "halo pulih" }],
+          },
+          raw: {},
+        },
+        {
+          kind: "assistant",
+          uuid: "a-1",
+          message: {
+            role: "assistant",
+            model: "model-x",
+            content: [{ type: "text", text: "hai pulih" }],
+          },
+          raw: {},
+        },
+        {
+          kind: "assistant",
+          uuid: "a-2",
+          message: {
+            role: "assistant",
+            model: "model-x",
+            content: [
+              { type: "tool_use", id: "toolu_hist", name: "Bash", input: { command: "ls" } },
+            ],
+          },
+          raw: {},
+        },
+        {
+          kind: "user",
+          uuid: "u-2",
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_hist", content: "ok" },
+            ],
+          },
+          raw: {},
+        },
+      ],
+    });
+    await useStore.getState().initializeFromBackend();
+
+    const items = useStore.getState().timelines["srv-hist"] ?? [];
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({ kind: "user", text: "halo pulih" });
+    expect(items[1]).toMatchObject({ kind: "text", text: "hai pulih", model: "model-x" });
+    expect(items[2]).toMatchObject({
+      kind: "tool",
+      toolUseId: "toolu_hist",
+      name: "Bash",
+      status: "done",
+      result: "ok",
+    });
+  });
 });
 
 describe("store router Fase 2A", () => {
@@ -303,6 +388,12 @@ describe("store router Fase 2A", () => {
   function setOnlineStatus(): void {
     useStore.setState({ routerStatus: { ...STATUS, aliases: { ...STATUS.aliases } } });
   }
+
+  // getWelcomeGreeting opsional di BackendClient; cast NonNullable agar
+  // spyOn terketik (objek client yang sama, hanya bentuk tipe dipertegas).
+  const greetingClient = client as BackendClient & {
+    getWelcomeGreeting: NonNullable<BackendClient["getWelcomeGreeting"]>;
+  };
 
   it("refreshRouterStatus sukses memperbarui state dan mengembalikan status", async () => {
     vi.spyOn(client, "getRouterStatus").mockResolvedValue(STATUS);
@@ -391,6 +482,51 @@ describe("store router Fase 2A", () => {
     expect(offline?.baseUrl).toBe(STATUS.baseUrl);
     expect(routerStatusAfterFailure(null, 1)).toBeNull();
     expect(routerStatusAfterFailure(null, ROUTER_OFFLINE_STREAK)?.online).toBe(false);
+  });
+
+  it("greeting kosong mempertahankan teks ready sebelumnya", async () => {
+    useStore.setState({
+      welcomeGreeting: { status: "ready", text: "Siap berkarya malam ini?", model: "m-greeting" },
+    });
+    vi.spyOn(greetingClient, "getWelcomeGreeting").mockResolvedValue({
+      ok: false,
+      model: "m-greeting",
+      latencyMs: null,
+      error: "9Router mengembalikan teks greeting kosong",
+    });
+
+    await useStore.getState().refreshWelcomeGreeting();
+
+    expect(useStore.getState().welcomeGreeting.text).toBe("Siap berkarya malam ini?");
+  });
+
+  it("greeting kosong tanpa teks sebelumnya menyisakan text null untuk headline Connecting", async () => {
+    useStore.setState({ welcomeGreeting: { status: "loading", text: null } });
+    vi.spyOn(greetingClient, "getWelcomeGreeting").mockResolvedValue({
+      ok: false,
+      latencyMs: null,
+      error: "9Router mengembalikan teks greeting kosong",
+    });
+
+    await useStore.getState().refreshWelcomeGreeting();
+
+    expect(useStore.getState().welcomeGreeting.text).toBeNull();
+  });
+
+  it("refreshRouterStatus offline mempertahankan teks greeting ready sebelumnya", async () => {
+    useStore.setState({
+      welcomeGreeting: { status: "ready", text: "Siap berkarya malam ini?" },
+    });
+    vi.spyOn(client, "getRouterStatus").mockResolvedValue({
+      ...STATUS,
+      online: false,
+      latencyMs: null,
+      error: "9Router tidak dapat dijangkau",
+    });
+
+    await useStore.getState().refreshRouterStatus();
+
+    expect(useStore.getState().welcomeGreeting.text).toBe("Siap berkarya malam ini?");
   });
 
   it("newSession meneruskan cwd/model/effort/permissionMode ke client.startSession", async () => {
@@ -718,5 +854,110 @@ describe("store router Fase 2A", () => {
     expect(useStore.getState().commandFeedback?.body).toContain("/swarm <tujuan>");
 
     delete (client as { resolveSlashCommand?: typeof resolveMock }).resolveSlashCommand;
+  });
+});
+
+describe("store toolPage & userProfile", () => {
+  it("openToolPage membuka halaman alat dan menutup SwarmBoard; setSwarmBoardOpen(true) menutup halaman alat", () => {
+    useStore.setState({ toolPage: null, swarmBoardOpen: true });
+    useStore.getState().openToolPage("skills");
+    expect(useStore.getState().toolPage).toBe("skills");
+    expect(useStore.getState().swarmBoardOpen).toBe(false);
+
+    useStore.getState().setSwarmBoardOpen(true);
+    expect(useStore.getState().swarmBoardOpen).toBe(true);
+    expect(useStore.getState().toolPage).toBeNull();
+  });
+
+  it("setActiveSession menutup halaman alat", () => {
+    useStore.setState({ toolPage: "mcp" });
+    useStore.getState().setActiveSession("s-auth");
+    expect(useStore.getState().toolPage).toBeNull();
+  });
+
+  it("openProjectPage membuka halaman proyek dan menutup halaman alat + SwarmBoard (mutual exclusion)", () => {
+    useStore.setState({ projectPagePath: null, toolPage: "skills", swarmBoardOpen: true });
+    useStore.getState().openProjectPage("/tmp/lain");
+    expect(useStore.getState().projectPagePath).toBe("/tmp/lain");
+    expect(useStore.getState().toolPage).toBeNull();
+    expect(useStore.getState().swarmBoardOpen).toBe(false);
+
+    useStore.getState().openToolPage("mcp");
+    expect(useStore.getState().projectPagePath).toBeNull();
+    expect(useStore.getState().toolPage).toBe("mcp");
+
+    useStore.getState().openProjectPage("/tmp/lain");
+    useStore.getState().setSwarmBoardOpen(true);
+    expect(useStore.getState().projectPagePath).toBeNull();
+    expect(useStore.getState().toolPage).toBeNull();
+
+    useStore.getState().openProjectPage("/tmp/lain");
+    useStore.getState().setActiveSession("s-auth");
+    expect(useStore.getState().projectPagePath).toBeNull();
+  });
+
+  it("toggleSessionPinned/toggleSessionUnread/moveSessionToProject bekerja; setActiveSession membersihkan unread", () => {
+    useStore.setState({
+      pinnedSessionIds: [],
+      unreadSessionIds: [],
+      sessions: [
+        { sessionId: "sx", cwd: "/tmp/a", title: "X", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "",
+    });
+    useStore.getState().toggleSessionPinned("sx");
+    expect(useStore.getState().pinnedSessionIds).toEqual(["sx"]);
+    useStore.getState().toggleSessionPinned("sx");
+    expect(useStore.getState().pinnedSessionIds).toEqual([]);
+
+    useStore.getState().toggleSessionUnread("sx");
+    expect(useStore.getState().unreadSessionIds).toEqual(["sx"]);
+    useStore.getState().setActiveSession("sx");
+    expect(useStore.getState().unreadSessionIds).toEqual([]);
+
+    useStore.getState().moveSessionToProject("sx", "/tmp/b");
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "sx")?.cwd).toBe("/tmp/b");
+  });
+
+  it("openProjectsPage membuka halaman daftar proyek dan menutup halaman alat/proyek/SwarmBoard", () => {
+    useStore.setState({ projectsPageOpen: false, toolPage: "skills", projectPagePath: "/tmp/x", swarmBoardOpen: true });
+    useStore.getState().openProjectsPage();
+    expect(useStore.getState().projectsPageOpen).toBe(true);
+    expect(useStore.getState().toolPage).toBeNull();
+    expect(useStore.getState().projectPagePath).toBeNull();
+    expect(useStore.getState().swarmBoardOpen).toBe(false);
+
+    // Halaman lain menutup daftar proyek.
+    useStore.getState().openProjectPage("/tmp/lain");
+    expect(useStore.getState().projectsPageOpen).toBe(false);
+    expect(useStore.getState().projectPagePath).toBe("/tmp/lain");
+
+    useStore.getState().openProjectsPage();
+    useStore.getState().openToolPage("mcp");
+    expect(useStore.getState().projectsPageOpen).toBe(false);
+    expect(useStore.getState().toolPage).toBe("mcp");
+
+    useStore.getState().openProjectsPage();
+    useStore.getState().setActiveSession("s-auth");
+    expect(useStore.getState().projectsPageOpen).toBe(false);
+  });
+
+  it("refreshUserProfile no-op aman di mock client (tanpa getUserProfile)", async () => {
+    useStore.setState({ userProfile: null });
+    await expect(useStore.getState().refreshUserProfile()).resolves.toBeUndefined();
+    expect(useStore.getState().userProfile).toBeNull();
+  });
+
+  it("refreshUserProfile menyimpan username dari client bila tersedia", async () => {
+    const profileMock = vi.fn().mockResolvedValue({ username: "dkaary" });
+    (client as { getUserProfile?: typeof profileMock }).getUserProfile = profileMock;
+    try {
+      await useStore.getState().refreshUserProfile();
+      expect(profileMock).toHaveBeenCalledTimes(1);
+      expect(useStore.getState().userProfile).toEqual({ username: "dkaary" });
+    } finally {
+      delete (client as { getUserProfile?: typeof profileMock }).getUserProfile;
+      useStore.setState({ userProfile: null });
+    }
   });
 });

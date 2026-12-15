@@ -40,6 +40,7 @@ Server bind **eksklusif `127.0.0.1`** (tidak dapat dioverride) pada port
 | `CLAUDE_GUI_TOKEN_FILE` | `~/.claude-gui/server-token` | File token (mode `0600`). FE lokal membacanya dari sini pada mode dev. |
 | `CLAUDE_GUI_ALLOWED_ROOTS` | cwd server | Daftar root yang boleh menjadi `cwd` sesi. Daftar dipisah `:` (Linux path separator), contoh: `CLAUDE_GUI_ALLOWED_ROOTS=/home/pengguna/proyek:/srv/proyek2`. Di luar root → 403. |
 | `CLAUDE_GUI_ALLOWED_ORIGINS` | — | Origin tambahan di luar bawaan dev (`5173`) dan origin server sendiri. |
+| `CLAUDE_GUI_SESSION_DB_FILE` | `~/.claude-gui/colony.db` | Registry sesi persisten (SQLite `node:sqlite`): metadata sesi agar daftar sesi pulih setelah restart dan engine di-respawn dengan resume `sdkSessionId`. Transkrip tetap JSONL Claude. |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Direktori transkrip JSONL untuk `/v1/sessions/:id/history`. |
 | `CLAUDE_GUI_LIVE_SDK` | (tidak aktif) | `1` menjalankan integration test SDK nyata (`test/live-sdk.test.ts`), selain itu test itu di-skip eksplisit. |
 
@@ -111,6 +112,11 @@ Catatan perilaku:
 - Event log per sesi in-memory dicap **5000 envelope** (buang dari depan).
   Klien yang tertinggal lebih dari cap harus memuat ulang dari
   `/v1/sessions/:id/history`, bukan replay.
+- Metadata sesi (registry) persisten di SQLite `CLAUDE_GUI_SESSION_DB_FILE`:
+  sesi pulih setelah restart; yang sebelumnya aktif mesinnya di-respawn
+  dengan resume ke `sdkSessionId`, yang `stopped`/`error` pulih tanpa
+  engine agar history tetap terbaca. Shutdown server (`stopAllSessions`)
+  tidak menandai sesi `stopped` — sesi tetap `idle` dan bisa dilanjutkan.
 - Sesi di luar registry untuk `messages`/`stop`/`history`/`events` → 404;
   pesan ke sesi stopped/error → 409.
 

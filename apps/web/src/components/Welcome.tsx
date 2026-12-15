@@ -4,16 +4,34 @@ import { useStore } from "../store/useStore";
 import { getLocaleStrings } from "../lib/i18n";
 import { Composer } from "./Composer";
 import { BrandMark } from "./BrandMark";
+import type { UiSession } from "../lib/transport/types";
 
-const MAX_VISIBLE_PROJECTS = 4;
+const MAX_VISIBLE_PROJECTS = 3;
+
+/** Waktu aktivitas terakhir sesi untuk peringkat recency proyek. */
+function sessionTimestamp(session: UiSession): number {
+  if (session.lastActivityAt) {
+    const parsed = Date.parse(session.lastActivityAt);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  const label = session.updatedLabel.trim().toLowerCase().replace(/\s+ago$/, "");
+  if (label === "now") return Date.now();
+  const match = /^(\d+)([mhd])$/.exec(label);
+  if (match) {
+    const amount = Number(match[1]);
+    const unitMs = match[2] === "m" ? 60_000 : match[2] === "h" ? 3_600_000 : 86_400_000;
+    return Date.now() - amount * unitMs;
+  }
+  return Number.NEGATIVE_INFINITY;
+}
 
 export function Welcome() {
   const workspaces = useStore((s) => s.workspaces);
+  const sessions = useStore((s) => s.sessions);
   const newSessionOptions = useStore((s) => s.newSessionOptions);
   const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
+  const openProjectPage = useStore((s) => s.openProjectPage);
   const welcomeGreeting = useStore((s) => s.welcomeGreeting);
-  const refreshWelcomeGreeting = useStore((s) => s.refreshWelcomeGreeting);
-  const refreshRouterStatus = useStore((s) => s.refreshRouterStatus);
   const locale = useStore((s) => s.locale);
   const t = getLocaleStrings(locale);
 
@@ -21,58 +39,57 @@ export function Welcome() {
 
   const selectedCwd = newSessionOptions.cwd;
 
-  // Keep selected project visible in primary row (max 4 chips)
-  const visibleWorkspaces = (() => {
-    const base = workspaces.slice(0, MAX_VISIBLE_PROJECTS);
-    if (selectedCwd && !base.some((w) => w.path === selectedCwd)) {
-      const chosen = workspaces.find((w) => w.path === selectedCwd);
-      if (chosen) {
-        return [chosen, ...base.slice(0, MAX_VISIBLE_PROJECTS - 1)];
-      }
-    }
-    return base;
-  })();
-  const overflowWorkspaces = workspaces.filter(
-    (w) => !visibleWorkspaces.some((v) => v.path === w.path),
-  );
+  // Tampilkan maksimal 3 proyek terbaru dipakai: proyek terpilih di depan,
+  // lalu urut aktivitas sesi terakhir per cwd (tanpa sesi mengikuti urutan daftar).
+  const latestByCwd = new Map<string, number>();
+  for (const session of sessions) {
+    const ts = sessionTimestamp(session);
+    const prev = latestByCwd.get(session.cwd);
+    if (prev === undefined || ts > prev) latestByCwd.set(session.cwd, ts);
+  }
+  const rankedWorkspaces = workspaces
+    .map((ws, index) => ({ ws, index, ts: latestByCwd.get(ws.path) ?? Number.NEGATIVE_INFINITY }))
+    .sort((a, b) => {
+      const aSelected = selectedCwd && a.ws.path === selectedCwd ? 0 : 1;
+      const bSelected = selectedCwd && b.ws.path === selectedCwd ? 0 : 1;
+      if (aSelected !== bSelected) return aSelected - bSelected;
+      if (a.ts !== b.ts) return b.ts - a.ts;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.ws);
+  const visibleWorkspaces = rankedWorkspaces.slice(0, MAX_VISIBLE_PROJECTS);
+  const overflowWorkspaces = rankedWorkspaces.slice(MAX_VISIBLE_PROJECTS);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col items-center justify-center px-6 py-12">
         <BrandMark size={38} />
 
-        {welcomeGreeting.status === "ready" && welcomeGreeting.text ? (
+        {/* Kebijakan headline: selama belum ada teks greeting yang berhasil
+            diambil, headline tetap Connecting. Kegagalan greeting (termasuk
+            teks kosong) tidak menampilkan Offline/Retry di sini; status
+            offline tetap terlihat di StatusBar. Teks yang sempat ready
+            dipertahankan ditampilkan apa adanya. */}
+        {welcomeGreeting.text ? (
           <h1 className="mt-4 text-center font-display text-[32px] font-normal leading-[40px] tracking-[-0.01em] text-ink">
             {welcomeGreeting.text}
           </h1>
-        ) : welcomeGreeting.status === "error" ? (
-          <div className="mt-4 flex flex-col items-center gap-1.5 text-center" role="status">
-            <h1 className="font-display text-[30px] font-normal leading-[38px] tracking-[-0.01em] text-danger">
-              {t.welcome.routerErrorTitle}
-            </h1>
-            <div className="flex flex-wrap items-center justify-center gap-2 text-[12px] text-ink3">
-              <span>{welcomeGreeting.error ?? "9Router tidak dapat dijangkau"}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void refreshRouterStatus();
-                  void refreshWelcomeGreeting();
-                }}
-                className="rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
-              >
-                {t.welcome.retryGreeting}
-              </button>
-            </div>
-          </div>
         ) : (
           <h1 className="mt-4 animate-pulse text-center font-display text-[32px] font-normal leading-[40px] tracking-[-0.01em] text-ink3">
             {t.welcome.connectingRouter}
           </h1>
         )}
 
-        {/* Single row of project chips (max 4 + More…) */}
+        <div className="mt-6 w-full">
+          <Composer />
+        </div>
+
+        {/* Chips proyek (maks. 3 terbaru + More…) di bawah Composer, di bawah baris High */}
         {visibleWorkspaces.length > 0 && (
-          <div className="relative mt-6 flex max-w-full flex-nowrap items-center justify-center gap-1.5 overflow-visible">
+          <div
+            data-welcome-project-chips="true"
+            className="relative mt-3 flex max-w-full flex-nowrap items-center justify-center gap-1.5 overflow-visible"
+          >
             {visibleWorkspaces.map((ws) => {
               const selected = selectedCwd === ws.path;
               return (
@@ -122,7 +139,7 @@ export function Welcome() {
                     />
                     <div
                       role="menu"
-                      className="absolute right-0 top-full z-30 mt-1.5 max-h-[220px] w-[240px] overflow-y-auto rounded-xl border border-line bg-surface p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
+                      className="absolute bottom-full right-0 z-30 mb-1.5 max-h-[220px] w-[240px] overflow-y-auto rounded-xl border border-line bg-surface p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.35)]"
                     >
                       {overflowWorkspaces.map((ws) => (
                         <button
@@ -131,6 +148,7 @@ export function Welcome() {
                           role="menuitem"
                           onClick={() => {
                             setNewSessionOptions({ cwd: ws.path });
+                            openProjectPage(ws.path);
                             setMoreOpen(false);
                           }}
                           title={ws.path}
@@ -147,10 +165,6 @@ export function Welcome() {
             )}
           </div>
         )}
-
-        <div className="mt-6 w-full">
-          <Composer />
-        </div>
       </div>
     </div>
   );

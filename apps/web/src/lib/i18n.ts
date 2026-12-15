@@ -11,6 +11,13 @@ export interface LocaleStrings {
     recent: string;
     openFolder: string;
     noProjects: string;
+    noProjectSessions: string;
+    sessionActions: string;
+    markUnread: string;
+    markRead: string;
+    pin: string;
+    unpin: string;
+    addToProject: string;
     filterAll: string;
     filterWaiting: string;
     filterRunning: string;
@@ -52,8 +59,6 @@ export interface LocaleStrings {
   };
   welcome: {
     connectingRouter: string;
-    routerErrorTitle: string;
-    retryGreeting: string;
     subtitle: string;
     moreProjects: string;
     openFolder: string;
@@ -108,6 +113,13 @@ const EN: LocaleStrings = {
     recent: "Sessions",
     openFolder: "Open folder…",
     noProjects: "No projects yet",
+    noProjectSessions: "No sessions in this project yet",
+    sessionActions: "Session actions",
+    markUnread: "Mark as unread",
+    markRead: "Mark as read",
+    pin: "Pin",
+    unpin: "Unpin",
+    addToProject: "Add to project",
     filterAll: "All",
     filterWaiting: "Waiting",
     filterRunning: "Running",
@@ -149,8 +161,6 @@ const EN: LocaleStrings = {
   },
   welcome: {
     connectingRouter: "Connecting to 9Router…",
-    routerErrorTitle: "9Router Offline",
-    retryGreeting: "Retry",
     subtitle: "Pick a project folder and describe your goal.",
     moreProjects: "More…",
     openFolder: "Open Folder…",
@@ -206,6 +216,13 @@ const ID: LocaleStrings = {
     recent: "Sesi",
     openFolder: "Buka folder…",
     noProjects: "Belum ada proyek",
+    noProjectSessions: "Belum ada sesi di proyek ini",
+    sessionActions: "Aksi sesi",
+    markUnread: "Tandai belum dibaca",
+    markRead: "Tandai sudah dibaca",
+    pin: "Sematkan",
+    unpin: "Lepas sematan",
+    addToProject: "Tambahkan ke proyek",
     filterAll: "Semua",
     filterWaiting: "Menunggu",
     filterRunning: "Berjalan",
@@ -247,8 +264,6 @@ const ID: LocaleStrings = {
   },
   welcome: {
     connectingRouter: "Menghubungkan ke 9Router…",
-    routerErrorTitle: "9Router Offline",
-    retryGreeting: "Coba lagi",
     subtitle: "Pilih folder proyek lalu tulis tugas atau pertanyaan Anda.",
     moreProjects: "Lainnya…",
     openFolder: "Buka Folder…",

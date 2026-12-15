@@ -93,3 +93,31 @@ export function PanelRightIcon({
     </svg>
   );
 }
+
+/** Tombol toggle panel kiri. Ikon selalu diam (tidak ada animasi orbit). */
+export function PanelLeftToggleButton({
+  filled = false,
+  onClick,
+  title,
+  ariaLabel,
+  ariaPressed,
+}: {
+  filled?: boolean;
+  onClick: () => void;
+  title?: string;
+  ariaLabel?: string;
+  ariaPressed?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      aria-label={ariaLabel ?? title}
+      aria-pressed={ariaPressed}
+      className="relative grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
+    >
+      <PanelLeftIcon size={19} filled={filled} />
+    </button>
+  );
+}

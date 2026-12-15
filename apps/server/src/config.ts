@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { defaultSessionDbFile } from "./session-store.js";
 
 /**
  * Konfigurasi server dari environment.
@@ -27,6 +28,10 @@ import { dirname, resolve } from "node:path";
  *  - Allowed origins: bawaan dev (127.0.0.1:5173, localhost:5173) + server
  *    sendiri (127.0.0.1:<port>) + CLAUDE_GUI_ALLOWED_ORIGINS tambahan.
  *  - Event log per sesi in-memory, dicap 5000 envelope (buang dari depan).
+ *  - Registry sesi persisten SQLite: CLAUDE_GUI_SESSION_DB_FILE, default
+ *    ~/.claude-gui/colony.db (metadata sesi saja; transkrip tetap JSONL
+ *    Claude). Diaktifkan SessionManager hanya untuk server nyata
+ *    (tanpa createEngine suntikan) atau bila store/path diinjeksikan eksplisit.
  */
 
 export interface ServerConfig {
@@ -37,6 +42,7 @@ export interface ServerConfig {
   allowedRoots: string[];
   allowedOrigins: string[];
   projectsDir: string;
+  sessionDbFile: string;
   settingsFile: string;
   webDistDir: string;
   /**
@@ -58,6 +64,7 @@ export interface LoadConfigOverrides {
   webDistDir?: string;
   settingsFile?: string;
   tokenFile?: string;
+  sessionDbFile?: string;
   claudeExecutable?: string;
 }
 
@@ -152,6 +159,7 @@ export function loadConfig(
     allowedRoots,
     allowedOrigins,
     projectsDir,
+    sessionDbFile: resolve(overrides?.sessionDbFile ?? defaultSessionDbFile(env)),
     settingsFile: resolve(overrides?.settingsFile ?? defaultSettingsFile(env)),
     webDistDir,
     ...(overrides?.claudeExecutable !== undefined

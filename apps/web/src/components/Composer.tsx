@@ -48,6 +48,7 @@ import {
   type SessionPermissionMode,
 } from "../lib/transport/types";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
+import { ContextRing } from "./ContextRing";
 
 const EMPTY_ATTACHMENTS: string[] = [];
 const EMPTY_IMAGES: ImageAttachment[] = [];
@@ -649,19 +650,7 @@ export function Composer() {
         <div className="flex flex-wrap items-center gap-2 rounded-[12px] border border-line bg-side px-3 py-1.5 text-[11px]">
           {sessionContext && activeSessionId && (
             <>
-              <span className="text-ink3">Context</span>
-              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-elev">
-                <div
-                  className={`h-full rounded-full transition-all ${
-                    sessionContext.usagePct >= 85
-                      ? "bg-danger"
-                      : sessionContext.usagePct >= 70
-                        ? "bg-warning"
-                        : "bg-primary"
-                  }`}
-                  style={{ width: `${Math.max(4, Math.min(100, sessionContext.usagePct))}%` }}
-                />
-              </div>
+              <ContextRing pct={sessionContext.usagePct} size={15} />
               <span className="font-mono text-ink2">
                 {sessionContext.usagePct}% ({formatCompactTokens(sessionContext.estimatedTokens)}/
                 {formatCompactTokens(sessionContext.contextBudget)})
@@ -1111,7 +1100,7 @@ export function Composer() {
           className="max-h-[200px] min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[24px] text-ink outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none placeholder:text-ink3"
         />
 
-        {/* Inside container: ONLY +, Folder, Model (left) + Send/Stop (right) */}
+        {/* Inside container: ONLY +, Model, Folder (left) + Send/Stop (right) */}
         <div className="relative mt-1.5 flex flex-wrap items-center justify-between gap-2">
           <div className="relative z-20 flex flex-wrap items-center gap-1">
             {/* + Attach (file, image, @ reference) */}
@@ -1170,81 +1159,6 @@ export function Composer() {
                     <FileCode2 size={13} strokeWidth={1.5} className="text-ink3" />
                     <span>Insert @ reference</span>
                   </button>
-                </div>
-              )}
-            </div>
-
-            {/* Project / cwd */}
-            <div className="relative">
-              <Pill
-                icon={<Folder size={13} strokeWidth={1.5} />}
-                label={projectPillLabel}
-                title={`Workspace: ${session?.cwd ?? newSessionOptions.cwd}`}
-                tone="neutral"
-                expanded={openMenu === "project"}
-                onClick={() => toggleMenu("project")}
-              />
-              {openMenu === "project" && (
-                <div className={popoverClass} role="dialog" aria-label="Pilih folder proyek">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[11px] font-medium text-ink2">Folder proyek</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        void openFolderDialog();
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-1 text-[11px] font-medium text-ink hover:border-primary-border hover:text-primary"
-                    >
-                      <FolderOpen size={12} strokeWidth={1.5} />
-                      Browse…
-                    </button>
-                  </div>
-                  {workspaces.length > 0 && (
-                    <div className="mb-2 max-h-[160px] space-y-0.5 overflow-y-auto border-b border-line pb-2">
-                      {workspaces.map((ws) => (
-                        <button
-                          key={ws.path}
-                          type="button"
-                          onClick={() => choose({ cwd: ws.path })}
-                          className={`${optionClass} ${newSessionOptions.cwd === ws.path ? "bg-elev text-ink" : ""}`}
-                        >
-                          <Folder size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
-                          <span className="min-w-0 flex-1 truncate">{ws.name}</span>
-                          {ws.branch && (
-                            <span className="shrink-0 font-mono text-[10px] text-info">{ws.branch}</span>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <label htmlFor="composer-cwd" className="mb-1 block text-[11px] text-ink3">
-                    Atau ketik path absolut
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      id="composer-cwd"
-                      value={cwdDraft}
-                      onChange={(e) => setCwdDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          applyCwd();
-                        }
-                      }}
-                      spellCheck={false}
-                      placeholder="/home/dkaary/Documents/Code/..."
-                      className="h-8 min-w-0 flex-1 rounded-lg border border-line2 bg-well px-2.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
-                    />
-                    <button
-                      type="button"
-                      onClick={applyCwd}
-                      disabled={!cwdDraft.trim()}
-                      className="rounded-lg bg-primary px-2.5 text-[11px] font-medium text-on-primary disabled:bg-elev disabled:text-ink3"
-                    >
-                      OK
-                    </button>
-                  </div>
                 </div>
               )}
             </div>
@@ -1325,7 +1239,82 @@ export function Composer() {
               )}
             </div>
 
-            {/* End of inside-container controls (+, folder, model) */}
+            {/* Project / cwd */}
+            <div className="relative">
+              <Pill
+                icon={<Folder size={13} strokeWidth={1.5} />}
+                label={projectPillLabel}
+                title={`Workspace: ${session?.cwd ?? newSessionOptions.cwd}`}
+                tone="neutral"
+                expanded={openMenu === "project"}
+                onClick={() => toggleMenu("project")}
+              />
+              {openMenu === "project" && (
+                <div className={popoverClass} role="dialog" aria-label="Pilih folder proyek">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-ink2">Folder proyek</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void openFolderDialog();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-1 text-[11px] font-medium text-ink hover:border-primary-border hover:text-primary"
+                    >
+                      <FolderOpen size={12} strokeWidth={1.5} />
+                      Browse…
+                    </button>
+                  </div>
+                  {workspaces.length > 0 && (
+                    <div className="mb-2 max-h-[160px] space-y-0.5 overflow-y-auto border-b border-line pb-2">
+                      {workspaces.map((ws) => (
+                        <button
+                          key={ws.path}
+                          type="button"
+                          onClick={() => choose({ cwd: ws.path })}
+                          className={`${optionClass} ${newSessionOptions.cwd === ws.path ? "bg-elev text-ink" : ""}`}
+                        >
+                          <Folder size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                          <span className="min-w-0 flex-1 truncate">{ws.name}</span>
+                          {ws.branch && (
+                            <span className="shrink-0 font-mono text-[10px] text-info">{ws.branch}</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <label htmlFor="composer-cwd" className="mb-1 block text-[11px] text-ink3">
+                    Atau ketik path absolut
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      id="composer-cwd"
+                      value={cwdDraft}
+                      onChange={(e) => setCwdDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          applyCwd();
+                        }
+                      }}
+                      spellCheck={false}
+                      placeholder="/home/dkaary/Documents/Code/..."
+                      className="h-8 min-w-0 flex-1 rounded-lg border border-line2 bg-well px-2.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
+                    />
+                    <button
+                      type="button"
+                      onClick={applyCwd}
+                      disabled={!cwdDraft.trim()}
+                      className="rounded-lg bg-primary px-2.5 text-[11px] font-medium text-on-primary disabled:bg-elev disabled:text-ink3"
+                    >
+                      OK
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* End of inside-container controls (+, model, folder) */}
           </div>
 
           <div className="relative z-20 flex items-center gap-1.5">

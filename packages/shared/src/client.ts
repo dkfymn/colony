@@ -16,6 +16,7 @@ import type {
   ListWorkspacesResult,
   TerminalCreateResult,
   TerminalEvent,
+  UserProfile,
   WorkspaceFolder,
 } from "./workspace.js";
 import type {
@@ -390,6 +391,8 @@ export interface BackendClient {
   readWorkspaceFile?(cwd: string, path: string): Promise<FileContentResult>;
   /** Konfigurasi Claude lokal (permissions, MCP, skills, CLAUDE.md — tanpa secret). */
   getClaudeConfig?(cwd?: string): Promise<ClaudeConfigSummary>;
+  /** Profil user OS lokal (username untuk chip footer sidebar). */
+  getUserProfile?(): Promise<UserProfile>;
   /** Terminal PTY interaktif lokal di cwd proyek. */
   createTerminal?(input: { cwd: string; cols?: number; rows?: number }): Promise<TerminalCreateResult>;
   subscribeTerminal?(terminalId: string, onEvent: (ev: TerminalEvent) => void): Unsubscribe;

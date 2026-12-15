@@ -99,6 +99,11 @@ export const claudeConfigSummarySchema = z.object({
 });
 export type ClaudeConfigSummary = z.infer<typeof claudeConfigSummarySchema>;
 
+export const userProfileSchema = z.object({
+  username: z.string(),
+});
+export type UserProfile = z.infer<typeof userProfileSchema>;
+
 export const terminalCreateResultSchema = z.object({
   terminalId: z.string(),
   cwd: z.string(),

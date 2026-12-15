@@ -83,7 +83,7 @@
   - Top-left corner (only appears smoothly when Left Sidebar is closed): floating `PanelLeft` toggle icon + `Colony` wordmark.
   - Vertically centered hero stack (`max-w-[768px]`):
     1. Bare **L2 Swarm Cluster** mark (`38px`).
-    2. Live AI-generated serif headline (`Newsreader 32px`) fetched from 9Router on every app launch — displays red `9Router Offline` + error + `Retry` button when 9Router is unreachable.
+    2. Live AI-generated serif headline (`Newsreader 32px`) fetched from 9Router on every app launch — while no greeting text has been fetched yet, the headline stays `Connecting to 9Router…` (a failed/empty greeting never shows `9Router Offline` or `Retry` here; offline status remains in the StatusBar, and a previously fetched greeting stays displayed).
     3. Single row of up to 4 workspace project chips (`folder` + name + mono branch, neutral active elevation `#3A3A37`, `+ More…` dropdown; NO `Open Folder` button).
     4. **Prompt Composer Card** (`rounded-[18px]`, `#30302E`, single calm `#3E3E3A` border with NO orange focus border/glow on click):
        - Borderless textarea (`15px`, placeholder `"Message, @ for context, / for commands"`).

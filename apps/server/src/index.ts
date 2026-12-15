@@ -71,6 +71,7 @@ export async function startServer(options?: StartServerOptions): Promise<Started
     if (closed) return;
     closed = true;
     sessions.stopAllSessions();
+    sessions.close();
     terminals.closeAll();
     await new Promise<void>((resolveClose) => {
       server.close(() => resolveClose());

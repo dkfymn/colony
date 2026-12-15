@@ -113,6 +113,64 @@ function extractAnthropicContent(body: unknown): string {
     .join("\n");
 }
 
+/**
+ * Ekstrak teks greeting dari body respons router dalam bentuk apa pun:
+ * JSON Anthropic/OpenAI, SSE Anthropic (delta `text_delta` diakumulasi),
+ * atau SSE OpenAI (`choices[].delta.content`, diakhiri `[DONE]`).
+ * 9Router menjawab `/v1/messages` sebagai SSE (`text/event-stream`)
+ * meskipun `stream` tidak diminta, jadi `.json()` langsung akan throw
+ * dan greeting yang sebenarnya berhasil ikut gagal.
+ */
+function extractGreetingText(bodyText: string): string {
+  const trimmed = bodyText.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return extractAnthropicContent(parsed) || extractOpenAiContent(parsed);
+    } catch {
+      return "";
+    }
+  }
+  let text = "";
+  for (const line of bodyText.split(/\r?\n/)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine.startsWith("data:")) continue;
+    const payload = trimmedLine.slice("data:".length).trim();
+    if (!payload || payload === "[DONE]") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload) as unknown;
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const delta = parsed["delta"];
+    if (
+      parsed["type"] === "content_block_delta" &&
+      isRecord(delta) &&
+      delta["type"] === "text_delta" &&
+      typeof delta["text"] === "string"
+    ) {
+      text += delta["text"];
+      continue;
+    }
+    const choices = parsed["choices"];
+    if (Array.isArray(choices)) {
+      const first = choices[0] as unknown;
+      if (isRecord(first)) {
+        const choiceDelta = first["delta"];
+        if (isRecord(choiceDelta) && typeof choiceDelta["content"] === "string") {
+          text += choiceDelta["content"];
+        } else if (typeof first["text"] === "string") {
+          text += first["text"];
+        }
+      }
+    }
+  }
+  return text;
+}
+
 function timeContextLabel(ms: number): { period: string; weekday: string } {
   const d = new Date(ms);
   const hour = d.getHours();
@@ -395,9 +453,59 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
 
       const userPrompt = `${langInstruction} Local context: ${weekday} ${period}. Fresh variation seed: ${nonce}.`;
 
-      try {
-        // 1. Jalur utama: OpenAI-compatible POST /v1/chat/completions
-        let response = await fetchImpl(`${v1Base}/chat/completions`, {
+      // Dua transport dicoba berurutan; kegagalan satu transport
+      // (throw/timeout, HTTP non-ok, atau teks kosong) tidak langsung
+      // menyerah — transport berikutnya tetap dicoba. Urutan Anthropic
+      // dulu karena konfigurasi router berbentuk Anthropic
+      // (ANTHROPIC_BASE_URL/token/alias ANTHROPIC_DEFAULT_*_MODEL) dan
+      // 9Router menjawab /v1/messages dengan SSE yang berhasil untuk
+      // model terpilih, sedangkan /chat/completions pada model yang sama
+      // dapat gagal HTTP setelah jauh melampaui timeout greeting.
+      type AttemptOutcome =
+        | { kind: "text"; text: string }
+        | { kind: "http"; status: number }
+        | { kind: "threw" };
+      const attempt = async (call: () => Promise<Response>): Promise<AttemptOutcome> => {
+        try {
+          const response = await call();
+          if (!response.ok) return { kind: "http", status: response.status };
+          return { kind: "text", text: extractGreetingText(await response.text()) };
+        } catch {
+          return { kind: "threw" };
+        }
+      };
+      const latencyNow = (): number => Math.max(0, Math.round(now() - started));
+
+      // 1. Jalur utama: Anthropic POST /v1/messages (JSON atau SSE)
+      const anthropic = await attempt(() =>
+        fetchImpl(`${v1Base}/messages`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            ...(snapshot.token !== undefined ? { "x-api-key": snapshot.token } : {}),
+            ...authHeaders(snapshot),
+          },
+          body: JSON.stringify({
+            model: modelId,
+            max_tokens: 96,
+            temperature: 1.0,
+            system: systemPrompt,
+            messages: [{ role: "user", content: userPrompt }],
+          }),
+          signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
+        }),
+      );
+      if (anthropic.kind === "text") {
+        const greeting = sanitizeGreetingText(anthropic.text);
+        if (greeting) {
+          return { ok: true, greeting, model: modelId, latencyMs: latencyNow() };
+        }
+      }
+
+      // 2. Fallback: OpenAI-compatible POST /v1/chat/completions (JSON atau SSE)
+      const openAi = await attempt(() =>
+        fetchImpl(`${v1Base}/chat/completions`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -413,74 +521,39 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
             ],
           }),
           signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
-        });
-
-        let rawText = "";
-        if (response.ok) {
-          const json = (await response.json()) as unknown;
-          rawText = extractOpenAiContent(json);
-        } else if (response.status === 404 || response.status === 405) {
-          // 2. Fallback kompatibilitas Anthropic POST /v1/messages
-          response = await fetchImpl(`${v1Base}/messages`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "anthropic-version": "2023-06-01",
-              ...(snapshot.token !== undefined ? { "x-api-key": snapshot.token } : {}),
-              ...authHeaders(snapshot),
-            },
-            body: JSON.stringify({
-              model: modelId,
-              max_tokens: 96,
-              temperature: 1.0,
-              system: systemPrompt,
-              messages: [{ role: "user", content: userPrompt }],
-            }),
-            signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
-          });
-          if (!response.ok) {
-            return {
-              ok: false,
-              model: modelId,
-              latencyMs: null,
-              error: `9Router merespons HTTP ${String(response.status)}`,
-            };
-          }
-          const json = (await response.json()) as unknown;
-          rawText = extractAnthropicContent(json);
-        } else {
-          return {
-            ok: false,
-            model: modelId,
-            latencyMs: null,
-            error: `9Router merespons HTTP ${String(response.status)}`,
-          };
+        }),
+      );
+      if (openAi.kind === "text") {
+        const greeting = sanitizeGreetingText(openAi.text);
+        if (greeting) {
+          return { ok: true, greeting, model: modelId, latencyMs: latencyNow() };
         }
+      }
 
-        const greeting = sanitizeGreetingText(rawText);
-        if (!greeting) {
-          return {
-            ok: false,
-            model: modelId,
-            latencyMs: Math.max(0, Math.round(now() - started)),
-            error: "9Router mengembalikan teks greeting kosong",
-          };
-        }
-
-        return {
-          ok: true,
-          greeting,
-          model: modelId,
-          latencyMs: Math.max(0, Math.round(now() - started)),
-        };
-      } catch {
+      const httpStatus =
+        openAi.kind === "http" ? openAi.status : anthropic.kind === "http" ? anthropic.status : undefined;
+      if (httpStatus !== undefined) {
         return {
           ok: false,
           model: modelId,
-          latencyMs: null,
-          error: "9Router tidak dapat dijangkau",
+          latencyMs: latencyNow(),
+          error: `9Router merespons HTTP ${String(httpStatus)}`,
         };
       }
+      if (anthropic.kind === "text" || openAi.kind === "text") {
+        return {
+          ok: false,
+          model: modelId,
+          latencyMs: latencyNow(),
+          error: "9Router mengembalikan teks greeting kosong",
+        };
+      }
+      return {
+        ok: false,
+        model: modelId,
+        latencyMs: null,
+        error: "9Router tidak dapat dijangkau",
+      };
     },
   };
 }

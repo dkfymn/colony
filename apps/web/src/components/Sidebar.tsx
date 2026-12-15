@@ -1,19 +1,20 @@
 import { useMemo, useState } from "react";
 import {
-  ChevronDown,
+  Check,
   ChevronRight,
+  EllipsisVertical,
   Folder,
-  FolderOpen,
   FolderPlus,
   Loader2,
-  Moon,
+  Mail,
+  MailOpen,
   Pencil,
+  Pin,
   Plug,
   Plus,
   Search,
   Settings,
   Sparkles,
-  Sun,
   Trash2,
   X,
   XCircle,
@@ -21,9 +22,9 @@ import {
 import { useStore } from "../store/useStore";
 import { getLocaleStrings } from "../lib/i18n";
 import { projectLabel, type UiSession } from "../lib/transport/types";
-import { PanelLeftIcon } from "./PanelToggleIcons";
+import { PanelLeftToggleButton } from "./PanelToggleIcons";
 
-function SessionStatusDot({ session, active }: { session: UiSession; active: boolean }) {
+export function SessionStatusDot({ session, active }: { session: UiSession; active: boolean }) {
   switch (session.status) {
     case "running":
       return <Loader2 size={13} strokeWidth={1.7} className="shrink-0 animate-spin text-success" />;
@@ -46,43 +47,64 @@ function SessionStatusDot({ session, active }: { session: UiSession; active: boo
   }
 }
 
-export function Sidebar() {
+export function Sidebar({
+  hideHeader = false,
+}: {
+  /** Desktop App memasang satu header Colony stationary di luar panel (meniru toggle kanan), jadi header internal disembunyikan dan diganti spacer seukuran header agar konten tidak bergeser. Mobile drawer tetap memakai header internal. */
+  hideHeader?: boolean;
+} = {}) {
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const sessions = useStore((s) => s.sessions);
   const workspaces = useStore((s) => s.workspaces);
-  const newSessionOptions = useStore((s) => s.newSessionOptions);
-  const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
-  const openFolderDialog = useStore((s) => s.openFolderDialog);
+  const pinnedSessionIds = useStore((s) => s.pinnedSessionIds);
+  const unreadSessionIds = useStore((s) => s.unreadSessionIds);
+  const toggleSessionPinned = useStore((s) => s.toggleSessionPinned);
+  const toggleSessionUnread = useStore((s) => s.toggleSessionUnread);
+  const moveSessionToProject = useStore((s) => s.moveSessionToProject);
   const activeSessionId = useStore((s) => s.activeSessionId);
   const setActiveSession = useStore((s) => s.setActiveSession);
   const newSession = useStore((s) => s.newSession);
   const deleteSession = useStore((s) => s.deleteSession);
   const renameSession = useStore((s) => s.renameSession);
-  const theme = useStore((s) => s.theme);
-  const setTheme = useStore((s) => s.setTheme);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
-  const openSettingsRail = useStore((s) => s.openSettingsRail);
+  const toolPage = useStore((s) => s.toolPage);
+  const openToolPage = useStore((s) => s.openToolPage);
+  const projectsPageOpen = useStore((s) => s.projectsPageOpen);
+  const openProjectsPage = useStore((s) => s.openProjectsPage);
+  const userProfile = useStore((s) => s.userProfile);
   const setSwarmBoardOpen = useStore((s) => s.setSwarmBoardOpen);
   const locale = useStore((s) => s.locale);
   const t = getLocaleStrings(locale);
 
   const [searchOpen, setSearchOpen] = useState(false);
-  const [projectsOpen, setProjectsOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
+  const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
+  const [projectSubmenuOpen, setProjectSubmenuOpen] = useState(false);
 
-  const activeCwd = newSessionOptions.cwd;
+  const closeSessionMenu = () => {
+    setMenuSessionId(null);
+    setProjectSubmenuOpen(false);
+  };
+
+  const username = userProfile?.username ?? "user";
 
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return sessions;
-    return sessions.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        projectLabel(s.cwd).toLowerCase().includes(q),
-    );
-  }, [sessions, query]);
+    const matched = !q
+      ? sessions
+      : sessions.filter(
+          (s) =>
+            s.title.toLowerCase().includes(q) ||
+            projectLabel(s.cwd).toLowerCase().includes(q),
+        );
+    // Sesi yang disematkan selalu di atas daftar.
+    return [...matched].sort((a, b) => {
+      const rank = (id: string) => (pinnedSessionIds.includes(id) ? 0 : 1);
+      return rank(a.sessionId) - rank(b.sessionId);
+    });
+  }, [sessions, query, pinnedSessionIds]);
 
   const commitRename = (sessionId: string) => {
     if (editTitle.trim()) void renameSession(sessionId, editTitle);
@@ -90,40 +112,44 @@ export function Sidebar() {
   };
 
   const navItemClass =
-    "flex h-10 w-full items-center gap-3 rounded-lg bg-transparent px-3 text-left text-[15px] transition-colors hover:bg-hov";
+    "flex h-10 w-full items-center gap-3 rounded-lg bg-transparent pl-2 pr-3 text-left text-[15px] transition-colors hover:bg-hov";
+  // Kotak ikon seragam 20px: pusat semua ikon nav identik (28px dari tepi kiri
+  // panel = pusat ikon toggle header), walau lebar visual glyph berbeda-beda.
+  const navIconClass = "grid h-5 w-5 shrink-0 place-items-center";
 
   return (
     <div className="flex h-full w-full flex-col bg-side">
-      {/* Top header integrated cleanly inside left sidebar (no full-width top bar) */}
-      <div className="flex h-[52px] shrink-0 items-center gap-[7px] px-3 pb-1.5 pt-2.5">
-        <button
-          type="button"
-          onClick={toggleSidebar}
-          title={t.topbar.toggleSidebar}
-          aria-label={t.topbar.toggleSidebar}
-          className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
-        >
-          <PanelLeftIcon size={19} filled />
-        </button>
+      {/* Top header integrated cleanly inside left sidebar (no full-width top bar).
+          Desktop: App menggambar header stationary yang sama di luar panel
+          (hideHeader) agar ikon + teks Colony tidak ikut animasi glide panel. */}
+      {hideHeader ? (
+        <div className="h-[56px] shrink-0" aria-hidden="true" />
+      ) : (
+        <div className="flex shrink-0 items-center gap-[7px] px-3 pb-[14px] pt-2.5">
+          <PanelLeftToggleButton filled onClick={toggleSidebar} title={t.topbar.toggleSidebar} />
 
-        <span className="truncate font-display text-[24px] font-normal leading-[28px] tracking-[-0.01em] text-ink">
-          Colony
-        </span>
-      </div>
+          <span className="translate-y-[3px] truncate font-display text-[24px] font-normal leading-[28px] tracking-[-0.01em] text-ink">
+            Colony
+          </span>
+        </div>
+      )}
 
       {/* Primary Navigation Stack (New session -> Search -> Projects -> Skills -> MCP) */}
-      <nav aria-label="Sidebar navigation" className="shrink-0 space-y-0.5 px-2.5 pb-2.5 pt-1">
+      <nav aria-label="Sidebar navigation" className="shrink-0 space-y-0.5 px-2.5 pb-2.5">
         {/* 1. New session — white text, no bg color, no border */}
         <button
           type="button"
           onClick={() => {
             setSwarmBoardOpen(false);
+            openToolPage(null);
             void newSession();
           }}
           title={`${t.sidebar.newSession} (Ctrl+N)`}
           className={`${navItemClass} font-medium text-ink`}
         >
-          <Plus size={18} strokeWidth={1.7} className="shrink-0 text-ink" />
+          <span data-nav-icon="true" className={navIconClass}>
+            <Plus size={18} strokeWidth={1.7} className="text-ink" />
+          </span>
           <span className="truncate">{t.sidebar.newSession}</span>
         </button>
 
@@ -135,7 +161,9 @@ export function Sidebar() {
           title={`${t.sidebar.search} (Ctrl+K)`}
           className={`${navItemClass} ${searchOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
         >
-          <Search size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
+          <span data-nav-icon="true" className={navIconClass}>
+            <Search size={18} strokeWidth={1.6} className="text-ink3" />
+          </span>
           <span className="truncate">{t.sidebar.search}</span>
         </button>
 
@@ -165,97 +193,42 @@ export function Sidebar() {
           </div>
         )}
 
-        {/* 3. Projects */}
-        <div>
-          <button
-            type="button"
-            onClick={() => setProjectsOpen((v) => !v)}
-            aria-expanded={projectsOpen}
-            className={`${navItemClass} ${projectsOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
-          >
-            <Folder size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
-            <span className="flex-1 truncate">{t.sidebar.projects}</span>
-            {projectsOpen ? (
-              <ChevronDown size={16} strokeWidth={1.6} className="shrink-0 text-ink3" />
-            ) : (
-              <ChevronRight size={16} strokeWidth={1.6} className="shrink-0 text-ink3" />
-            )}
-          </button>
-
-          {projectsOpen && (
-            <div className="mt-0.5 space-y-0.5 pb-1 pl-[18px] pr-1">
-              {workspaces.length === 0 ? (
-                <p className="px-2.5 py-1.5 text-[13.5px] text-ink3">{t.sidebar.noProjects}</p>
-              ) : (
-                <div className="max-h-[200px] space-y-0.5 overflow-y-auto">
-                  {workspaces.map((ws) => {
-                    const selected = activeCwd === ws.path;
-                    return (
-                      <button
-                        key={ws.path}
-                        type="button"
-                        onClick={() => {
-                          setSwarmBoardOpen(false);
-                          setNewSessionOptions({ cwd: ws.path });
-                        }}
-                        title={ws.path}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13.5px] leading-[18px] transition-colors ${
-                          selected
-                            ? "bg-elev font-medium text-ink"
-                            : "text-ink2 hover:bg-hov hover:text-ink"
-                        }`}
-                      >
-                        <span className="flex min-w-0 flex-1 items-center gap-2">
-                          {selected ? (
-                            <FolderOpen size={15} strokeWidth={1.6} className="shrink-0 text-ink" />
-                          ) : (
-                            <Folder size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
-                          )}
-                          <span className="min-w-0 flex-1 truncate">{ws.name}</span>
-                        </span>
-                        {ws.branch && (
-                          <span
-                            className={`max-w-[68px] shrink-0 truncate font-mono text-[11px] leading-[15px] ${
-                              selected ? "text-ink3" : "text-disabled"
-                            }`}
-                          >
-                            {ws.branch}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-              <button
-                type="button"
-                onClick={() => void openFolderDialog()}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13.5px] leading-[18px] text-ink3 transition-colors hover:bg-hov hover:text-ink"
-              >
-                <FolderPlus size={15} strokeWidth={1.6} className="shrink-0" />
-                <span className="truncate">{t.sidebar.openFolder}</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* 4. Skills */}
+        {/* 3. Projects — item nav berikon Folder seperti Skills/MCP; membuka halaman daftar proyek */}
         <button
           type="button"
-          onClick={() => openSettingsRail("skills")}
-          className={`${navItemClass} text-ink2 hover:text-ink`}
+          onClick={() => openProjectsPage()}
+          aria-pressed={projectsPageOpen}
+          className={`${navItemClass} ${projectsPageOpen ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
         >
-          <Sparkles size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
+          <span data-nav-icon="true" className={navIconClass}>
+            <Folder size={18} strokeWidth={1.6} className="text-ink3" />
+          </span>
+          <span className="truncate">{t.sidebar.projects}</span>
+        </button>
+
+        {/* 4. Skills — halaman penuh di canvas utama, bukan Pengaturan */}
+        <button
+          type="button"
+          onClick={() => openToolPage(toolPage === "skills" ? null : "skills")}
+          aria-pressed={toolPage === "skills"}
+          className={`${navItemClass} ${toolPage === "skills" ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
+        >
+          <span data-nav-icon="true" className={navIconClass}>
+            <Sparkles size={18} strokeWidth={1.6} className="text-ink3" />
+          </span>
           <span className="truncate">{t.sidebar.skills}</span>
         </button>
 
-        {/* 5. MCP */}
+        {/* 5. MCP — halaman penuh di canvas utama, bukan Pengaturan */}
         <button
           type="button"
-          onClick={() => openSettingsRail("mcp")}
-          className={`${navItemClass} text-ink2 hover:text-ink`}
+          onClick={() => openToolPage(toolPage === "mcp" ? null : "mcp")}
+          aria-pressed={toolPage === "mcp"}
+          className={`${navItemClass} ${toolPage === "mcp" ? "bg-elev text-ink" : "text-ink2 hover:text-ink"}`}
         >
-          <Plug size={18} strokeWidth={1.6} className="shrink-0 text-ink3" />
+          <span data-nav-icon="true" className={navIconClass}>
+            <Plug size={18} strokeWidth={1.6} className="text-ink3" />
+          </span>
           <span className="truncate">{t.sidebar.mcp}</span>
         </button>
       </nav>
@@ -271,14 +244,13 @@ export function Sidebar() {
             <div className="px-2 pb-1.5 text-[11.5px] font-medium leading-[16px] text-disabled">
               {t.sidebar.recent}
             </div>
-            <div className="space-y-1">
+            <div className="space-y-0.5">
               {filteredSessions.map((session) => {
                 const active = session.sessionId === activeSessionId;
                 const isEditing = editingId === session.sessionId;
-                const metaLabel = `${projectLabel(session.cwd)} · ${session.updatedLabel}`;
                 if (isEditing) {
                   return (
-                    <div key={session.sessionId} className="px-1 py-0.5">
+                    <div key={session.sessionId} className="px-1 py-1">
                       <input
                         autoFocus
                         value={editTitle}
@@ -288,7 +260,7 @@ export function Sidebar() {
                           if (e.key === "Enter") commitRename(session.sessionId);
                           if (e.key === "Escape") setEditingId(null);
                         }}
-                        className="h-9 w-full rounded-lg border border-line2 bg-well px-2.5 text-[13.5px] text-ink outline-none"
+                        className="h-[44px] w-full rounded-[9px] border border-line2 bg-well px-2.5 text-[13.5px] text-ink outline-none"
                       />
                     </div>
                   );
@@ -296,7 +268,8 @@ export function Sidebar() {
                 return (
                   <div
                     key={session.sessionId}
-                    className={`group relative rounded-[9px] px-2.5 py-[9px] transition-colors ${
+                    data-session-row="true"
+                    className={`group relative flex min-h-[46px] items-center gap-1 rounded-[10px] px-2.5 py-[6px] transition-colors ${
                       active
                         ? "bg-elev text-ink"
                         : "text-ink2 hover:bg-hov hover:text-ink"
@@ -309,50 +282,183 @@ export function Sidebar() {
                         setActiveSession(session.sessionId);
                       }}
                       title={`${session.title} — ${projectLabel(session.cwd)}`}
-                      className="flex w-full min-w-0 flex-col gap-[3px] text-left"
+                      className="flex min-w-0 flex-1 items-center text-left"
                     >
-                      <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span
+                            data-session-title="true"
+                            className={`min-w-0 flex-1 truncate text-[13.5px] leading-[18px] ${
+                              active ? "font-medium text-ink" : "font-normal text-ink2 group-hover:text-ink"
+                            }`}
+                          >
+                            {session.title}
+                          </span>
+                          {unreadSessionIds.includes(session.sessionId) ? (
+                            <span
+                              data-unread-dot="true"
+                              aria-hidden="true"
+                              className="h-[7px] w-[7px] shrink-0 rounded-full bg-primary"
+                            />
+                          ) : null}
+                          <span className="shrink-0">
+                            <SessionStatusDot session={session} active={active} />
+                          </span>
+                        </span>
                         <span
-                          className={`min-w-0 flex-1 truncate text-[13.5px] leading-[18px] ${
-                            active ? "font-medium text-ink" : "font-normal text-ink2 group-hover:text-ink"
+                          data-session-project="true"
+                          className={`mt-0.5 block truncate font-mono text-[11px] leading-[15px] ${
+                            active ? "text-ink3" : "text-disabled"
                           }`}
                         >
-                          {session.title}
+                          {projectLabel(session.cwd)}
                         </span>
-                        <span className="shrink-0 group-hover:opacity-0">
-                          <SessionStatusDot session={session} active={active} />
-                        </span>
-                      </span>
-                      <span
-                        className={`truncate text-[11.5px] leading-[15px] ${
-                          active ? "text-ink3" : "text-disabled"
-                        }`}
-                      >
-                        {metaLabel}
                       </span>
                     </button>
-                    <div className="pointer-events-none absolute right-2 top-2 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                    <div
+                      className={`relative shrink-0 transition-opacity ${
+                        active || menuSessionId === session.sessionId
+                          ? "opacity-100"
+                          : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+                      }`}
+                    >
                       <button
                         type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={menuSessionId === session.sessionId}
+                        aria-label={t.sidebar.sessionActions}
+                        title={t.sidebar.sessionActions}
                         onClick={() => {
-                          setEditingId(session.sessionId);
-                          setEditTitle(session.title);
+                          if (menuSessionId === session.sessionId) {
+                            closeSessionMenu();
+                          } else {
+                            setMenuSessionId(session.sessionId);
+                            setProjectSubmenuOpen(false);
+                          }
                         }}
-                        title={t.sidebar.rename}
-                        aria-label={t.sidebar.rename}
-                        className="grid h-6 w-6 place-items-center rounded-md bg-side/80 text-ink3 hover:bg-surface hover:text-ink"
+                        className="grid h-8 w-6 place-items-center rounded-md text-ink3 transition-colors hover:bg-hov hover:text-ink"
                       >
-                        <Pencil size={12} strokeWidth={1.6} />
+                        <EllipsisVertical size={15} strokeWidth={1.8} />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void deleteSession(session.sessionId)}
-                        title={t.sidebar.delete}
-                        aria-label={t.sidebar.delete}
-                        className="grid h-6 w-6 place-items-center rounded-md bg-side/80 text-ink3 hover:bg-danger-bg hover:text-danger"
-                      >
-                        <Trash2 size={12} strokeWidth={1.6} />
-                      </button>
+                      {menuSessionId === session.sessionId ? (
+                        <>
+                          <button
+                            type="button"
+                            aria-hidden="true"
+                            tabIndex={-1}
+                            onClick={closeSessionMenu}
+                            className="fixed inset-0 z-20 cursor-default"
+                          />
+                          <div
+                            role="menu"
+                            aria-label={t.sidebar.sessionActions}
+                            className="absolute right-0 top-[calc(100%+4px)] z-30 w-52 rounded-xl border border-line2 bg-surface p-1 shadow-lg"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                toggleSessionUnread(session.sessionId);
+                                closeSessionMenu();
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7px] text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                            >
+                              {unreadSessionIds.includes(session.sessionId) ? (
+                                <MailOpen size={14} strokeWidth={1.6} className="shrink-0 text-ink3" />
+                              ) : (
+                                <Mail size={14} strokeWidth={1.6} className="shrink-0 text-ink3" />
+                              )}
+                              <span>
+                                {unreadSessionIds.includes(session.sessionId)
+                                  ? t.sidebar.markRead
+                                  : t.sidebar.markUnread}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                toggleSessionPinned(session.sessionId);
+                                closeSessionMenu();
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7px] text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                            >
+                              <Pin size={14} strokeWidth={1.6} className="shrink-0 text-ink3" />
+                              <span>
+                                {pinnedSessionIds.includes(session.sessionId)
+                                  ? t.sidebar.unpin
+                                  : t.sidebar.pin}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                closeSessionMenu();
+                                setEditingId(session.sessionId);
+                                setEditTitle(session.title);
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7px] text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                            >
+                              <Pencil size={14} strokeWidth={1.6} className="shrink-0 text-ink3" />
+                              <span>{t.sidebar.rename}</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              aria-expanded={projectSubmenuOpen}
+                              onClick={() => setProjectSubmenuOpen((v) => !v)}
+                              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7px] text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                            >
+                              <FolderPlus size={14} strokeWidth={1.6} className="shrink-0 text-ink3" />
+                              <span className="min-w-0 flex-1 truncate">{t.sidebar.addToProject}</span>
+                              <ChevronRight
+                                size={14}
+                                strokeWidth={1.6}
+                                className={`shrink-0 text-ink3 transition-transform ${projectSubmenuOpen ? "rotate-90" : ""}`}
+                              />
+                            </button>
+                            {projectSubmenuOpen ? (
+                              <div className="pb-0.5 pl-6 pt-0.5">
+                                {workspaces.map((ws) => (
+                                  <button
+                                    key={ws.path}
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      moveSessionToProject(session.sessionId, ws.path);
+                                      closeSessionMenu();
+                                    }}
+                                    title={ws.path}
+                                    className="flex w-full items-center gap-2 rounded-md px-2 py-[6px] text-left text-[12.5px] leading-[17px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+                                  >
+                                    <span className="min-w-0 flex-1 truncate">
+                                      <span className="font-medium text-ink">{ws.name}</span>{" "}
+                                      <span className="text-ink3">{ws.path}</span>
+                                    </span>
+                                    {session.cwd === ws.path ? (
+                                      <Check size={13} strokeWidth={1.7} className="shrink-0 text-ink3" />
+                                    ) : null}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+                            <div className="mx-2 my-1 border-t border-line" />
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                closeSessionMenu();
+                                void deleteSession(session.sessionId);
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7px] text-left text-[13px] leading-[18px] text-danger transition-colors hover:bg-danger-bg"
+                            >
+                              <Trash2 size={14} strokeWidth={1.6} className="shrink-0" />
+                              <span>{t.sidebar.delete}</span>
+                            </button>
+                          </div>
+                        </>
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -362,17 +468,17 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* Sticky Footer: Theme Toggle + Settings */}
+      {/* Sticky Footer: chip user (avatar inisial + username) + Settings */}
       <div className="flex h-12 shrink-0 items-center justify-between border-t border-line px-3">
-        <button
-          type="button"
-          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          title={theme === "dark" ? t.sidebar.themeLight : t.sidebar.themeDark}
-          className="inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-[14px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
-        >
-          {theme === "dark" ? <Sun size={17} strokeWidth={1.6} /> : <Moon size={17} strokeWidth={1.6} />}
-          <span>{theme === "dark" ? t.sidebar.themeLight : t.sidebar.themeDark}</span>
-        </button>
+        <div className="flex min-w-0 items-center gap-2.5" data-user-chip="true">
+          <span
+            aria-hidden="true"
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-elev text-[13px] font-medium text-ink"
+          >
+            {username.charAt(0).toUpperCase() || "U"}
+          </span>
+          <span className="truncate text-[14px] text-ink2">{username}</span>
+        </div>
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}

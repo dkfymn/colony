@@ -1,0 +1,222 @@
+import { createRequire } from "node:module";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
+import type {
+  DatabaseSync as DatabaseSyncType,
+  StatementSync,
+} from "node:sqlite";
+import type { SessionEffort, SessionPermissionMode, SessionStatus } from "@claude-gui/shared";
+
+/**
+ * Registry sesi persisten berbasis SQLite (node:sqlite bawaan Node —
+ * nol dependensi native, tidak perlu rebuild untuk Electron).
+ *
+ * Hanya metadata sesi yang disimpan; transkrip percakapan tetap file
+ * JSONL Claude di ~/.claude/projects (ditulis SDK, dibaca history.ts).
+ * Store menautkan sessionId publik Colony ke sdkSessionId milik SDK
+ * agar sesi dapat pulih dan dilanjutkan setelah proses mati.
+ *
+ * Kegagalan membuka database (runtime tanpa node:sqlite, path tak
+ * tertulis) tidak mematikan aplikasi: store menjadi no-op dan
+ * SessionManager berjalan in-memory seperti sebelum persistence ada.
+ */
+
+export interface PersistedSession {
+  sessionId: string;
+  sdkSessionId?: string;
+  cwd: string;
+  title?: string;
+  model?: string;
+  permissionMode?: SessionPermissionMode;
+  effort?: SessionEffort;
+  contextBudget?: number;
+  status: SessionStatus;
+  lastActivityAt: string;
+  createdAt: string;
+}
+
+export function defaultSessionDbFile(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env["CLAUDE_GUI_SESSION_DB_FILE"];
+  if (fromEnv !== undefined && fromEnv.trim() !== "") return resolve(fromEnv);
+  return resolve(homedir(), ".claude-gui", "colony.db");
+}
+
+interface SessionRow {
+  session_id: string;
+  sdk_session_id: string | null;
+  cwd: string;
+  title: string | null;
+  model: string | null;
+  permission_mode: string | null;
+  effort: string | null;
+  context_budget: number | null;
+  status: string;
+  last_activity_at: string;
+  created_at: string;
+}
+
+const CREATE_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id TEXT PRIMARY KEY,
+  sdk_session_id TEXT,
+  cwd TEXT NOT NULL,
+  title TEXT,
+  model TEXT,
+  permission_mode TEXT,
+  effort TEXT,
+  context_budget INTEGER,
+  status TEXT NOT NULL,
+  last_activity_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+)`;
+
+const UPSERT_SQL = `
+INSERT INTO sessions (
+  session_id, sdk_session_id, cwd, title, model, permission_mode, effort,
+  context_budget, status, last_activity_at, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+  sdk_session_id = excluded.sdk_session_id,
+  cwd = excluded.cwd,
+  title = excluded.title,
+  model = excluded.model,
+  permission_mode = excluded.permission_mode,
+  effort = excluded.effort,
+  context_budget = excluded.context_budget,
+  status = excluded.status,
+  last_activity_at = excluded.last_activity_at`;
+
+export class SessionStore {
+  readonly dbPath: string;
+  private db: DatabaseSyncType | null = null;
+  private upsertStmt: StatementSync | null = null;
+  private listStmt: StatementSync | null = null;
+  private deleteStmt: StatementSync | null = null;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath === ":memory:" ? dbPath : resolve(dbPath);
+    try {
+      if (this.dbPath !== ":memory:") {
+        mkdirSync(dirname(this.dbPath), { recursive: true });
+      }
+      // Dimuat dinamis: runtime tanpa node:sqlite (mis. Electron lama)
+      // harus gagal-lembut menjadi store no-op, bukan crash saat import.
+      const requireFn = createRequire(import.meta.url);
+      const sqlite = requireFn("node:sqlite") as {
+        DatabaseSync: typeof DatabaseSyncType;
+      };
+      const db = new sqlite.DatabaseSync(this.dbPath);
+      db.exec(CREATE_TABLE_SQL);
+      // Migrasi DB lama (sebelum context_budget): tambah kolom bila belum ada.
+      const cols = db.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{
+        name: string;
+      }>;
+      if (!cols.some((c) => c.name === "context_budget")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN context_budget INTEGER");
+      }
+      if (this.dbPath !== ":memory:") {
+        db.exec("PRAGMA journal_mode=WAL");
+        db.exec("PRAGMA synchronous=NORMAL");
+      }
+      this.db = db;
+    } catch (err) {
+      console.warn(
+        `[session-store] database tidak dapat dibuka (${this.dbPath}), persistence sesi dinonaktifkan: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      this.db = null;
+    }
+  }
+
+  get enabled(): boolean {
+    return this.db !== null;
+  }
+
+  upsertSession(row: PersistedSession): void {
+    const db = this.db;
+    if (db === null) return;
+    try {
+      this.upsertStmt ??= db.prepare(UPSERT_SQL);
+      this.upsertStmt.run(
+        row.sessionId,
+        row.sdkSessionId ?? null,
+        row.cwd,
+        row.title ?? null,
+        row.model ?? null,
+        row.permissionMode ?? null,
+        row.effort ?? null,
+        row.contextBudget !== undefined ? Math.round(row.contextBudget) : null,
+        row.status,
+        row.lastActivityAt,
+        row.createdAt || row.lastActivityAt,
+      );
+    } catch (err) {
+      console.warn(
+        `[session-store] upsert gagal untuk sesi ${row.sessionId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  listSessions(): PersistedSession[] {
+    const db = this.db;
+    if (db === null) return [];
+    try {
+      this.listStmt ??= db.prepare(
+        `SELECT session_id, sdk_session_id, cwd, title, model, permission_mode, effort,
+                context_budget, status, last_activity_at, created_at
+         FROM sessions
+         ORDER BY last_activity_at ASC, created_at ASC`,
+      );
+      const rows = this.listStmt.all() as unknown as SessionRow[];
+      return rows.map((r) => ({
+        sessionId: r.session_id,
+        ...(r.sdk_session_id ? { sdkSessionId: r.sdk_session_id } : {}),
+        cwd: r.cwd,
+        ...(r.title ? { title: r.title } : {}),
+        ...(r.model ? { model: r.model } : {}),
+        ...(r.permission_mode
+          ? { permissionMode: r.permission_mode as SessionPermissionMode }
+          : {}),
+        ...(r.effort ? { effort: r.effort as SessionEffort } : {}),
+        ...(r.context_budget ? { contextBudget: r.context_budget } : {}),
+        status: r.status as SessionStatus,
+        lastActivityAt: r.last_activity_at,
+        createdAt: r.created_at,
+      }));
+    } catch (err) {
+      console.warn(
+        `[session-store] list gagal: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  deleteSession(sessionId: string): void {
+    const db = this.db;
+    if (db === null) return;
+    try {
+      this.deleteStmt ??= db.prepare("DELETE FROM sessions WHERE session_id = ?");
+      this.deleteStmt.run(sessionId);
+    } catch {
+      // best-effort: baris yatim lebih baik daripada crash.
+    }
+  }
+
+  close(): void {
+    if (this.db !== null) {
+      try {
+        this.db.close();
+      } catch {
+        // abaikan: close ganda / sudah ditutup.
+      }
+      this.db = null;
+      this.upsertStmt = null;
+      this.listStmt = null;
+      this.deleteStmt = null;
+    }
+  }
+}

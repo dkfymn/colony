@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bell, RefreshCw } from "lucide-react";
 import { useStore } from "../store/useStore";
 import { getLocaleStrings } from "../lib/i18n";
+import { ContextRing } from "./ContextRing";
 
 export function StatusBar() {
   const routerStatus = useStore((s) => s.routerStatus);
@@ -158,19 +159,7 @@ export function StatusBar() {
             title={`${t.statusBar.context}: ${contextPct}% (${sessionContext.estimatedTokens.toLocaleString()} / ${sessionContext.contextBudget.toLocaleString()})`}
             className="hidden items-center gap-1.5 rounded px-1.5 py-0.5 font-sans hover:bg-hov sm:inline-flex"
           >
-            <span className="text-[11px] text-ink3">{t.statusBar.context}</span>
-            <span className="h-1.5 w-14 overflow-hidden rounded-full bg-elev">
-              <span
-                className={`block h-full rounded-full transition-all ${
-                  contextPct >= 80
-                    ? "bg-danger"
-                    : contextPct >= 60
-                      ? "bg-warning"
-                      : "bg-primary"
-                }`}
-                style={{ width: `${Math.min(100, Math.max(4, contextPct))}%` }}
-              />
-            </span>
+            <ContextRing pct={contextPct} />
             <span className="font-mono text-[11px] text-ink3">{contextPct}%</span>
           </button>
         )}

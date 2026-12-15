@@ -88,6 +88,7 @@ import {
   type PermissionResponder,
   type SdkEngine,
 } from "./sdk-engine.js";
+import { SessionStore } from "./session-store.js";
 import {
   buildCompactRepoMap,
   estimateTokens,
@@ -126,6 +127,7 @@ export interface SessionRecord {
   sdkSessionId?: string;
   cwd: string;
   title?: string;
+  createdAt?: string;
   model?: string;
   permissionMode?: SessionSummary["permissionMode"];
   startInput: StartSessionInput;
@@ -143,6 +145,10 @@ export interface SessionRecord {
 
   /* P1: Usage, Routing/Fallback, Context Compaction & Loop Detection */
   activeModel?: string;
+  /** Budget konteks sesi yang dibekukan saat sesi dibuat (tidak ikut model kanonik SDK). */
+  contextBudget?: number;
+  /** Antrean serial pemrosesan pesan SDK per sesi agar urutan event tidak terbalik. */
+  sdkQueue: Promise<void>;
   estimatedContextTokens: number;
   compactionCount: number;
   lastCompactedAt?: string;
@@ -214,6 +220,14 @@ export interface SessionManagerDeps {
   skillDiscovery?: SkillDiscoveryManager;
   skillDiscoveryBaseDir?: string;
   skillDiscoveryFetch?: FetchLike;
+  /**
+   * Registry sesi persisten. Bila diinjeksikan, selalu dipakai.
+   * Bila absen: dibuat dari sessionDbFile/config HANYA untuk server nyata
+   * (createEngine tidak diinjeksikan) agar unit test dengan fake engine
+   * tetap murni in-memory dan tidak menyentuh database pengguna.
+   */
+  sessionStore?: SessionStore;
+  sessionDbFile?: string;
 }
 
 const defaultEngineFactory = (
@@ -287,6 +301,8 @@ export class SessionManager {
   readonly skillDiscovery: SkillDiscoveryManager;
   private readonly smallModelSkillRanker?: SmallModelSkillRanker;
   private readonly globalSkillDirs?: string[];
+  private readonly sessionStore: SessionStore | undefined;
+  private readonly lastPersistAt = new Map<string, number>();
 
   constructor(deps: SessionManagerDeps) {
     this.config = deps.config;
@@ -357,6 +373,16 @@ export class SessionManager {
     if (deps.globalSkillDirs !== undefined) {
       this.globalSkillDirs = deps.globalSkillDirs;
     }
+    this.sessionStore =
+      deps.sessionStore ??
+      (deps.sessionDbFile !== undefined
+        ? new SessionStore(deps.sessionDbFile)
+        : deps.createEngine
+          ? undefined
+          : new SessionStore(this.config.sessionDbFile));
+    if (this.sessionStore !== undefined) {
+      this.restorePersistedSessions();
+    }
   }
 
   /** Validasi cwd startSession: wajib ada, direktori, di dalam allowed roots. */
@@ -387,7 +413,12 @@ export class SessionManager {
       { ...baseInput, cwd: record.cwd },
       {
         onMessage: (message) => {
-          void this.handleSdkMessage(record, message);
+          // Serial per sesi: handler async tidak boleh balapan (seq & status
+          // bisa terbalik, mis. stream_event telat menghidupkan "running"
+          // setelah result menyelesaikan turn).
+          record.sdkQueue = record.sdkQueue
+            .then(() => this.handleSdkMessage(record, message))
+            .catch(() => undefined);
         },
         onError: (error) => {
           void this.handleEngineError(record, error);
@@ -508,6 +539,7 @@ export class SessionManager {
     record.activeModel = nextModel;
     record.model = nextModel;
     delete record.sdkSessionId;
+    this.persistRecord(record, true);
     const nextInput: StartSessionInput = {
       ...record.startInput,
       model: nextModel,
@@ -559,24 +591,75 @@ export class SessionManager {
       ...(effectiveSystemPrompt !== undefined ? { systemPrompt: effectiveSystemPrompt } : {}),
     };
 
-    const record: SessionRecord = {
+    const record = this.createRecordShell({
       sessionId,
       cwd,
-      ...(input.model !== undefined ? { model: input.model, activeModel: input.model } : {}),
-      ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
-      ...(input.name !== undefined ? { title: input.name } : {}),
       startInput,
       status: "idle",
-      lastActivityAt: this.now(),
+      model: input.model,
+      permissionMode: input.permissionMode,
+      title: input.name,
+      estimatedContextTokens: effectiveSystemPrompt ? estimateTokens(effectiveSystemPrompt) : 0,
+    });
+
+    const engine = this.spawnEngineForRecord(record);
+    record.engine = engine;
+    this.sessions.set(sessionId, record);
+    // Bekukan budget konteks sesi dari model awal sesi. Model kanonik SDK
+    // per-turn (mis. top-models → meta/* via 9Router) tidak boleh mengubahnya.
+    record.contextBudget = await this.modelRouter.getEffectiveContextBudget(input.model);
+    this.persistRecord(record, true);
+    engine.start();
+    record.running = true;
+    return { sessionId, cwd };
+  }
+
+  /**
+   * Kerangka SessionRecord kosong (tanpa engine nyata). Engine placeholder
+   * no-op dipakai untuk sesi stopped/error hasil restore; pemanggil yang
+   * men-spawn engine menimpanya sebelum dipakai.
+   */
+  private createRecordShell(args: {
+    sessionId: string;
+    cwd: string;
+    startInput: StartSessionInput;
+    status: SessionStatus;
+    lastActivityAt?: string;
+    createdAt?: string;
+    sdkSessionId?: string | undefined;
+    title?: string | undefined;
+    model?: string | undefined;
+    permissionMode?: SessionSummary["permissionMode"] | undefined;
+    estimatedContextTokens?: number;
+    contextBudget?: number | undefined;
+  }): SessionRecord {
+    const ts = this.now();
+    return {
+      sessionId: args.sessionId,
+      cwd: args.cwd,
+      ...(args.sdkSessionId !== undefined ? { sdkSessionId: args.sdkSessionId } : {}),
+      ...(args.model !== undefined ? { model: args.model, activeModel: args.model } : {}),
+      ...(args.permissionMode !== undefined ? { permissionMode: args.permissionMode } : {}),
+      ...(args.title !== undefined ? { title: args.title } : {}),
+      ...(args.contextBudget !== undefined ? { contextBudget: args.contextBudget } : {}),
+      sdkQueue: Promise.resolve(),
+      createdAt: args.createdAt ?? ts,
+      startInput: args.startInput,
+      status: args.status,
+      lastActivityAt: args.lastActivityAt ?? ts,
       seq: 0,
       log: [],
       listeners: new Set<SessionEventHandler>(),
       pending: new Map<string, pendingPermissionRecord>(),
-      engine: undefined as unknown as SdkEngine,
+      engine: {
+        start() {},
+        pushUserText() {},
+        stop() {},
+      },
       running: false,
       turnCount: 0,
       turns: [],
-      estimatedContextTokens: effectiveSystemPrompt ? estimateTokens(effectiveSystemPrompt) : 0,
+      estimatedContextTokens: args.estimatedContextTokens ?? 0,
       compactionCount: 0,
       modifiedFiles: new Set<string>(),
       turnDigests: [],
@@ -597,13 +680,117 @@ export class SessionManager {
       rejectedSkills: new Set<string>(),
       turnToolSequence: [],
     };
+  }
 
-    const engine = this.spawnEngineForRecord(record);
-    record.engine = engine;
-    this.sessions.set(sessionId, record);
-    engine.start();
-    record.running = true;
-    return { sessionId, cwd };
+  /** Tulis metadata sesi ke SQLite. Throttle 500ms kecuali force; kegagalan ditelan. */
+  private persistRecord(record: SessionRecord, force = false): void {
+    const store = this.sessionStore;
+    if (store === undefined) return;
+    const t = Date.now();
+    if (!force) {
+      const last = this.lastPersistAt.get(record.sessionId) ?? 0;
+      if (t - last < 500) return;
+    }
+    this.lastPersistAt.set(record.sessionId, t);
+    try {
+      store.upsertSession({
+        sessionId: record.sessionId,
+        ...(record.sdkSessionId !== undefined ? { sdkSessionId: record.sdkSessionId } : {}),
+        cwd: record.cwd,
+        ...(record.title !== undefined ? { title: record.title } : {}),
+        ...((record.activeModel ?? record.model) !== undefined
+          ? { model: record.activeModel ?? record.model }
+          : {}),
+        ...(record.permissionMode !== undefined ? { permissionMode: record.permissionMode } : {}),
+        ...(record.startInput.effort !== undefined ? { effort: record.startInput.effort } : {}),
+        ...(record.contextBudget !== undefined ? { contextBudget: record.contextBudget } : {}),
+        status: record.status,
+        lastActivityAt: record.lastActivityAt,
+        createdAt: record.createdAt ?? record.lastActivityAt,
+      });
+    } catch {
+      // persistence best-effort: jangan pernah menggagalkan operasi sesi.
+    }
+  }
+
+  /**
+   * Muat registry sesi dari SQLite saat startup. Sesi yang sebelumnya
+   * idle/running/waiting_approval di-respawn dengan resume ke
+   * sdkSessionId (status dipulihkan sebagai idle karena proses lama mati);
+   * sesi stopped/error dipulihkan tanpa engine agar history tetap terbaca.
+   * Cwd yang sudah tidak ada tidak di-spawn dan diturunkan menjadi stopped.
+   */
+  private restorePersistedSessions(): void {
+    const store = this.sessionStore;
+    if (store === undefined) return;
+    let rows;
+    try {
+      rows = store.listSessions();
+    } catch {
+      return;
+    }
+    const validStatuses = new Set<string>(["idle", "running", "waiting_approval", "stopped", "error"]);
+    const validModes = new Set<string>([
+      "manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions", "default",
+    ]);
+    const validEfforts = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
+    for (const row of rows) {
+      if (typeof row.cwd !== "string" || row.cwd === "") continue;
+      if (this.sessions.has(row.sessionId)) continue;
+      const persistedStatus = validStatuses.has(row.status) ? row.status : "idle";
+      const resumable =
+        persistedStatus === "idle" || persistedStatus === "running" || persistedStatus === "waiting_approval";
+      const mode =
+        row.permissionMode !== undefined && validModes.has(row.permissionMode)
+          ? row.permissionMode
+          : undefined;
+      const effort =
+        row.effort !== undefined && validEfforts.has(row.effort) ? row.effort : undefined;
+      const startInput: StartSessionInput = {
+        cwd: row.cwd,
+        ...(row.model !== undefined ? { model: row.model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(mode !== undefined ? { permissionMode: mode } : {}),
+        ...(row.sdkSessionId !== undefined ? { resumeSessionId: row.sdkSessionId } : {}),
+        ...(row.title !== undefined ? { name: row.title } : {}),
+      };
+      const canRespawn = resumable && existsSync(row.cwd);
+      const record = this.createRecordShell({
+        sessionId: row.sessionId,
+        cwd: row.cwd,
+        startInput,
+        status: canRespawn ? "idle" : resumable ? "stopped" : (persistedStatus as SessionStatus),
+        lastActivityAt: row.lastActivityAt,
+        createdAt: row.createdAt,
+        sdkSessionId: row.sdkSessionId,
+        title: row.title,
+        model: row.model,
+        permissionMode: mode,
+        contextBudget: row.contextBudget,
+      });
+      this.sessions.set(row.sessionId, record);
+      if (canRespawn) {
+        try {
+          const engine = this.spawnEngineForRecord(record);
+          record.engine = engine;
+          engine.start();
+          record.running = true;
+        } catch {
+          record.status = "error";
+          record.running = false;
+        }
+      }
+      this.persistRecord(record, true);
+    }
+  }
+
+  /** Tutup store SQLite (dipanggil saat server ditutup). Idempoten. */
+  close(): void {
+    try {
+      this.sessionStore?.close();
+    } catch {
+      // abaikan
+    }
   }
 
   async sendMessage(
@@ -781,9 +968,10 @@ export class SessionManager {
       (modelOverride !== undefined || routingCfg.comboOrder.length > 0);
 
     // F08 / F09: Auto-compaction sebelum turn baru jika konteks mencapai threshold (default 80%).
-    const effectiveBudget = await this.modelRouter.getEffectiveContextBudget(
-      chosen.modelId ?? record.activeModel,
-    );
+    // Budget sesi yang dibekukan dipakai agar denominator tidak melonjak antar-turn.
+    const effectiveBudget =
+      record.contextBudget ??
+      (await this.modelRouter.getEffectiveContextBudget(chosen.modelId ?? record.activeModel));
     const nextEstimated = record.estimatedContextTokens + estimateTokens(promptText);
     const usagePct = Math.round((nextEstimated / effectiveBudget) * 100);
     if (usagePct >= routingCfg.autoCompactThresholdPct && record.turnDigests.length >= 2) {
@@ -792,7 +980,12 @@ export class SessionManager {
 
     if (shouldSwapModel && chosen.modelId) {
       this.swapEngineModel(record, chosen.modelId);
-    } else if (chosen.modelId && !record.activeModel) {
+    }
+    // Pilihan model eksplisit user per pesan membekukan ulang budget sesi.
+    if (modelOverride && chosen.modelId === modelOverride) {
+      record.contextBudget = await this.modelRouter.getEffectiveContextBudget(chosen.modelId);
+    }
+    if (chosen.modelId && !record.activeModel) {
       record.activeModel = chosen.modelId;
       record.model = chosen.modelId;
     }
@@ -879,9 +1072,14 @@ export class SessionManager {
 
   async getSessionContextState(sessionId: string): Promise<SessionContextState> {
     const record = this.getRecord(sessionId);
-    const contextBudget = await this.modelRouter.getEffectiveContextBudget(
-      record.activeModel ?? record.model,
-    );
+    if (record.contextBudget === undefined) {
+      // Sesi lama (sebelum budget dibekukan): bekukan dari model sesi saat ini.
+      record.contextBudget = await this.modelRouter.getEffectiveContextBudget(
+        record.activeModel ?? record.model,
+      );
+      this.persistRecord(record, true);
+    }
+    const contextBudget = record.contextBudget;
     const usagePct = Math.min(100, Math.round((record.estimatedContextTokens / contextBudget) * 100));
     return {
       sessionId: record.sessionId,
@@ -940,6 +1138,7 @@ export class SessionManager {
       ...(nextSystemPrompt !== undefined ? { systemPrompt: nextSystemPrompt } : {}),
     };
     delete record.sdkSessionId;
+    this.persistRecord(record, true);
     record.startInput = nextInput;
     record.engine = this.spawnEngineForRecord(record, nextInput);
     record.engine.start();
@@ -1283,6 +1482,7 @@ export class SessionManager {
       // abaikan
     }
     delete record.sdkSessionId;
+    this.persistRecord(record, true);
     record.startInput = baseInput;
     record.engine = this.spawnEngineForRecord(record, baseInput);
     record.engine.start();
@@ -1383,6 +1583,7 @@ export class SessionManager {
       if (lastCp !== undefined) record.activeCheckpointId = lastCp;
       else delete record.activeCheckpointId;
       delete record.sdkSessionId;
+      this.persistRecord(record, true);
 
       const priorSummary =
         keptTurns.length > 0
@@ -1434,6 +1635,12 @@ export class SessionManager {
     }
     record.listeners.clear();
     this.sessions.delete(sessionId);
+    try {
+      this.sessionStore?.deleteSession(sessionId);
+    } catch {
+      // abaikan
+    }
+    this.lastPersistAt.delete(sessionId);
     return { deleted: true };
   }
 
@@ -1681,6 +1888,7 @@ export class SessionManager {
     }
     record.status = "stopped";
     record.lastActivityAt = this.now();
+    this.persistRecord(record, true);
     return { stopped: true };
   }
 
@@ -1739,6 +1947,7 @@ export class SessionManager {
   stopAllSessions(): void {
     for (const record of this.sessions.values()) {
       if (record.status === "stopped") continue;
+      const wasError = record.status === "error";
       const deny: PermissionDecision = { behavior: "deny", message: "Session stopped" };
       for (const toolUseID of [...record.pending.keys()]) {
         this.settlePermission(record, toolUseID, deny, true);
@@ -1748,8 +1957,13 @@ export class SessionManager {
       } catch {
         // abaikan
       }
-      record.status = "stopped";
+      // Shutdown server bukan stop oleh user: sesi tetap dapat dilanjutkan
+      // setelah restart (engine di-respawn dengan resume). Hanya status
+      // error yang dipertahankan apa adanya.
+      record.status = wasError ? "error" : "idle";
+      record.running = false;
       record.lastActivityAt = this.now();
+      this.persistRecord(record, true);
     }
   }
 
@@ -1827,6 +2041,7 @@ export class SessionManager {
       record.log.splice(0, record.log.length - this.config.eventLogCap);
     }
     record.lastActivityAt = this.now();
+    this.persistRecord(record);
     for (const listener of [...record.listeners]) {
       try {
         listener(envelope);
@@ -1957,6 +2172,7 @@ export class SessionManager {
         record.activeModel = event.model;
         record.model = event.model;
       }
+      this.persistRecord(record, true);
     }
 
     if (event.type === "assistant") {
@@ -2248,7 +2464,14 @@ export class SessionManager {
         record.status = "idle";
       }
       delete record.turnAllowedTools;
-    } else if (record.status === "idle") {
+      this.persistRecord(record, true);
+    } else if (
+      record.status === "idle" &&
+      (event.type === "assistant" || event.type === "user" || event.type === "system")
+    ) {
+      // stream_event parsial tidak pernah menyalakan "running": event seperti
+      // itu bisa tiba setelah result, dan turn baru selalu menandai running
+      // sendiri (sendMessage / fallback / auto-verify).
       record.status = "running";
     }
   }
@@ -2268,6 +2491,7 @@ export class SessionManager {
 
     record.status = "error";
     record.lastActivityAt = this.now();
+    this.persistRecord(record, true);
     const deny: PermissionDecision = { behavior: "deny", message: "Session stopped" };
     for (const toolUseID of [...record.pending.keys()]) {
       this.settlePermission(record, toolUseID, deny, true);
@@ -2301,6 +2525,7 @@ export class SessionManager {
       record.status = "idle";
     }
     record.lastActivityAt = this.now();
+    this.persistRecord(record, true);
   }
 
   private async handlePermissionRequest(

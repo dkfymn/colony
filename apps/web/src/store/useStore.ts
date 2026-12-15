@@ -51,6 +51,7 @@ import type {
   SaveUserHookInput,
   SessionContextState,
   SessionEffort,
+  SessionHistoryEntry,
   SessionEventEnvelope,
   SessionPermissionMode,
   SessionSkillState,
@@ -267,6 +268,108 @@ function toUiSession(summary: SessionSummary, existing?: UiSession): UiSession {
     title: summary.title ?? existing?.title ?? "New session",
     updatedLabel: updatedLabelFor(summary.lastActivityAt),
   };
+}
+
+/**
+ * Petakan entri history JSONL (SessionHistoryEntry) menjadi item timeline UI.
+ * Dipakai saat sesi pulih setelah restart: server event log in-memory hilang,
+ * tetapi transkrip JSONL tetap ada di ~/.claude/projects. Hanya blok
+ * user text, assistant text/thinking/tool_use, dan tool_result yang dipetakan;
+ * kind lain (system/summary/other) dilewati.
+ */
+export function historyEntriesToTimeline(entries: SessionHistoryEntry[]): TimelineItem[] {
+  function blocksOf(entry: SessionHistoryEntry): JsonObject[] {
+    const content = entry.message["content"];
+    if (typeof content === "string") {
+      return content.length > 0 ? [{ type: "text", text: content }] : [];
+    }
+    if (!Array.isArray(content)) return [];
+    return content.filter(
+      (b): b is JsonObject => typeof b === "object" && b !== null && !Array.isArray(b),
+    );
+  }
+  function textOf(value: unknown): string {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) {
+      return value
+        .map((part) =>
+          typeof part === "object" && part !== null && "text" in part
+            ? String((part as { text?: unknown }).text ?? "")
+            : "",
+        )
+        .filter(Boolean)
+        .join("\n");
+    }
+    if (typeof value === "object" && value !== null && "text" in value) {
+      const t = (value as { text?: unknown }).text;
+      return typeof t === "string" ? t : "";
+    }
+    return "";
+  }
+
+  const items: TimelineItem[] = [];
+  const toolsById = new Map<string, ToolItem>();
+  entries.forEach((entry, entryIdx) => {
+    if (entry.kind !== "user" && entry.kind !== "assistant") return;
+    const baseId = `hist-${entry.uuid ?? String(entryIdx)}`;
+    const blocks = blocksOf(entry);
+    if (entry.kind === "user") {
+      const texts = blocks
+        .filter((b) => b["type"] === "text")
+        .map((b) => textOf(b["text"]))
+        .filter(Boolean);
+      if (texts.length > 0) {
+        items.push({ kind: "user", id: baseId, text: texts.join("\n") });
+      }
+      for (const b of blocks) {
+        if (b["type"] !== "tool_result" || typeof b["tool_use_id"] !== "string") continue;
+        const tool = toolsById.get(b["tool_use_id"]);
+        if (tool === undefined) continue;
+        const isError = b["is_error"] === true;
+        tool.result = textOf(b["content"]).slice(0, 8000);
+        tool.isError = isError;
+        tool.status = isError ? "error" : "done";
+      }
+      return;
+    }
+    const modelRaw = entry.message["model"];
+    const model = typeof modelRaw === "string" && modelRaw !== "" ? modelRaw : undefined;
+    blocks.forEach((b, blockIdx) => {
+      const id = `${baseId}-${String(blockIdx)}`;
+      if (b["type"] === "text") {
+        const text = textOf(b["text"]);
+        if (text.length > 0) {
+          items.push({ kind: "text", id, text, ...(model !== undefined ? { model } : {}) });
+        }
+      } else if (b["type"] === "thinking") {
+        const text = textOf(b["thinking"]);
+        if (text.length > 0) {
+          items.push({ kind: "thinking", id, text, done: true });
+        }
+      } else if (
+        b["type"] === "tool_use" &&
+        typeof b["id"] === "string" &&
+        typeof b["name"] === "string"
+      ) {
+        const rawInput = b["input"];
+        const input: JsonObject =
+          typeof rawInput === "object" && rawInput !== null && !Array.isArray(rawInput)
+            ? (rawInput as JsonObject)
+            : {};
+        const tool: ToolItem = {
+          kind: "tool",
+          id,
+          toolUseId: b["id"],
+          name: b["name"],
+          input,
+          status: "running",
+        };
+        toolsById.set(b["id"], tool);
+        items.push(tool);
+      }
+    });
+  });
+  return items;
 }
 
 function seedSessions(): UiSession[] {
@@ -540,6 +643,18 @@ interface StoreState {
   swarms: SwarmRunState[];
   activeSwarmId: string | null;
   swarmBoardOpen: boolean;
+  /** Halaman alat di canvas utama (Skills/MCP punya halaman sendiri, bukan modal Pengaturan). */
+  toolPage: "skills" | "mcp" | null;
+  /** Path cwd proyek yang halamannya sedang terbuka di canvas utama; null bila tidak ada. */
+  projectPagePath: string | null;
+  /** Halaman daftar semua proyek terbuka di canvas utama (item nav Projects di sidebar). */
+  projectsPageOpen: boolean;
+  /** Sesi yang disematkan (frontend saja, urutan sidebar). */
+  pinnedSessionIds: string[];
+  /** Sesi yang ditandai belum dibaca (frontend saja). */
+  unreadSessionIds: string[];
+  /** Profil user OS lokal untuk chip footer sidebar; null sebelum termuat/mock. */
+  userProfile: { username: string } | null;
   swarmApprovalMode: SwarmApprovalMode;
   swarmMaxConcurrency: number;
   swarmLoading: boolean;
@@ -566,6 +681,14 @@ interface StoreState {
   ): Promise<void>;
   controlSwarmWorker(taskId: string, input: SwarmWorkerActionInput): Promise<void>;
   openSettingsRail(rail: SettingsRail): void;
+  openToolPage(page: "skills" | "mcp" | null): void;
+  openProjectPage(path: string | null): void;
+  /** Buka/tutup halaman daftar proyek; tanpa argumen berarti toggle. */
+  openProjectsPage(open?: boolean): void;
+  toggleSessionPinned(sessionId: string): void;
+  toggleSessionUnread(sessionId: string): void;
+  moveSessionToProject(sessionId: string, cwd: string): void;
+  refreshUserProfile(): Promise<void>;
   refreshAutoLearn(cwdOverride?: string): Promise<void>;
   updateAutoLearnSettings(input: UpdateLearningSettingsInput): Promise<void>;
   reviewLearning(id: string, input: ReviewLearningInput): Promise<void>;
@@ -904,6 +1027,12 @@ export const useStore = create<StoreState>()((set, get) => ({
   swarms: [],
   activeSwarmId: null,
   swarmBoardOpen: false,
+  toolPage: null,
+  projectPagePath: null,
+  projectsPageOpen: false,
+  pinnedSessionIds: [],
+  unreadSessionIds: [],
+  userProfile: null,
   swarmApprovalMode: "confirm",
   swarmMaxConcurrency: 3,
   swarmLoading: false,
@@ -921,6 +1050,65 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (rail === "memory") void get().refreshMemories();
     if (rail === "skills") void get().refreshSkillDiscovery();
     if (rail === "mcp") void get().refreshClaudeConfig();
+  },
+
+  openToolPage(page) {
+    set((s) => ({
+      toolPage: page,
+      projectPagePath: page ? null : s.projectPagePath,
+      projectsPageOpen: page ? false : s.projectsPageOpen,
+      swarmBoardOpen: page ? false : s.swarmBoardOpen,
+    }));
+    if (page === "skills") {
+      void get().refreshClaudeConfig();
+      void get().refreshSkillDiscovery();
+    }
+    if (page === "mcp") void get().refreshClaudeConfig();
+  },
+
+  openProjectPage(path) {
+    set((s) => ({
+      projectPagePath: path,
+      toolPage: path ? null : s.toolPage,
+      projectsPageOpen: path ? false : s.projectsPageOpen,
+      swarmBoardOpen: path ? false : s.swarmBoardOpen,
+    }));
+    if (path) void get().refreshWorkspaces();
+  },
+
+  openProjectsPage(open) {
+    set((s) => {
+      const next = open ?? !s.projectsPageOpen;
+      return {
+        projectsPageOpen: next,
+        toolPage: next ? null : s.toolPage,
+        projectPagePath: next ? null : s.projectPagePath,
+        swarmBoardOpen: next ? false : s.swarmBoardOpen,
+      };
+    });
+    if (get().projectsPageOpen) void get().refreshWorkspaces();
+  },
+
+  toggleSessionPinned(sessionId) {
+    set((s) => ({
+      pinnedSessionIds: s.pinnedSessionIds.includes(sessionId)
+        ? s.pinnedSessionIds.filter((id) => id !== sessionId)
+        : [...s.pinnedSessionIds, sessionId],
+    }));
+  },
+
+  toggleSessionUnread(sessionId) {
+    set((s) => ({
+      unreadSessionIds: s.unreadSessionIds.includes(sessionId)
+        ? s.unreadSessionIds.filter((id) => id !== sessionId)
+        : [...s.unreadSessionIds, sessionId],
+    }));
+  },
+
+  moveSessionToProject(sessionId, cwd) {
+    set((s) => ({
+      sessions: s.sessions.map((x) => (x.sessionId === sessionId ? { ...x, cwd } : x)),
+    }));
   },
 
   async refreshAutoLearn(cwdOverride) {
@@ -1151,7 +1339,12 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
 
   setSwarmBoardOpen(open) {
-    set({ swarmBoardOpen: open });
+    set({
+      swarmBoardOpen: open,
+      toolPage: open ? null : get().toolPage,
+      projectPagePath: open ? null : get().projectPagePath,
+      projectsPageOpen: open ? false : get().projectsPageOpen,
+    });
     if (open && resolveBackendMode() !== "mock") {
       void get().refreshSwarms();
       void get().refreshUsageSummary();
@@ -1288,6 +1481,10 @@ export const useStore = create<StoreState>()((set, get) => ({
   setActiveSession(id) {
     set((s) => ({
       activeSessionId: id,
+      toolPage: null,
+      projectPagePath: null,
+      projectsPageOpen: false,
+      unreadSessionIds: s.unreadSessionIds.filter((x) => x !== id),
       openTabIds: id && !s.openTabIds.includes(id) ? [...s.openTabIds, id] : s.openTabIds,
       ...closeMobileDrawers(),
     }));
@@ -1695,6 +1892,9 @@ export const useStore = create<StoreState>()((set, get) => ({
       const result = await client.startSession(input);
       ensureSubscribed(result.sessionId);
       set((s) => ({
+        toolPage: null,
+        projectPagePath: null,
+        projectsPageOpen: false,
         sessions: [
           {
             sessionId: result.sessionId,
@@ -1748,7 +1948,14 @@ export const useStore = create<StoreState>()((set, get) => ({
       const activeSessionId =
         s.activeSessionId === sessionId ? (remaining[0]?.sessionId ?? "") : s.activeSessionId;
       const openTabIds = s.openTabIds.filter((tid) => tid !== sessionId);
-      return { sessions: remaining, timelines, activeSessionId, openTabIds };
+      return {
+        sessions: remaining,
+        timelines,
+        activeSessionId,
+        openTabIds,
+        pinnedSessionIds: s.pinnedSessionIds.filter((id) => id !== sessionId),
+        unreadSessionIds: s.unreadSessionIds.filter((id) => id !== sessionId),
+      };
     });
   },
 
@@ -1775,6 +1982,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       void get().refreshModels();
       void get().refreshUsageSummary();
       void get().refreshRoutingState();
+      void get().refreshUserProfile();
       await get().refreshWorkspaces();
     }
 
@@ -1797,11 +2005,15 @@ export const useStore = create<StoreState>()((set, get) => ({
       return;
     }
 
+    const historyBySession = new Map<string, TimelineItem[]>();
     if (typeof client.getSessionHistory === "function") {
       await Promise.all(
         summaries.map(async (summary) => {
           try {
-            await client.getSessionHistory?.({ sessionId: summary.sessionId });
+            const result = await client.getSessionHistory?.({ sessionId: summary.sessionId });
+            if (result !== undefined) {
+              historyBySession.set(summary.sessionId, historyEntriesToTimeline(result.entries));
+            }
           } catch {
             // ditoleransi
           }
@@ -1813,7 +2025,13 @@ export const useStore = create<StoreState>()((set, get) => ({
       const timelines: Record<string, TimelineItem[]> = { ...state.timelines };
       const sessions = summaries.map((summary) => {
         const existing = state.sessions.find((s) => s.sessionId === summary.sessionId);
-        let items = [...(timelines[summary.sessionId] ?? [])];
+        const historyItems = historyBySession.get(summary.sessionId);
+        // Timeline event live lebih kaya (status tool, durasi). Bila kosong
+        // (sesi hasil restore setelah restart), hidrasi dari history JSONL.
+        let items =
+          (timelines[summary.sessionId]?.length ?? 0) > 0
+            ? [...(timelines[summary.sessionId] ?? [])]
+            : [...(historyItems ?? [])];
         const pending = summary.pendingPermission;
         if (
           pending &&
@@ -1834,9 +2052,12 @@ export const useStore = create<StoreState>()((set, get) => ({
         timelines[summary.sessionId] = items;
         return toUiSession(summary, existing);
       });
+      // Startup pertama selalu diarahkan ke Welcome: bila sesi aktif saat ini
+      // tidak ada di daftar server (boot nyata: ""), jangan lompat ke sesi
+      // pertama — biarkan kosong agar canvas menampilkan Welcome.
       const activeSessionId = sessions.some((s) => s.sessionId === state.activeSessionId)
         ? state.activeSessionId
-        : (sessions[0]?.sessionId ?? "");
+        : "";
       const validExistingTabs = state.openTabIds.filter((tid) =>
         sessions.some((s) => s.sessionId === tid),
       );
@@ -2021,6 +2242,15 @@ export const useStore = create<StoreState>()((set, get) => ({
       set({ selectedFile: content });
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : "Gagal membaca file" });
+    }
+  },
+
+  async refreshUserProfile() {
+    if (typeof client.getUserProfile !== "function") return;
+    try {
+      set({ userProfile: await client.getUserProfile() });
+    } catch {
+      // abaikan — chip footer memakai fallback "user"
     }
   },
 
@@ -2509,10 +2739,14 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (status.online && (prevGreeting.status === "error" || prevGreeting.status === "idle")) {
         void get().refreshWelcomeGreeting();
       } else if (!status.online && prevGreeting.status !== "loading") {
+        // Teks greeting yang sempat ready dipertahankan; tanpa teks,
+        // headline Welcome tetap Connecting (status error di sini hanya
+        // penanda retry oleh polling, bukan tampilan Offline).
         set({
           welcomeGreeting: {
             status: "error",
-            text: null,
+            text: prevGreeting.text,
+            ...(prevGreeting.model !== undefined ? { model: prevGreeting.model } : {}),
             error: status.error ?? "9Router tidak dapat dijangkau",
           },
         });
@@ -2521,6 +2755,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     } catch {
       routerFailureStreak += 1;
       const previous = get().routerStatus;
+      const prevGreeting = get().welcomeGreeting;
       const next = routerStatusAfterFailure(previous, routerFailureStreak);
       set({
         routerStatus: next,
@@ -2528,7 +2763,8 @@ export const useStore = create<StoreState>()((set, get) => ({
         routerLoading: false,
         welcomeGreeting: {
           status: "error",
-          text: null,
+          text: prevGreeting.text,
+          ...(prevGreeting.model !== undefined ? { model: prevGreeting.model } : {}),
           error: next?.error ?? ROUTER_ERROR_MESSAGE,
         },
       });
@@ -2537,11 +2773,19 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
 
   async refreshWelcomeGreeting() {
+    // Kegagalan greeting (termasuk teks kosong) tidak menghapus teks yang
+    // sempat ready. Tanpa teks ready, Welcome tetap menampilkan Connecting
+    // sampai greeting pertama berhasil; status "error" di sini hanya
+    // menjadi penanda agar polling router mencoba lagi saat kembali online.
+    const prevGreeting = get().welcomeGreeting;
+    const preservedModel =
+      prevGreeting.model !== undefined ? { model: prevGreeting.model } : {};
     if (typeof client.getWelcomeGreeting !== "function") {
       set({
         welcomeGreeting: {
           status: "error",
-          text: null,
+          text: prevGreeting.text,
+          ...preservedModel,
           error: "9Router greeting endpoint unavailable",
         },
       });
@@ -2552,6 +2796,9 @@ export const useStore = create<StoreState>()((set, get) => ({
       welcomeGreeting: {
         status: "loading",
         text: s.welcomeGreeting.text,
+        ...(s.welcomeGreeting.model !== undefined
+          ? { model: s.welcomeGreeting.model }
+          : {}),
       },
     }));
     try {
@@ -2568,8 +2815,8 @@ export const useStore = create<StoreState>()((set, get) => ({
         set({
           welcomeGreeting: {
             status: "error",
-            text: null,
-            ...(res.model !== undefined ? { model: res.model } : {}),
+            text: prevGreeting.text,
+            ...(res.model !== undefined ? { model: res.model } : preservedModel),
             error: res.error ?? "9Router tidak dapat menghasilkan greeting",
           },
         });
@@ -2578,7 +2825,8 @@ export const useStore = create<StoreState>()((set, get) => ({
       set({
         welcomeGreeting: {
           status: "error",
-          text: null,
+          text: prevGreeting.text,
+          ...preservedModel,
           error: "9Router tidak dapat dijangkau",
         },
       });

@@ -193,7 +193,7 @@ function PendingThinkingIndicator({ modelLabel }: { modelLabel: string }) {
       <div className="flex items-center gap-2">
         <BrandMark size={20} className="shrink-0" />
         <span className="text-[13.5px] font-semibold leading-[18px] text-ink">Colony</span>
-        <span className="max-w-[280px] truncate rounded-[6px] border border-line bg-surface px-[7px] py-[2px] font-mono text-[11px] leading-[16px] text-ink3">
+        <span className="max-w-[280px] translate-y-[1px] truncate font-mono text-[11px] leading-[16px] text-ink3">
           {modelLabel}
         </span>
       </div>
@@ -217,6 +217,16 @@ function TextBlock({ item }: { item: TextItem }) {
 
 function fmtTokens(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+/** Durasi turn ringkas: <60s → "3.6s", ≥60s → "7m 30s" (detik 0 → "7m"). */
+export function formatTurnDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0.0s";
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSec = Math.round(ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
 /**
@@ -379,7 +389,21 @@ export function Timeline() {
             </div>
           </div>
         )}
-        {groupTimelineItems(items).map((entry) => {
+        {(() => {
+          // Satu turn = pesan user + balasan assistant/personilnya sampai sebelum user berikutnya.
+          // Wrapper turn menjadi named group agar aksi footer result muncul saat hover turn.
+          const turns: GroupedTimelineEntry[][] = [];
+          for (const e of groupTimelineItems(items)) {
+            const isUserEntry = e.kind === "item" && e.item.kind === "user";
+            if (isUserEntry || turns.length === 0) turns.push([]);
+            turns[turns.length - 1]!.push(e);
+          }
+          return turns.map((turnEntries) => (
+            <div
+              key={`turn-${turnEntries.map((e) => (e.kind === "tool_group" ? e.id : e.item.id)).join("+")}`}
+              className="group/turn flex flex-col gap-5"
+            >
+              {turnEntries.map((entry) => {
           const i = entry.firstIndex;
           const prev = items[i - 1];
           const isAssistant = entry.kind === "tool_group" || entry.item.kind !== "user";
@@ -402,6 +426,18 @@ export function Timeline() {
               }
             }
           }
+          // Model yang menjawab turn ini, untuk footer result (pindai mundur sampai user).
+          let resultModelLabel = modelLabel;
+          if (item?.kind === "result") {
+            for (let k = i - 1; k >= 0; k -= 1) {
+              const cand = items[k];
+              if (!cand || cand.kind === "user") break;
+              if (cand.kind === "text" && cand.model) {
+                resultModelLabel = cand.model;
+                break;
+              }
+            }
+          }
 
           return (
             <div key={entry.kind === "tool_group" ? `tg-${entry.id}` : entry.item.id} className="flex flex-col gap-3">
@@ -410,7 +446,7 @@ export function Timeline() {
                   <BrandMark size={20} className="shrink-0" />
                   <span className="text-[13.5px] font-semibold leading-[18px] text-ink">Colony</span>
                   <span
-                    className="max-w-[280px] truncate rounded-[6px] border border-line bg-surface px-[7px] py-[2px] font-mono text-[11px] leading-[16px] text-ink3"
+                    className="max-w-[280px] translate-y-[1px] truncate font-mono text-[11px] leading-[16px] text-ink3"
                     title={`Model yang menjawab turn ini: ${turnModelLabel}`}
                   >
                     {turnModelLabel}
@@ -591,15 +627,25 @@ export function Timeline() {
                       <CheckCircle2 size={13} strokeWidth={1.5} className="text-success" />
                     )}
                     {item.permissionDenials.length > 0
-                      ? `Turn selesai dengan ${item.permissionDenials.length} penolakan izin dalam ${(item.durationMs / 1000).toFixed(1)}s`
+                      ? `Turn selesai dengan ${item.permissionDenials.length} penolakan izin dalam ${formatTurnDuration(item.durationMs)}`
                       : item.isError
-                        ? `Turn selesai dengan error dalam ${(item.durationMs / 1000).toFixed(1)}s`
-                        : `Selesai dalam ${(item.durationMs / 1000).toFixed(1)}s`}
+                        ? `Turn selesai dengan error dalam ${formatTurnDuration(item.durationMs)}`
+                        : `Selesai dalam ${formatTurnDuration(item.durationMs)}`}
                   </span>
                   <span className="font-mono">
                     {fmtTokens(item.inputTokens)} in · {fmtTokens(item.outputTokens)} out
                   </span>
-                  <span className="ml-auto flex items-center gap-1">
+                  <span
+                    data-result-model="true"
+                    className="max-w-[220px] truncate font-mono"
+                    title={`Model yang menjawab turn ini: ${resultModelLabel}`}
+                  >
+                    {resultModelLabel}
+                  </span>
+                  <span
+                    data-result-actions="true"
+                    className="pointer-events-none ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover/turn:pointer-events-auto group-hover/turn:opacity-100 group-focus-within/turn:pointer-events-auto group-focus-within/turn:opacity-100"
+                  >
                     <button
                       type="button"
                       title="Copy balasan turn ini"
@@ -612,7 +658,7 @@ export function Timeline() {
                           .map((x) => x.text)
                           .join("\n\n")
                           .trim();
-                        const fallbackSummary = `${item.permissionDenials.length > 0 ? `Turn selesai dengan ${item.permissionDenials.length} penolakan izin` : item.isError ? "Turn selesai dengan error" : "Selesai"} dalam ${(item.durationMs / 1000).toFixed(1)}s · ${fmtTokens(item.inputTokens)} in · ${fmtTokens(item.outputTokens)} out`;
+                        const fallbackSummary = `${item.permissionDenials.length > 0 ? `Turn selesai dengan ${item.permissionDenials.length} penolakan izin` : item.isError ? "Turn selesai dengan error" : "Selesai"} dalam ${formatTurnDuration(item.durationMs)} · ${fmtTokens(item.inputTokens)} in · ${fmtTokens(item.outputTokens)} out`;
                         void navigator.clipboard?.writeText(turnText || fallbackSummary).catch(() => undefined);
                         setCopiedResult(item.id);
                         setTimeout(() => setCopiedResult(null), 1400);
@@ -671,7 +717,10 @@ export function Timeline() {
               )}
             </div>
           );
-        })}
+              })}
+            </div>
+          ));
+        })()}
 
         {isRunning && items[items.length - 1]?.kind === "user" && (
           <PendingThinkingIndicator modelLabel={modelLabel} />

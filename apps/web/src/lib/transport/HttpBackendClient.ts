@@ -71,6 +71,7 @@ import {
   terminalEventSchema,
   updateRouterAliasesResultSchema,
   usageSummarySchema,
+  userProfileSchema,
   verifyRunResultSchema,
   welcomeGreetingResultSchema,
   workspaceFolderSchema,
@@ -159,6 +160,7 @@ import {
   type UpdateSkillDiscoverySettingsInput,
   type UsageLimits,
   type UsageSummary,
+  type UserProfile,
   type VerifyRunResult,
   type WelcomeGreetingResult,
   type TerminalEvent,
@@ -560,6 +562,12 @@ export class HttpBackendClient implements BackendClient {
     const suffix = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
     return this.requestJson(`/v1/claude/config${suffix}`, { method: "GET" }, (v) =>
       claudeConfigSummarySchema.parse(v),
+    );
+  }
+
+  async getUserProfile(): Promise<UserProfile> {
+    return this.requestJson("/v1/user-profile", { method: "GET" }, (v) =>
+      userProfileSchema.parse(v),
     );
   }
 

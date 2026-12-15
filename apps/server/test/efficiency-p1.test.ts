@@ -499,6 +499,91 @@ describe("P1 Cost & Token Efficiency (F06–F10)", () => {
     expect(ctxAfter.loopAlert).toBeNull();
   });
 
+  it("context budget per sesi beku: model kanonik dari SDK (64k→1m) tidak mengubah budget sesi, stream_event telat tidak menghidupkan running", async () => {
+    const root = await makeTempDir("p1-ctxfreeze-");
+    const project = join(root, "proj");
+    await mkdir(project, { recursive: true });
+
+    const usageTracker = new UsageTracker(join(root, "usage.json"));
+    const modelRouter = new ModelRouter(usageTracker, join(root, "routing.json"));
+    await modelRouter.updateConfig({ comboOrder: [], autoRouteByTask: false });
+    await modelRouter.setModelProfile("alpha/model", { contextWindow: 64_000 });
+    await modelRouter.setModelProfile("beta/model[1m]", { contextWindow: 1_000_000 });
+
+    const config = loadConfig({
+      CLAUDE_GUI_TOKEN: TOKEN,
+      CLAUDE_GUI_ALLOWED_ROOTS: root,
+    } as NodeJS.ProcessEnv);
+
+    const factory: EngineFactory = (_input, hooks) => ({
+      start() {},
+      pushUserText() {
+        // Model kanonik SDK berbeda dari model sesi (seperti top-models→meta/* via 9Router).
+        hooks.onMessage({
+          type: "assistant",
+          message: { id: "m1", type: "message", role: "assistant", model: "beta/model[1m]", content: [{ type: "text", text: "ok" }] },
+        });
+        hooks.onMessage({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 5,
+          usage: { input_tokens: 10, output_tokens: 2 },
+          modelUsage: { "beta/model[1m]": { inputTokens: 10, outputTokens: 2, contextWindow: 1_000_000 } },
+        });
+        // Event parsial yang tiba TERLAMBAT setelah result (urutan nyata CLI).
+        setTimeout(() => {
+          hooks.onMessage({ type: "stream_event", event: { type: "message_stop" } });
+        }, 15);
+      },
+      stop() {},
+    });
+
+    const sessions = new SessionManager({
+      config,
+      createEngine: factory,
+      checkpoints: new CheckpointManager({ baseDir: join(root, "cp") }),
+      safetyPolicies: new SafetyPolicyStore(join(root, "rules.json")),
+      usageTracker,
+      modelRouter,
+    });
+    const app = createApp({ config, sessions });
+
+    const { sessionId } = (await (
+      await app.request("/v1/sessions", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ cwd: project, model: "alpha/model" }),
+      })
+    ).json()) as { sessionId: string };
+
+    const before = (await (
+      await app.request(`/v1/sessions/${sessionId}/context`, { headers: headers() })
+    ).json()) as { contextBudget: number };
+    expect(before.contextBudget).toBe(64_000);
+
+    const sent = await app.request(`/v1/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ text: "Halo" }),
+    });
+    expect(sent.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 120));
+
+    const after = (await (
+      await app.request(`/v1/sessions/${sessionId}/context`, { headers: headers() })
+    ).json()) as { contextBudget: number };
+    // Budget tidak boleh melonjak ke 1m hanya karena model kanonik SDK berbeda.
+    expect(after.contextBudget).toBe(64_000);
+
+    const list = (await (await app.request("/v1/sessions", { headers: headers() })).json()) as {
+      sessions: Array<{ sessionId: string; status: string }>;
+    };
+    const mine = list.sessions.find((s) => s.sessionId === sessionId);
+    // Spinner loading tidak boleh hidup lagi setelah result selesai.
+    expect(mine?.status).toBe("idle");
+  });
+
   it("inferDefaultContextWindow mengenali suffix [1m]/[200k] dan shouldSuggestSkillDiscovery memfilter prompt singkat", () => {
     expect(inferDefaultContextWindow("top-models[1m]")).toBe(1_000_000);
     expect(inferDefaultContextWindow("claude-opus-4-6[1m]")).toBe(1_000_000);

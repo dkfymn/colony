@@ -18,10 +18,11 @@ import {
 } from "lucide-react";
 import { Composer } from "./components/Composer";
 import { Inspector } from "./components/Inspector";
-import { PanelLeftIcon, PanelRightIcon } from "./components/PanelToggleIcons";
+import { PanelLeftToggleButton, PanelRightIcon } from "./components/PanelToggleIcons";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SwarmBoard } from "./components/SwarmBoard";
+import { McpPage, ProjectPage, ProjectsPage, SkillsPage } from "./components/ToolPages";
 import { StatusBar } from "./components/StatusBar";
 import { Timeline } from "./components/Timeline";
 import { Welcome } from "./components/Welcome";
@@ -388,6 +389,10 @@ export default function App() {
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const settingsOpen = useStore((s) => s.settingsOpen);
   const swarmBoardOpen = useStore((s) => s.swarmBoardOpen);
+  const toolPage = useStore((s) => s.toolPage);
+  const projectPagePath = useStore((s) => s.projectPagePath);
+  const projectsPageOpen = useStore((s) => s.projectsPageOpen);
+  const welcomeGreeting = useStore((s) => s.welcomeGreeting);
   const commandPaletteOpen = useStore((s) => s.commandPaletteOpen);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const setSidebarOpen = useStore((s) => s.setSidebarOpen);
@@ -583,10 +588,30 @@ export default function App() {
 
   const showSidebar = sidebarOpen;
   const showInspector = inspectorOpen;
+  // Startup pertama: halaman Welcome langsung tampil, tetapi seluruh klik
+  // diblokir sampai teks greeting pertama berhasil dimuat (ready).
+  const startupBlocked = !welcomeGreeting.text?.trim();
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas font-sans text-ink">
       <div className="relative flex min-h-0 flex-1">
+        {/* Stationary top-left Colony header + sidebar toggle: stays locked in place
+            (no fade/slide animation) while the Left Sidebar glides open/closed,
+            mirroring the stationary top-right Side Panel toggle below. */}
+        <div
+          data-stationary-sidebar-header="true"
+          className="absolute left-3 top-2.5 z-30 flex items-center gap-[7px]"
+        >
+          <PanelLeftToggleButton
+            filled={showSidebar}
+            onClick={toggleSidebar}
+            title={t.topbar.toggleSidebar}
+            ariaPressed={showSidebar}
+          />
+          <span className="translate-y-[3px] truncate font-display text-[24px] font-normal leading-[28px] tracking-[-0.01em] text-ink">
+            Colony
+          </span>
+        </div>
         {/* Stationary top-right Side Panel toggle: stays locked in place while the Side Panel glides open/closed */}
         <button
           type="button"
@@ -633,7 +658,7 @@ export default function App() {
               }`}
               style={{ width: sidebarWidth }}
             >
-              <Sidebar />
+              <Sidebar hideHeader />
             </div>
             {showSidebar && (
               <div
@@ -663,31 +688,15 @@ export default function App() {
 
         {/* Center canvas (no top bar — clean floating toggles at corners) */}
         <main className="relative flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
-          {/* Floating top-left Colony + sidebar toggle when Left Sidebar is closed */}
-          <div
-            className={`absolute left-3 top-2.5 z-20 flex items-center gap-[7px] transition-opacity ${
-              showSidebar
-                ? "pointer-events-none opacity-0 duration-150"
-                : "opacity-100 delay-150 duration-200"
-            }`}
-            aria-hidden={showSidebar}
-          >
-            <button
-              type="button"
-              tabIndex={showSidebar ? -1 : 0}
-              onClick={toggleSidebar}
-              title={t.topbar.toggleSidebar}
-              aria-label={t.topbar.toggleSidebar}
-              className="grid h-8 w-8 place-items-center rounded-lg text-ink2 transition-colors hover:bg-hov hover:text-ink"
-            >
-              <PanelLeftIcon size={19} filled={false} />
-            </button>
-            <span className="font-display text-[24px] font-normal leading-none tracking-[-0.01em] text-ink">
-              Colony
-            </span>
-          </div>
-
-          {swarmBoardOpen ? (
+          {toolPage === "skills" ? (
+            <SkillsPage />
+          ) : toolPage === "mcp" ? (
+            <McpPage />
+          ) : projectsPageOpen ? (
+            <ProjectsPage />
+          ) : projectPagePath ? (
+            <ProjectPage path={projectPagePath} />
+          ) : swarmBoardOpen ? (
             <SwarmBoard />
           ) : timelineLength === 0 ? (
             <Welcome />
@@ -779,6 +788,16 @@ export default function App() {
 
       {settingsOpen && <SettingsModal />}
       {commandPaletteOpen && <CommandPalette />}
+
+      {/* Blocker startup: transparan di atas seluruh app (termasuk modal/palette)
+          sampai greeting pertama ready. Halaman Welcome tetap terlihat di bawahnya. */}
+      {startupBlocked && (
+        <div
+          data-startup-blocker="true"
+          aria-hidden="true"
+          className="fixed inset-0 z-[70] cursor-wait"
+        />
+      )}
     </div>
   );
 }
