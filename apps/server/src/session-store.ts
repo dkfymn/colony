@@ -31,6 +31,9 @@ export interface PersistedSession {
   permissionMode?: SessionPermissionMode;
   effort?: SessionEffort;
   contextBudget?: number;
+  estimatedContextTokens?: number;
+  compactionCount?: number;
+  lastCompactedAt?: string;
   status: SessionStatus;
   lastActivityAt: string;
   createdAt: string;
@@ -51,6 +54,9 @@ interface SessionRow {
   permission_mode: string | null;
   effort: string | null;
   context_budget: number | null;
+  estimated_context_tokens: number | null;
+  compaction_count: number | null;
+  last_compacted_at: string | null;
   status: string;
   last_activity_at: string;
   created_at: string;
@@ -66,6 +72,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   permission_mode TEXT,
   effort TEXT,
   context_budget INTEGER,
+  estimated_context_tokens INTEGER,
+  compaction_count INTEGER,
+  last_compacted_at TEXT,
   status TEXT NOT NULL,
   last_activity_at TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -74,8 +83,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 const UPSERT_SQL = `
 INSERT INTO sessions (
   session_id, sdk_session_id, cwd, title, model, permission_mode, effort,
-  context_budget, status, last_activity_at, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  context_budget, estimated_context_tokens, compaction_count, last_compacted_at,
+  status, last_activity_at, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
   sdk_session_id = excluded.sdk_session_id,
   cwd = excluded.cwd,
@@ -84,6 +94,9 @@ ON CONFLICT(session_id) DO UPDATE SET
   permission_mode = excluded.permission_mode,
   effort = excluded.effort,
   context_budget = excluded.context_budget,
+  estimated_context_tokens = excluded.estimated_context_tokens,
+  compaction_count = excluded.compaction_count,
+  last_compacted_at = excluded.last_compacted_at,
   status = excluded.status,
   last_activity_at = excluded.last_activity_at`;
 
@@ -108,12 +121,22 @@ export class SessionStore {
       };
       const db = new sqlite.DatabaseSync(this.dbPath);
       db.exec(CREATE_TABLE_SQL);
-      // Migrasi DB lama (sebelum context_budget): tambah kolom bila belum ada.
+      // Migrasi DB lama: tambah kolom konteks bila belum ada.
       const cols = db.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{
         name: string;
       }>;
-      if (!cols.some((c) => c.name === "context_budget")) {
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has("context_budget")) {
         db.exec("ALTER TABLE sessions ADD COLUMN context_budget INTEGER");
+      }
+      if (!colNames.has("estimated_context_tokens")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN estimated_context_tokens INTEGER");
+      }
+      if (!colNames.has("compaction_count")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN compaction_count INTEGER");
+      }
+      if (!colNames.has("last_compacted_at")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN last_compacted_at TEXT");
       }
       if (this.dbPath !== ":memory:") {
         db.exec("PRAGMA journal_mode=WAL");
@@ -148,6 +171,11 @@ export class SessionStore {
         row.permissionMode ?? null,
         row.effort ?? null,
         row.contextBudget !== undefined ? Math.round(row.contextBudget) : null,
+        row.estimatedContextTokens !== undefined
+          ? Math.max(0, Math.round(row.estimatedContextTokens))
+          : null,
+        row.compactionCount !== undefined ? Math.max(0, Math.round(row.compactionCount)) : null,
+        row.lastCompactedAt ?? null,
         row.status,
         row.lastActivityAt,
         row.createdAt || row.lastActivityAt,
@@ -167,7 +195,8 @@ export class SessionStore {
     try {
       this.listStmt ??= db.prepare(
         `SELECT session_id, sdk_session_id, cwd, title, model, permission_mode, effort,
-                context_budget, status, last_activity_at, created_at
+                context_budget, estimated_context_tokens, compaction_count, last_compacted_at,
+                status, last_activity_at, created_at
          FROM sessions
          ORDER BY last_activity_at ASC, created_at ASC`,
       );
@@ -183,6 +212,13 @@ export class SessionStore {
           : {}),
         ...(r.effort ? { effort: r.effort as SessionEffort } : {}),
         ...(r.context_budget ? { contextBudget: r.context_budget } : {}),
+        ...(r.estimated_context_tokens !== null && r.estimated_context_tokens !== undefined
+          ? { estimatedContextTokens: Math.max(0, r.estimated_context_tokens) }
+          : {}),
+        ...(r.compaction_count !== null && r.compaction_count !== undefined
+          ? { compactionCount: Math.max(0, r.compaction_count) }
+          : {}),
+        ...(r.last_compacted_at ? { lastCompactedAt: r.last_compacted_at } : {}),
         status: r.status as SessionStatus,
         lastActivityAt: r.last_activity_at,
         createdAt: r.created_at,

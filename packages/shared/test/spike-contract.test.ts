@@ -440,6 +440,23 @@ describe("parser defensif: tidak pernah crash", () => {
     expect(parseCliEvent(undefined).type).toBe("unknown");
   });
 
+  it("result dengan api_error_status numerik (mis. 404/429 dari Claude CLI) tetap diurai sebagai result, bukan unknown", () => {
+    const event = parseCliEvent({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      api_error_status: 404,
+      terminal_reason: "api_error",
+      result: "There's an issue with the selected model.",
+      duration_ms: 63,
+    });
+    expect(event.type).toBe("result");
+    if (event.type === "result") {
+      expect(event.is_error).toBe(true);
+      expect(event.api_error_status).toBe(404);
+    }
+  });
+
   it("seluruh baris spike1 + spike2 lolos parser tanpa unknown tak terduga", () => {
     for (const file of ["spike1-ndjson.out", "spike2-ndjson.out"]) {
       const events = parseFile(file);

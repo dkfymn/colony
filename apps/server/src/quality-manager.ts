@@ -139,8 +139,16 @@ export interface QualityManagerOptions {
   baseDir?: string;
 }
 
+interface StoredGlobalVerifyConfig {
+  enabled: boolean;
+  commands: string[];
+  maxRetries: number;
+}
+
 interface StoredVerifyFile {
-  projects: Record<string, { enabled: boolean; commands: string[]; maxRetries: number }>;
+  global?: StoredGlobalVerifyConfig;
+  /** Format lama per-proyek (hanya dibaca untuk migrasi otomatis ke global). */
+  projects?: Record<string, StoredGlobalVerifyConfig>;
 }
 
 interface StoredHooksFile {
@@ -285,30 +293,59 @@ export class QualityManager {
     });
   }
 
-  /* ---- Auto-Verify Config & Runner ---- */
+  /* ---- Auto-Verify Config & Runner (Global) ---- */
 
   private async readVerifyStore(): Promise<StoredVerifyFile> {
     try {
       const parsed = JSON.parse(await readFile(this.verifyFile, "utf8")) as Partial<StoredVerifyFile>;
+      if (parsed.global && typeof parsed.global === "object") {
+        return {
+          global: {
+            enabled: Boolean(parsed.global.enabled),
+            commands: Array.isArray(parsed.global.commands) ? [...parsed.global.commands] : [],
+            maxRetries:
+              typeof parsed.global.maxRetries === "number"
+                ? Math.max(0, Math.min(5, Math.round(parsed.global.maxRetries)))
+                : 2,
+          },
+        };
+      }
+      // Migrasi otomatis dari format lama per-proyek: pilih entri aktif pertama jika ada.
       if (parsed.projects && typeof parsed.projects === "object") {
-        return { projects: parsed.projects };
+        const entries = Object.values(parsed.projects).filter(
+          (e): e is StoredGlobalVerifyConfig => Boolean(e && typeof e === "object"),
+        );
+        const picked = entries.find((e) => e.enabled) ?? entries[0];
+        if (picked) {
+          return {
+            global: {
+              enabled: Boolean(picked.enabled),
+              commands: Array.isArray(picked.commands) ? [...picked.commands] : [],
+              maxRetries:
+                typeof picked.maxRetries === "number"
+                  ? Math.max(0, Math.min(5, Math.round(picked.maxRetries)))
+                  : 2,
+            },
+          };
+        }
       }
     } catch {
       // belum ada
     }
-    return { projects: {} };
+    return {};
   }
 
   private async writeVerifyStore(data: StoredVerifyFile): Promise<void> {
     await mkdir(dirname(this.verifyFile), { recursive: true });
-    await writeFile(this.verifyFile, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+    await writeFile(this.verifyFile, `${JSON.stringify({ global: data.global }, null, 2)}\n`, "utf8");
   }
 
-  async getVerifyConfig(cwd: string): Promise<ProjectVerifyConfig> {
-    const key = resolve(cwd);
-    const detectedCommands = await detectProjectVerifyCommands(key);
+  async getVerifyConfig(cwd?: string): Promise<ProjectVerifyConfig> {
+    const hasProjectCwd = Boolean(cwd && cwd.trim() !== "" && cwd.trim() !== "*");
+    const key = hasProjectCwd ? resolve(cwd!) : "*";
+    const detectedCommands = hasProjectCwd ? await detectProjectVerifyCommands(key) : [];
     const store = await this.readVerifyStore();
-    const existing = store.projects[key];
+    const existing = store.global;
     return {
       cwd: key,
       enabled: existing?.enabled ?? false,
@@ -319,15 +356,15 @@ export class QualityManager {
   }
 
   async updateVerifyConfig(input: {
-    cwd: string;
+    cwd?: string;
     enabled?: boolean;
     commands?: string[];
     maxRetries?: number;
   }): Promise<ProjectVerifyConfig> {
-    const key = resolve(input.cwd);
-    const current = await this.getVerifyConfig(key);
-    const store = await this.readVerifyStore();
-    const next = {
+    const hasProjectCwd = Boolean(input.cwd && input.cwd.trim() !== "" && input.cwd.trim() !== "*");
+    const key = hasProjectCwd ? resolve(input.cwd!) : "*";
+    const current = await this.getVerifyConfig(hasProjectCwd ? key : undefined);
+    const next: StoredGlobalVerifyConfig = {
       enabled: input.enabled ?? current.enabled,
       commands:
         input.commands !== undefined
@@ -338,8 +375,7 @@ export class QualityManager {
           ? Math.max(0, Math.min(5, Math.round(input.maxRetries)))
           : current.maxRetries,
     };
-    store.projects[key] = next;
-    await this.writeVerifyStore(store);
+    await this.writeVerifyStore({ global: next });
     return {
       cwd: key,
       ...next,
@@ -638,12 +674,10 @@ export class QualityManager {
     await writeFile(this.hooksFile, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   }
 
-  async listHooks(cwd?: string): Promise<ListHooksResult> {
+  async listHooks(_cwd?: string): Promise<ListHooksResult> {
     const store = await this.readHooksStore();
-    const resolvedCwd = cwd ? resolve(cwd) : undefined;
-    const hooks = resolvedCwd
-      ? store.hooks.filter((h) => !h.cwd || resolve(h.cwd) === resolvedCwd)
-      : store.hooks;
+    // Semua hook bersifat global (berlaku lintas seluruh proyek).
+    const hooks = store.hooks.map(({ cwd: _legacyCwd, ...rest }) => rest);
     return {
       hooks,
       recentRuns: [...this.recentHookRuns].reverse().slice(0, 20),
@@ -660,13 +694,12 @@ export class QualityManager {
       command: input.command.trim(),
       enabled: input.enabled,
       ...(input.matcher?.trim() ? { matcher: input.matcher.trim() } : {}),
-      ...(input.cwd?.trim() ? { cwd: resolve(input.cwd.trim()) } : {}),
     };
     const idx = store.hooks.findIndex((h) => h.id === id);
     if (idx >= 0) store.hooks[idx] = nextHook;
     else store.hooks.push(nextHook);
     await this.writeHooksStore(store);
-    return this.listHooks(nextHook.cwd);
+    return this.listHooks();
   }
 
   async deleteHook(hookId: string): Promise<ListHooksResult> {
@@ -691,7 +724,6 @@ export class QualityManager {
       (h) =>
         h.enabled &&
         h.event === event &&
-        (!h.cwd || resolve(h.cwd) === resolvedCwd) &&
         hookMatches(h, ctx.toolName, ctx.filePath),
     );
 

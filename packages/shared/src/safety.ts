@@ -32,7 +32,8 @@ export const projectSafetyPolicySchema = z.object({
 export type ProjectSafetyPolicy = z.infer<typeof projectSafetyPolicySchema>;
 
 export const saveProjectRuleInputSchema = z.object({
-  cwd: z.string(),
+  /** Opsional: aturan kini global, cwd hanya label proyek aktif. */
+  cwd: z.string().optional(),
   actionClass: actionClassSchema,
   pattern: z.string().min(1),
   behavior: projectPermissionBehaviorSchema,

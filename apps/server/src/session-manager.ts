@@ -139,6 +139,8 @@ export interface SessionRecord {
   pending: Map<string, pendingPermissionRecord>;
   engine: SdkEngine;
   running: boolean;
+  /** True hanya sejak prompt user/retry dikirim sampai result/error/stop penutupnya. */
+  hasActiveTurn: boolean;
   turnCount: number;
   activeCheckpointId?: string;
   turns: TurnMarker[];
@@ -285,6 +287,8 @@ const PLAN_MODE_SYSTEM_INSTRUCTION =
 
 export class SessionManager {
   private readonly sessions = new Map<string, SessionRecord>();
+  private readonly globalListeners = new Set<SessionEventHandler>();
+  private readonly backfilledContextSessions = new Set<string>();
   private readonly config: ServerConfig;
   private readonly createEngine: EngineFactory;
   private readonly cwdExists: (cwd: string) => Promise<boolean>;
@@ -409,22 +413,33 @@ export class SessionManager {
     inputOverride?: StartSessionInput,
   ): SdkEngine {
     const baseInput = inputOverride ?? record.startInput;
+    let engineRef: SdkEngine | undefined;
+    const isStaleEngine = () => engineRef !== undefined && record.engine !== engineRef;
     const engine = this.createEngine(
       { ...baseInput, cwd: record.cwd },
       {
         onMessage: (message) => {
+          if (isStaleEngine()) return;
           // Serial per sesi: handler async tidak boleh balapan (seq & status
           // bisa terbalik, mis. stream_event telat menghidupkan "running"
           // setelah result menyelesaikan turn).
           record.sdkQueue = record.sdkQueue
-            .then(() => this.handleSdkMessage(record, message))
+            .then(() => {
+              if (isStaleEngine()) return;
+              return this.handleSdkMessage(record, message);
+            })
             .catch(() => undefined);
         },
         onError: (error) => {
+          if (isStaleEngine()) return;
           void this.handleEngineError(record, error);
         },
-        onDone: () => this.handleEngineDone(record),
+        onDone: () => {
+          if (isStaleEngine()) return;
+          this.handleEngineDone(record);
+        },
         onPermissionRequest: (ctx, respond) => {
+          if (isStaleEngine()) return;
           void this.handlePermissionRequest(record, ctx, respond);
         },
         preToolUseGuard: async (toolName, input) => {
@@ -506,7 +521,39 @@ export class SessionManager {
         },
       },
     );
+    engineRef = engine;
     return engine;
+  }
+
+  /**
+   * Hidupkan ulang engine untuk sesi berstatus stopped/error saat user mengirim
+   * pesan baru. Memakai resumeSessionId bila ada agar riwayat percakapan tetap
+   * terbawa tanpa meng-generate ulang jawaban lama.
+   */
+  private respawnEngineForRecord(record: SessionRecord): void {
+    try {
+      record.engine.stop();
+    } catch {
+      // abaikan
+    }
+    const model = record.activeModel ?? record.model;
+    const carryPrompt =
+      record.sdkSessionId === undefined && record.turnDigests.length > 0
+        ? this.buildCarryoverSystemPrompt(record)
+        : undefined;
+    const nextInput: StartSessionInput = {
+      ...record.startInput,
+      ...(model !== undefined ? { model } : {}),
+      ...(record.permissionMode !== undefined ? { permissionMode: record.permissionMode } : {}),
+      resumeSessionId: record.sdkSessionId,
+      ...(carryPrompt !== undefined ? { systemPrompt: carryPrompt } : {}),
+    };
+    record.startInput = nextInput;
+    record.engine = this.spawnEngineForRecord(record, nextInput);
+    record.running = true;
+    record.hasActiveTurn = false;
+    record.status = "idle";
+    record.engine.start();
   }
 
   private buildCarryoverSystemPrompt(record: SessionRecord): string | undefined {
@@ -630,8 +677,10 @@ export class SessionManager {
     title?: string | undefined;
     model?: string | undefined;
     permissionMode?: SessionSummary["permissionMode"] | undefined;
-    estimatedContextTokens?: number;
+    estimatedContextTokens?: number | undefined;
     contextBudget?: number | undefined;
+    compactionCount?: number | undefined;
+    lastCompactedAt?: string | undefined;
   }): SessionRecord {
     const ts = this.now();
     return {
@@ -657,10 +706,12 @@ export class SessionManager {
         stop() {},
       },
       running: false,
+      hasActiveTurn: false,
       turnCount: 0,
       turns: [],
       estimatedContextTokens: args.estimatedContextTokens ?? 0,
-      compactionCount: 0,
+      compactionCount: args.compactionCount ?? 0,
+      ...(args.lastCompactedAt !== undefined ? { lastCompactedAt: args.lastCompactedAt } : {}),
       modifiedFiles: new Set<string>(),
       turnDigests: [],
       triedFallbackModels: new Set<string>(),
@@ -704,6 +755,11 @@ export class SessionManager {
         ...(record.permissionMode !== undefined ? { permissionMode: record.permissionMode } : {}),
         ...(record.startInput.effort !== undefined ? { effort: record.startInput.effort } : {}),
         ...(record.contextBudget !== undefined ? { contextBudget: record.contextBudget } : {}),
+        estimatedContextTokens: Math.max(0, Math.round(record.estimatedContextTokens)),
+        compactionCount: Math.max(0, Math.round(record.compactionCount)),
+        ...(record.lastCompactedAt !== undefined
+          ? { lastCompactedAt: record.lastCompactedAt }
+          : {}),
         status: record.status,
         lastActivityAt: record.lastActivityAt,
         createdAt: record.createdAt ?? record.lastActivityAt,
@@ -746,9 +802,13 @@ export class SessionManager {
           : undefined;
       const effort =
         row.effort !== undefined && validEfforts.has(row.effort) ? row.effort : undefined;
+      const restoredModel =
+        row.model !== undefined && row.model.trim() !== "" && row.model !== "<synthetic>"
+          ? row.model
+          : undefined;
       const startInput: StartSessionInput = {
         cwd: row.cwd,
-        ...(row.model !== undefined ? { model: row.model } : {}),
+        ...(restoredModel !== undefined ? { model: restoredModel } : {}),
         ...(effort !== undefined ? { effort } : {}),
         ...(mode !== undefined ? { permissionMode: mode } : {}),
         ...(row.sdkSessionId !== undefined ? { resumeSessionId: row.sdkSessionId } : {}),
@@ -764,9 +824,12 @@ export class SessionManager {
         createdAt: row.createdAt,
         sdkSessionId: row.sdkSessionId,
         title: row.title,
-        model: row.model,
+        model: restoredModel,
         permissionMode: mode,
         contextBudget: row.contextBudget,
+        estimatedContextTokens: row.estimatedContextTokens,
+        compactionCount: row.compactionCount,
+        lastCompactedAt: row.lastCompactedAt,
       });
       this.sessions.set(row.sessionId, record);
       if (canRespawn) {
@@ -803,8 +866,10 @@ export class SessionManager {
     explicitSkill?: string,
   ): Promise<{ accepted: boolean; queued?: boolean; checkpointId?: string; selectedModel?: string }> {
     const record = this.getRecord(sessionId);
-    if (record.status === "stopped" || record.status === "error") {
-      throw conflictError(`Sesi tidak aktif (status=${record.status})`);
+    const needsRespawn =
+      record.status === "stopped" || record.status === "error" || !record.running;
+    if (needsRespawn && !(await this.cwdExists(record.cwd))) {
+      throw conflictError(`Folder proyek sesi tidak lagi tersedia: ${record.cwd}`);
     }
     if (allowedTools && allowedTools.length > 0) {
       record.turnAllowedTools = [...allowedTools];
@@ -828,7 +893,8 @@ export class SessionManager {
       );
     }
 
-    const busy = record.status === "running" || record.status === "waiting_approval";
+    const busy =
+      !needsRespawn && (record.status === "running" || record.status === "waiting_approval");
 
     // F04/F05: validasi lampiran & redaksi secret sebelum payload keluar ke model/SDK.
     const policy = await this.safetyPolicies.getPolicy(record.cwd);
@@ -974,12 +1040,19 @@ export class SessionManager {
       (await this.modelRouter.getEffectiveContextBudget(chosen.modelId ?? record.activeModel));
     const nextEstimated = record.estimatedContextTokens + estimateTokens(promptText);
     const usagePct = Math.round((nextEstimated / effectiveBudget) * 100);
+    let compacted = false;
     if (usagePct >= routingCfg.autoCompactThresholdPct && record.turnDigests.length >= 2) {
       await this.compactSession(sessionId);
+      compacted = true;
     }
 
     if (shouldSwapModel && chosen.modelId) {
       this.swapEngineModel(record, chosen.modelId);
+      record.running = true;
+      record.hasActiveTurn = false;
+      record.status = "idle";
+    } else if (needsRespawn && !compacted) {
+      this.respawnEngineForRecord(record);
     }
     // Pilihan model eksplisit user per pesan membekukan ulang budget sesi.
     if (modelOverride && chosen.modelId === modelOverride) {
@@ -1057,9 +1130,11 @@ export class SessionManager {
       },
     });
 
-    record.engine.pushUserText(promptText, cleanImages.length > 0 ? cleanImages : undefined);
+    record.hasActiveTurn = true;
     if (record.status === "idle") record.status = "running";
     record.lastActivityAt = this.now();
+    this.persistRecord(record, true);
+    record.engine.pushUserText(promptText, cleanImages.length > 0 ? cleanImages : undefined);
     return {
       accepted: true,
       ...(busy ? { queued: true } : {}),
@@ -1072,11 +1147,39 @@ export class SessionManager {
 
   async getSessionContextState(sessionId: string): Promise<SessionContextState> {
     const record = this.getRecord(sessionId);
+    let dirty = false;
     if (record.contextBudget === undefined) {
       // Sesi lama (sebelum budget dibekukan): bekukan dari model sesi saat ini.
       record.contextBudget = await this.modelRouter.getEffectiveContextBudget(
         record.activeModel ?? record.model,
       );
+      dirty = true;
+    }
+    if (
+      record.estimatedContextTokens === 0 &&
+      record.sdkSessionId !== undefined &&
+      !this.backfilledContextSessions.has(sessionId)
+    ) {
+      this.backfilledContextSessions.add(sessionId);
+      try {
+        const entries = await readSessionHistory({
+          projectsDir: this.config.projectsDir,
+          cwd: record.cwd,
+          sessionId: record.sessionId,
+          sdkSessionId: record.sdkSessionId,
+        });
+        if (entries.length > 0) {
+          const estimated = estimateTokens(JSON.stringify(entries));
+          if (estimated > 0) {
+            record.estimatedContextTokens = estimated;
+            dirty = true;
+          }
+        }
+      } catch {
+        // Transkrip belum/tidak ada di disk: biarkan 0.
+      }
+    }
+    if (dirty) {
       this.persistRecord(record, true);
     }
     const contextBudget = record.contextBudget;
@@ -1142,8 +1245,10 @@ export class SessionManager {
     record.startInput = nextInput;
     record.engine = this.spawnEngineForRecord(record, nextInput);
     record.engine.start();
+    record.hasActiveTurn = false;
     record.status = "idle";
     record.lastActivityAt = this.now();
+    this.persistRecord(record, true);
 
     if (executePrompt && executePrompt.trim() !== "") {
       await this.sendMessage(sessionId, executePrompt.trim());
@@ -1486,7 +1591,9 @@ export class SessionManager {
     record.startInput = baseInput;
     record.engine = this.spawnEngineForRecord(record, baseInput);
     record.engine.start();
+    record.hasActiveTurn = false;
     if (record.status !== "stopped") record.status = "idle";
+    this.persistRecord(record, true);
 
     return {
       ok: true,
@@ -1603,8 +1710,10 @@ export class SessionManager {
       };
       record.engine = this.spawnEngineForRecord(record, freshInput);
       record.engine.start();
+      record.hasActiveTurn = false;
       record.status = "idle";
       record.lastActivityAt = this.now();
+      this.persistRecord(record, true);
     }
 
     return {
@@ -1641,6 +1750,7 @@ export class SessionManager {
       // abaikan
     }
     this.lastPersistAt.delete(sessionId);
+    this.backfilledContextSessions.delete(sessionId);
     return { deleted: true };
   }
 
@@ -1886,6 +1996,8 @@ export class SessionManager {
     } catch {
       // abaikan
     }
+    record.hasActiveTurn = false;
+    record.running = false;
     record.status = "stopped";
     record.lastActivityAt = this.now();
     this.persistRecord(record, true);
@@ -1960,6 +2072,7 @@ export class SessionManager {
       // Shutdown server bukan stop oleh user: sesi tetap dapat dilanjutkan
       // setelah restart (engine di-respawn dengan resume). Hanya status
       // error yang dipertahankan apa adanya.
+      record.hasActiveTurn = false;
       record.status = wasError ? "error" : "idle";
       record.running = false;
       record.lastActivityAt = this.now();
@@ -2001,6 +2114,17 @@ export class SessionManager {
     }
     return () => {
       record.listeners.delete(handler);
+    };
+  }
+
+  /**
+   * Langganan event seluruh sesi (eksisting maupun sesi baru yang dibuat
+   * sesudahnya) lewat satu listener tunggal untuk endpoint `GET /v1/events`.
+   */
+  subscribeAll(handler: SessionEventHandler): () => void {
+    this.globalListeners.add(handler);
+    return () => {
+      this.globalListeners.delete(handler);
     };
   }
 
@@ -2049,6 +2173,13 @@ export class SessionManager {
         // abaikan listener mati
       }
     }
+    for (const listener of [...this.globalListeners]) {
+      try {
+        listener(envelope);
+      } catch {
+        // abaikan listener global mati
+      }
+    }
     return envelope;
   }
 
@@ -2085,7 +2216,9 @@ export class SessionManager {
       const notice = `Fallback otomatis: ${failedModel} gagal (${cls.isRateLimit ? "429/rate-limit" : "error"}) → beralih ke ${nextModel}.`;
       record.lastFallbackNotice = notice;
       this.swapEngineModel(record, nextModel);
+      record.hasActiveTurn = true;
       record.status = "running";
+      this.persistRecord(record, true);
       this.emit(record, {
         type: "system",
         subtype: "status",
@@ -2118,7 +2251,9 @@ export class SessionManager {
     };
     record.engine = this.spawnEngineForRecord(record, freshInput);
     record.engine.start();
+    record.hasActiveTurn = false;
     record.status = "idle";
+    this.persistRecord(record, true);
     this.emit(record, {
       type: "system",
       subtype: "permission_denied",
@@ -2150,13 +2285,29 @@ export class SessionManager {
 
     // F07: Cek result error yang bisa di-fallback SEBELUM melempar result error terminal.
     if (event.type === "result" && event.is_error) {
-      const errDetail = [event.api_error_status, event.result, event.terminal_reason]
+      const apiErrStatus =
+        event.api_error_status !== undefined && event.api_error_status !== null
+          ? String(event.api_error_status)
+          : undefined;
+      const errDetail = [apiErrStatus, event.result, event.terminal_reason]
         .filter((x): x is string => typeof x === "string" && x.trim() !== "")
         .join(" ");
       const switched = await this.tryAutomaticFallback(record, errDetail || "error");
       if (switched) {
         return;
       }
+    }
+
+    // Saat engine start/resume tanpa turn aktif, jangan teruskan status
+    // requesting/compacting/running ke UI (normalisasi ke idle agar spinner
+    // tidak menyala tanpa prompt user).
+    if (
+      !record.hasActiveTurn &&
+      event.type === "system" &&
+      event.subtype === "status" &&
+      (event.status === "requesting" || event.status === "compacting" || event.status === "running")
+    ) {
+      event = { ...event, status: "idle" };
     }
 
     this.emit(record, event);
@@ -2168,7 +2319,12 @@ export class SessionManager {
       event.session_id !== ""
     ) {
       record.sdkSessionId = event.session_id;
-      if (typeof event.model === "string" && event.model.trim() !== "" && !record.activeModel) {
+      if (
+        typeof event.model === "string" &&
+        event.model.trim() !== "" &&
+        event.model !== "<synthetic>" &&
+        !record.activeModel
+      ) {
         record.activeModel = event.model;
         record.model = event.model;
       }
@@ -2176,10 +2332,10 @@ export class SessionManager {
     }
 
     if (event.type === "assistant") {
-      if (typeof event.message.model === "string" && event.message.model.trim() !== "") {
-        record.activeModel = event.message.model;
-        record.model = event.message.model;
-      }
+      // JANGAN timpa record.model / record.activeModel dengan event.message.model:
+      // 9Router mengembalikan model upstream kanonik per-turn (mis. meta/muse-ember-1.1:free)
+      // dan Claude CLI memancarkan "<synthetic>" saat error — menimpa alias pilihan user
+      // (mis. top-models[1m]) membuat turn berikutnya atau sesi restore gagal 404 di 9Router.
       const lastDigest = record.turnDigests[record.turnDigests.length - 1];
       for (const block of event.message.content) {
         if (block.type === "text") {
@@ -2360,10 +2516,14 @@ export class SessionManager {
       // User Hooks: on_finish / on_error
       if (existsSync(record.cwd)) {
         if (event.is_error) {
+          const apiErrText =
+            event.api_error_status !== undefined && event.api_error_status !== null
+              ? String(event.api_error_status)
+              : undefined;
           await this.qualityManager
             .runHooks("on_error", {
               cwd: record.cwd,
-              errorMessage: event.result ?? event.api_error_status ?? "Turn error",
+              errorMessage: event.result ?? apiErrText ?? "Turn error",
             })
             .catch(() => undefined);
         } else {
@@ -2396,7 +2556,9 @@ export class SessionManager {
               .join("\n\n");
             if (record.verifyRetryCount < verifyCfg.maxRetries) {
               record.verifyRetryCount += 1;
+              record.hasActiveTurn = true;
               record.status = "running";
+              this.persistRecord(record, true);
               record.engine.pushUserText(
                 `Auto-Verify gagal (percobaan ${record.verifyRetryCount}/${verifyCfg.maxRetries}). Perbaiki error berikut dan jangan laporkan selesai sebelum semua check lulus:\n\n${failedSummary}`,
               );
@@ -2460,19 +2622,32 @@ export class SessionManager {
           .catch(() => undefined);
       }
 
+      record.hasActiveTurn = false;
+      if (record.pending.size === 0 && record.status !== "stopped") {
+        record.status = "idle";
+      }
+      delete record.turnAllowedTools;
+      this.persistRecord(record, true);
+    } else if (event.type === "unknown" && event.type_raw === "result") {
+      // Penjaga defensif: subtype result error tak dikenal tetap menutup turn
+      // agar sesi tidak pernah nyangkut di status "running" / Thinking selamanya.
+      record.hasActiveTurn = false;
       if (record.pending.size === 0 && record.status !== "stopped") {
         record.status = "idle";
       }
       delete record.turnAllowedTools;
       this.persistRecord(record, true);
     } else if (
+      record.hasActiveTurn &&
       record.status === "idle" &&
       (event.type === "assistant" || event.type === "user" || event.type === "system")
     ) {
-      // stream_event parsial tidak pernah menyalakan "running": event seperti
-      // itu bisa tiba setelah result, dan turn baru selalu menandai running
-      // sendiri (sendMessage / fallback / auto-verify).
+      // Hanya turn aktif (ada prompt user / retry yang sedang diproses) yang
+      // sah menyalakan "running"; event system (init / status requesting /
+      // compacting) saat engine start/resume tanpa prompt tidak boleh membalik
+      // idle -> running.
       record.status = "running";
+      this.persistRecord(record, true);
     }
   }
 
@@ -2489,6 +2664,8 @@ export class SessionManager {
     const switched = await this.tryAutomaticFallback(record, rawMsg);
     if (switched) return;
 
+    record.hasActiveTurn = false;
+    record.running = false;
     record.status = "error";
     record.lastActivityAt = this.now();
     this.persistRecord(record, true);
@@ -2521,6 +2698,7 @@ export class SessionManager {
     if (record.status === "stopped" || record.status === "error" || record.fallbackInProgress) {
       return;
     }
+    record.hasActiveTurn = false;
     if (record.pending.size === 0 && record.status === "running") {
       record.status = "idle";
     }

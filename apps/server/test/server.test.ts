@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { sessionEventEnvelopeSchema, type SessionEventEnvelope } from "@claude-gui/shared";
 import { createApp } from "../src/app.js";
 import { loadConfig, type ServerConfig } from "../src/config.js";
 import { SessionManager } from "../src/session-manager.js";
@@ -310,5 +311,221 @@ describe("alur sesi dengan fake engine", () => {
       expect(requested.event.payload.toolName).toBe("Write");
       expect(requested.event.payload.suggestions[0]?.type).toBe("setMode");
     }
+  });
+});
+
+describe("GET /v1/events (multiplexed SSE)", () => {
+  it("menolak 401 tanpa token dan 403 untuk Origin di luar allowlist", async () => {
+    const { app } = makeApp();
+    const unauth = await app.request("/v1/events");
+    expect(unauth.status).toBe(401);
+
+    const badOrigin = await app.request("/v1/events", {
+      headers: headers({ origin: "https://jahat.example" }),
+    });
+    expect(badOrigin.status).toBe(403);
+  });
+
+  it("mengalirkan event sesi eksisting dan sesi baru lewat satu koneksi SSE lalu unsubscribe bersih saat cancel", async () => {
+    const { app, sessions } = makeApp({ autoDecision: "allow" });
+
+    // Sesi A dibuat SEBELUM stream global dibuka.
+    const createdA = await app.request("/v1/sessions", {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ cwd: "/fixture/project" }),
+    });
+    expect(createdA.status).toBe(201);
+    const { sessionId: sessionA } = (await createdA.json()) as { sessionId: string };
+
+    const res = await app.request("/v1/events", { headers: headers() });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.body).not.toBeNull();
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Chunk awal harus membawa komentar `: connected`
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+    const firstText = decoder.decode(firstChunk.value);
+    expect(firstText).toContain(": connected");
+
+    // Kirim pesan ke sesi A (eksisting) dan buat sesi B (baru setelah stream dibuka).
+    const sentA = await app.request(`/v1/sessions/${sessionA}/messages`, {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "halo A" }),
+    });
+    expect(sentA.status).toBe(200);
+
+    const createdB = await app.request("/v1/sessions", {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ cwd: "/fixture/project" }),
+    });
+    expect(createdB.status).toBe(201);
+    const { sessionId: sessionB } = (await createdB.json()) as { sessionId: string };
+
+    const sentB = await app.request(`/v1/sessions/${sessionB}/messages`, {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "halo B" }),
+    });
+    expect(sentB.status).toBe(200);
+
+    await tick();
+    await tick();
+
+    // Kumpulkan frame SSE hingga kedua sessionId terlihat.
+    let buffer = firstText;
+    const received: SessionEventEnvelope[] = [];
+    const parseBuffer = () => {
+      let idx = buffer.indexOf("\n\n");
+      while (idx >= 0) {
+        const frame = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("data:")) {
+            const parsed = sessionEventEnvelopeSchema.parse(JSON.parse(line.slice(5).trim()));
+            received.push(parsed);
+          }
+        }
+        idx = buffer.indexOf("\n\n");
+      }
+    };
+    parseBuffer();
+
+    const deadline = Date.now() + 2000;
+    while (
+      Date.now() < deadline &&
+      !(
+        received.some((e) => e.sessionId === sessionA && e.event.type === "result") &&
+        received.some((e) => e.sessionId === sessionB && e.event.type === "result")
+      )
+    ) {
+      const next = await reader.read();
+      if (next.done) break;
+      buffer += decoder.decode(next.value, { stream: true });
+      parseBuffer();
+    }
+
+    expect(received.some((e) => e.sessionId === sessionA)).toBe(true);
+    expect(received.some((e) => e.sessionId === sessionB)).toBe(true);
+    expect(received.some((e) => e.sessionId === sessionA && e.event.type === "result")).toBe(true);
+    expect(received.some((e) => e.sessionId === sessionB && e.event.type === "result")).toBe(true);
+
+    // Tutup stream: unsubscribe harus bersih dan tidak error pada aktivitas berikutnya.
+    await reader.cancel();
+
+    // Verifikasi langsung subscribeAll berhenti menerima setelah unsubscribe.
+    const directReceived: SessionEventEnvelope[] = [];
+    const unsub = sessions.subscribeAll((env) => directReceived.push(env));
+    const createdC = await app.request("/v1/sessions", {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ cwd: "/fixture/project" }),
+    });
+    const { sessionId: sessionC } = (await createdC.json()) as { sessionId: string };
+    expect(directReceived.some((e) => e.sessionId === sessionC)).toBe(true);
+
+    const countBeforeUnsub = directReceived.length;
+    unsub();
+    await app.request(`/v1/sessions/${sessionC}/messages`, {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "setelah unsub" }),
+    });
+    await tick();
+    expect(directReceived.length).toBe(countBeforeUnsub);
+  });
+});
+
+describe("auto-resume sesi stopped dan error pada sendMessage", () => {
+  it("mengirim pesan ke sesi berstatus stopped otomatis me-respawn dengan resumeSessionId tanpa 409 dan tanpa mengulang prompt lama", async () => {
+    const { app, sessions, fake } = makeApp();
+    const created = await app.request("/v1/sessions", {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ cwd: "/fixture/project", permissionMode: "bypassPermissions" }),
+    });
+    const { sessionId } = (await created.json()) as { sessionId: string };
+
+    // Turn 1 selesai, memperoleh sdkSessionId = FAKE_SESSION_ID.
+    const firstMsg = await app.request(`/v1/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "pertanyaan pertama" }),
+    });
+    expect(firstMsg.status).toBe(200);
+    await tick();
+    await tick();
+
+    // Stop sesi -> status menjadi stopped.
+    const stopRes = await app.request(`/v1/sessions/${sessionId}/stop`, {
+      method: "POST",
+      headers: headers(),
+    });
+    expect(stopRes.status).toBe(200);
+    expect(sessions.listSessions().find((s) => s.sessionId === sessionId)?.status).toBe("stopped");
+    expect(fake.instances.length).toBe(1);
+
+    // Kirim pesan baru ke sesi yang stopped -> WAJIB 200 (bukan 409), respawn dengan resumeSessionId,
+    // hanya push pesan baru (tidak generate ulang "pertanyaan pertama"), dan mengabaikan event telat dari engine lama.
+    const secondMsg = await app.request(`/v1/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "pertanyaan kedua setelah stop" }),
+    });
+    expect(secondMsg.status).toBe(200);
+    expect(fake.instances.length).toBe(2);
+    expect(fake.instances[1]?.input.resumeSessionId).toBe(FAKE_SESSION_ID);
+    expect(fake.instances[1]?.pushed).toEqual(["pertanyaan kedua setelah stop"]);
+
+    // Event error/done telat dari engine lama tidak boleh merusak status engine baru!
+    fake.instances[0]?.triggerError("late old engine error");
+    fake.instances[0]?.triggerDone();
+
+    await vi.waitFor(
+      () => {
+        expect(sessions.listSessions().find((s) => s.sessionId === sessionId)?.status).toBe("idle");
+      },
+      { timeout: 2000 },
+    );
+  });
+
+  it("mengirim pesan ke sesi berstatus error juga otomatis me-respawn dan kembali aktif", async () => {
+    const { app, sessions, fake } = makeApp();
+    const created = await app.request("/v1/sessions", {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ cwd: "/fixture/project", permissionMode: "bypassPermissions" }),
+    });
+    const { sessionId } = (await created.json()) as { sessionId: string };
+
+    // Paksa engine error sehingga status sesi menjadi "error"
+    fake.instances[0]?.triggerError("fatal crash");
+    await vi.waitFor(
+      () => {
+        expect(sessions.listSessions().find((s) => s.sessionId === sessionId)?.status).toBe("error");
+      },
+      { timeout: 2000 },
+    );
+
+    const retryMsg = await app.request(`/v1/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: headers({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "lanjut setelah error" }),
+    });
+    expect(retryMsg.status).toBe(200);
+    expect(fake.instances.length).toBe(2);
+    expect(fake.instances[1]?.pushed).toEqual(["lanjut setelah error"]);
+    await vi.waitFor(
+      () => {
+        expect(sessions.listSessions().find((s) => s.sessionId === sessionId)?.status).toBe("idle");
+      },
+      { timeout: 2000 },
+    );
   });
 });

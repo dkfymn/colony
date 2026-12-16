@@ -361,6 +361,12 @@ export interface BackendClient {
     handler: SessionEventHandler,
     options?: SubscribeEventsOptions,
   ): Unsubscribe;
+  /**
+   * Langganan event multiplexed untuk seluruh sesi (eksisting maupun baru)
+   * lewat satu koneksi SSE tunggal (`GET /v1/events`). Menghindari kejenuhan
+   * batas 6 koneksi HTTP/1.1 per origin di browser saat banyak sesi tersimpan.
+   */
+  subscribeAllEvents?(handler: SessionEventHandler): Unsubscribe;
   /** Status koneksi 9Router (online/latency/alias). Token tidak pernah ikut. */
   getRouterStatus(): Promise<RouterStatus>;
   /** Greeting dinamis langsung dari 9Router tiap buka app (tanpa fallback teks acak). */
@@ -403,12 +409,12 @@ export interface BackendClient {
   listCheckpoints?(sessionId: string): Promise<ListCheckpointsResult>;
   restoreCheckpoint?(sessionId: string, checkpointId: string): Promise<RestoreCheckpointResult>;
   rewindSession?(input: RewindSessionInput): Promise<RewindSessionResult>;
-  /** P0 (F03–F05): Kebijakan keamanan & aturan izin persisten per proyek. */
-  getProjectSafetyPolicy?(cwd: string): Promise<ProjectSafetyPolicy>;
+  /** P0 (F03–F05): Kebijakan keamanan & aturan izin persisten (GLOBAL; cwd opsional sebagai label). */
+  getProjectSafetyPolicy?(cwd?: string): Promise<ProjectSafetyPolicy>;
   addProjectSafetyRule?(input: SaveProjectRuleInput): Promise<ProjectSafetyPolicy>;
-  deleteProjectSafetyRule?(cwd: string, ruleId: string): Promise<ProjectSafetyPolicy>;
+  deleteProjectSafetyRule?(cwd: string | undefined, ruleId: string): Promise<ProjectSafetyPolicy>;
   updateProjectSafetyFlags?(input: {
-    cwd: string;
+    cwd?: string;
     allowSecretFiles?: boolean;
     allowOutsideWorkspace?: boolean;
   }): Promise<ProjectSafetyPolicy>;
@@ -428,9 +434,9 @@ export interface BackendClient {
     permissionMode: SessionPermissionMode,
     executePrompt?: string,
   ): Promise<{ ok: boolean; permissionMode: SessionPermissionMode }>;
-  getVerifyConfig?(cwd: string): Promise<ProjectVerifyConfig>;
+  getVerifyConfig?(cwd?: string): Promise<ProjectVerifyConfig>;
   updateVerifyConfig?(input: {
-    cwd: string;
+    cwd?: string;
     enabled?: boolean;
     commands?: string[];
     maxRetries?: number;

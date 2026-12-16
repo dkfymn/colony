@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   isAllowedNavigation,
@@ -127,5 +128,27 @@ describe("kontrak preload sandboxed (bentuk FE final)", () => {
     expect(mainSource).not.toContain("serverUrl:");
     // Fallback spawn: token lama disaring dari env dasar child.
     expect(mainSource).toContain('delete baseEnv["CLAUDE_GUI_TOKEN"]');
+  });
+});
+
+describe("auto bump versi AppImage saat dist", () => {
+  it("bump-patch-version menaikkan 0.1.0 -> 0.1.1 -> 0.1.2 tanpa merusak JSON", async () => {
+    const scriptUrl = pathToFileURL(join(desktopRoot, "scripts", "bump-patch-version.mjs")).href;
+    const mod = (await import(scriptUrl)) as {
+      bumpPackageJsonPatch: (p: string) => { previous: string; next: string };
+    };
+    const dir = mkdtempSync(join(tmpdir(), "colony-ver-"));
+    const pkgFile = join(dir, "package.json");
+    try {
+      writeFileSync(pkgFile, '{\n  "name": "@claude-gui/desktop",\n  "version": "0.1.0"\n}\n', "utf8");
+      const first = mod.bumpPackageJsonPatch(pkgFile);
+      expect(first).toEqual({ previous: "0.1.0", next: "0.1.1" });
+      const second = mod.bumpPackageJsonPatch(pkgFile);
+      expect(second).toEqual({ previous: "0.1.1", next: "0.1.2" });
+      const parsed = JSON.parse(readFileSync(pkgFile, "utf8")) as { version: string };
+      expect(parsed.version).toBe("0.1.2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,8 +1,9 @@
 import { serve } from "@hono/node-server";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { isTokenFromEnv, loadConfig, persistToken, type LoadConfigOverrides, type ServerConfig } from "./config.js";
+import { createRouterClient } from "./router-client.js";
 import { SessionManager } from "./session-manager.js";
 import { TerminalManager } from "./terminal-manager.js";
 
@@ -16,7 +17,14 @@ import { TerminalManager } from "./terminal-manager.js";
  * bila file ini modul utama proses.
  */
 
-export interface StartServerOptions extends LoadConfigOverrides {}
+export interface StartServerOptions extends LoadConfigOverrides {
+  /** Direktori cache persisten router (default: dirname(config.tokenFile) di luar test). */
+  cacheDir?: string;
+  /** Override opsional nama model cepat khusus untuk welcome greeting. */
+  greetingModel?: string;
+  /** Lewati warmup background router saat boot (default true di env test). */
+  skipRouterWarmup?: boolean;
+}
 
 export interface StartedServer {
   /** Port aktual (dari server.address() bila port 0 diminta). */
@@ -37,9 +45,19 @@ export async function startServer(options?: StartServerOptions): Promise<Started
     await persistToken(config);
   }
 
+  const isTestEnv = process.env["VITEST"] !== undefined || process.env["NODE_ENV"] === "test";
+  const cacheDir = options?.cacheDir ?? (isTestEnv ? undefined : dirname(config.tokenFile));
+  const greetingModel =
+    options?.greetingModel ?? process.env["CLAUDE_GUI_GREETING_MODEL"]?.trim() ?? undefined;
+  const router = createRouterClient({
+    settingsFile: config.settingsFile,
+    ...(cacheDir !== undefined ? { cacheDir } : {}),
+    ...(greetingModel !== undefined && greetingModel !== "" ? { greetingModel } : {}),
+  });
+
   const sessions = new SessionManager({ config });
   const terminals = new TerminalManager(config);
-  const app = createApp({ config, sessions, terminals });
+  const app = createApp({ config, sessions, terminals, router });
 
   const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port });
 
@@ -64,6 +82,12 @@ export async function startServer(options?: StartServerOptions): Promise<Started
     if (!config.allowedOrigins.includes(origin)) {
       config.allowedOrigins.push(origin);
     }
+  }
+
+  // Pemanasan non-blocking di background: hidrasi cache model & siapkan
+  // buffer greeting selagi BrowserWindow masih memuat bundle UI.
+  if (options?.skipRouterWarmup !== true && !isTestEnv) {
+    router.warmup?.();
   }
 
   let closed = false;

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { CheckpointManager } from "../src/checkpoint-manager.js";
 import { loadConfig } from "../src/config.js";
@@ -181,7 +181,21 @@ describe("P2 Quality of Results (Plan Mode, Auto-Verify, Context Files, Memory, 
       headers: headers(),
       body: JSON.stringify({ text: "Ubah index.ts" }),
     });
-    await new Promise((r) => setTimeout(r, 400));
+    await vi.waitFor(
+      () => {
+        expect(
+          sessions
+            .eventLog(sessionId)
+            .some(
+              (e) =>
+                e.event.type === "system" &&
+                e.event.subtype === "permission_denied" &&
+                e.event.tool_name === "auto-verify",
+            ),
+        ).toBe(true);
+      },
+      { timeout: 3000 },
+    );
 
     // Harus sudah memicu 1 retry otomatis membawa pesan error verifikasi!
     expect(pushedPrompts.length).toBe(2);
@@ -192,11 +206,6 @@ describe("P2 Quality of Results (Plan Mode, Auto-Verify, Context Files, Memory, 
       await app.request(`/v1/sessions/${sessionId}/context`, { headers: headers() })
     ).json()) as { lastVerification: { passed: boolean } | null };
     expect(ctx.lastVerification?.passed).toBe(false);
-    expect(
-      sessions
-        .eventLog(sessionId)
-        .some((e) => e.event.type === "system" && e.event.subtype === "permission_denied" && e.event.tool_name === "auto-verify"),
-    ).toBe(true);
   });
 
   it("Project Context File (CLAUDE.md / AGENTS.md): auto-loads parent + root rules into next session and generates starter draft", async () => {
@@ -423,5 +432,71 @@ describe("P2 Quality of Results (Plan Mode, Auto-Verify, Context Files, Memory, 
     // Ringkasan dibatasi (<= 1200 char) & output mentah subagent tidak masuk event log sesi utama!
     expect(body.results[0]!.summary.length).toBeLessThanOrEqual(1200);
     expect(sessions.eventLog(sessionId).length).toBe(mainLogBefore);
+  });
+
+  it("Global Verify & Hooks Settings: perubahan auto-verify dan hook berlaku global ke semua proyek dan bisa tanpa cwd", async () => {
+    const root = await makeTempDir("p2-global-");
+    const projectA = join(root, "proj-a");
+    const projectB = join(root, "proj-b");
+    await mkdir(projectA, { recursive: true });
+    await mkdir(projectB, { recursive: true });
+
+    const { app, qualityManager } = makeEnv(root, () => ({
+      start() {},
+      pushUserText() {},
+      stop() {},
+    }));
+
+    // Ubah Auto-Verify TANPA cwd (global) -> harus langsung berlaku di projectA dan projectB
+    const patchVerify = await app.request("/v1/workspace/verify/config", {
+      method: "PATCH",
+      headers: headers(),
+      body: JSON.stringify({
+        enabled: true,
+        commands: ["echo GLOBAL_VERIFY_OK"],
+        maxRetries: 4,
+      }),
+    });
+    expect(patchVerify.status).toBe(200);
+
+    const cfgBRes = await app.request(
+      `/v1/workspace/verify/config?cwd=${encodeURIComponent(projectB)}`,
+      { headers: headers() },
+    );
+    expect(cfgBRes.status).toBe(200);
+    const cfgB = (await cfgBRes.json()) as {
+      enabled: boolean;
+      commands: string[];
+      maxRetries: number;
+    };
+    expect(cfgB.enabled).toBe(true);
+    expect(cfgB.commands).toEqual(["echo GLOBAL_VERIFY_OK"]);
+    expect(cfgB.maxRetries).toBe(4);
+
+    // GET tanpa cwd juga harus berhasil (200)
+    const cfgGlobalRes = await app.request("/v1/workspace/verify/config", { headers: headers() });
+    expect(cfgGlobalRes.status).toBe(200);
+
+    // Simpan hook walau caller mengirim cwd=projectA -> tetap disimpan global dan berjalan di projectB!
+    const hookRes = await app.request("/v1/hooks", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        name: "Global Echo Hook",
+        event: "on_finish",
+        command: "echo HOOK_RAN_GLOBALLY",
+        enabled: true,
+        cwd: projectA,
+      }),
+    });
+    expect(hookRes.status).toBe(200);
+
+    const listB = (await (
+      await app.request(`/v1/hooks?cwd=${encodeURIComponent(projectB)}`, { headers: headers() })
+    ).json()) as { hooks: Array<{ name: string; cwd?: string }> };
+    expect(listB.hooks.some((h) => h.name === "Global Echo Hook" && h.cwd === undefined)).toBe(true);
+
+    const runInB = await qualityManager.runHooks("on_finish", { cwd: projectB });
+    expect(runInB.injectedText).toContain("HOOK_RAN_GLOBALLY");
   });
 });

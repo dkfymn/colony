@@ -213,7 +213,7 @@ export const resultEventSchema = z.looseObject(
     modelUsage: z.record(z.string(), modelUsageSchema).optional(),
     permission_denials: z.array(permissionDenialSchema).optional(),
     terminal_reason: z.string().optional(),
-    api_error_status: z.string().nullable().optional(),
+    api_error_status: z.union([z.string(), z.number()]).nullable().optional(),
     subagent_stats: subagentStatsSchema.optional(),
   },
 );

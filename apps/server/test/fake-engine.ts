@@ -1,3 +1,4 @@
+import type { StartSessionInput } from "@claude-gui/shared";
 import type {
   EnginePermissionContext,
   PermissionResponder,
@@ -16,11 +17,14 @@ import type { EngineFactory } from "../src/session-manager.js";
 
 export interface FakeEngineInstance {
   engine: SdkEngine;
+  input: StartSessionInput;
   pushed: string[];
   stopped: boolean;
   permissionCtx: EnginePermissionContext | null;
   respond: PermissionResponder | null;
   controller: AbortController;
+  triggerError: (error: unknown) => void;
+  triggerDone: () => void;
 }
 
 export interface FakeHarness {
@@ -33,15 +37,18 @@ export const FAKE_SESSION_ID = "11111111-2222-4333-8444-555555555555";
 export function createFakeHarness(options?: { autoDecision?: "allow" | "deny" }): FakeHarness {
   const instances: FakeEngineInstance[] = [];
 
-  const factory: EngineFactory = (_input, hooks) => {
+  const factory: EngineFactory = (input, hooks) => {
     const controller = new AbortController();
     const instance: FakeEngineInstance = {
+      input,
       pushed: [],
       stopped: false,
       permissionCtx: null,
       respond: null,
       controller,
       engine: undefined as unknown as SdkEngine,
+      triggerError: (err) => hooks.onError(err),
+      triggerDone: () => hooks.onDone(),
     };
 
     const engine: SdkEngine = {

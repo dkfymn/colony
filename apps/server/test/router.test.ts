@@ -449,3 +449,327 @@ describe("endpoint router lewat app + auth boundary", () => {
     expect(res.greeting).toBe("Streamed headline here");
   });
 });
+
+describe("optimasi startup: /api/health, SWR cache + dedupe, dan greeting buffer", () => {
+  it("status memanggil /api/health dulu (bukan /v1/models), dan fallback /v1/models hanya bila 404", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const fastUrls: string[] = [];
+    const clientFast = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        fastUrls.push(url);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const stFast = await clientFast.getRouterStatus();
+    expect(stFast.online).toBe(true);
+    expect(fastUrls).toEqual(["http://127.0.0.1:20128/api/health"]);
+
+    const fallbackUrls: string[] = [];
+    const clientFallback = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        fallbackUrls.push(url);
+        if (url.endsWith("/api/health")) {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response(JSON.stringify({ data: [{ id: "m1" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const stFallback = await clientFallback.getRouterStatus();
+    expect(stFallback.online).toBe(true);
+    expect(fallbackUrls).toEqual([
+      "http://127.0.0.1:20128/api/health",
+      "http://127.0.0.1:20128/v1/models",
+    ]);
+  });
+
+  it("listModels men-dedupe request paralel (2 panggilan serentak = 1 fetch upstream)", async () => {
+    const fixture = await writeSettings(baseSettings());
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const client = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async () => {
+        calls += 1;
+        await gate;
+        return new Response(JSON.stringify({ data: [{ id: "m-dedupe", owned_by: "9router" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const p1 = client.listModels();
+    const p2 = client.listModels();
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(calls).toBe(1);
+    expect(r1.models).toEqual([{ id: "m-dedupe", ownedBy: "9router" }]);
+    expect(r2.models).toEqual(r1.models);
+  });
+
+  it("listModels dengan cacheDir: persisten ke disk tanpa token, hidrasi instan, dan SWR saat stale", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const cacheDir = await mkdtemp(join(tmpdir(), "claude-gui-router-cache-"));
+    let nowMs = 1_000_000;
+    let calls = 0;
+
+    const firstClient = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      now: () => nowMs,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({ data: [{ id: "model-v1", owned_by: "9router" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const first = await firstClient.listModels();
+    expect(calls).toBe(1);
+    expect(first.models[0]?.id).toBe("model-v1");
+
+    // Tunggu write disk background selesai
+    await new Promise((r) => setTimeout(r, 30));
+    const diskText = await readFile(join(cacheDir, "models-cache.json"), "utf8");
+    expect(diskText).not.toContain(FAKE_TOKEN);
+    expect(diskText).toContain("model-v1");
+
+    // Client baru (simulasi buka ulang app dalam < 5 menit): 0 fetch jaringan!
+    let secondCalls = 0;
+    const secondClient = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      now: () => nowMs + 60_000,
+      fetchImpl: async () => {
+        secondCalls += 1;
+        return new Response(
+          JSON.stringify({ data: [{ id: "model-v2", owned_by: "9router" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const hydrated = await secondClient.listModels();
+    expect(secondCalls).toBe(0);
+    expect(hydrated.models[0]?.id).toBe("model-v1");
+
+    // Stale (> 5 menit): kembalikan cache v1 instan, lalu segarkan ke v2 di background (SWR).
+    let swrCalls = 0;
+    const thirdClient = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      now: () => nowMs + 400_000,
+      fetchImpl: async () => {
+        swrCalls += 1;
+        return new Response(
+          JSON.stringify({ data: [{ id: "model-v2", owned_by: "9router" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const staleImmediate = await thirdClient.listModels();
+    expect(staleImmediate.models[0]?.id).toBe("model-v1");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(swrCalls).toBe(1);
+    const afterBg = await thirdClient.listModels();
+    expect(afterBg.models[0]?.id).toBe("model-v2");
+  });
+
+  it("greeting buffer health-gated: instan saat online, sekali pakai, refill di background, dan gagal eksplisit saat 9Router offline", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const cacheDir = await mkdtemp(join(tmpdir(), "claude-gui-greeting-cache-"));
+    let nowMs = 2_000_000;
+    let seq = 0;
+
+    // Boot 1 (cold): ambil greeting live #1, otomatis refill #2 ke buffer disk.
+    const boot1 = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      greetingModel: "openrouter-fast-model",
+      now: () => nowMs,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/api/health")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        seq += 1;
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: `Fresh workshop line ${String(seq)}` }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const g1 = await boot1.generateGreeting({ locale: "en" });
+    expect(g1.ok).toBe(true);
+    expect(g1.greeting).toBe("Fresh workshop line 1");
+    expect(g1.model).toBe("openrouter-fast-model");
+
+    // Tunggu background refill (#2) menulis ke disk
+    await new Promise((r) => setTimeout(r, 50));
+    const bufDisk = await readFile(join(cacheDir, "greeting-buffer.json"), "utf8");
+    expect(bufDisk).not.toContain(FAKE_TOKEN);
+    expect(bufDisk).toContain("Fresh workshop line 2");
+
+    // Boot 2 saat 9Router OFFLINE: JANGAN sajikan buffer; langsung lapor offline!
+    const bootOffline = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      now: () => nowMs + 5_000,
+      fetchImpl: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    const gOffline = await bootOffline.generateGreeting({ locale: "en" });
+    expect(gOffline.ok).toBe(false);
+    expect(gOffline.greeting).toBeUndefined();
+    expect(gOffline.error).toBeTruthy();
+
+    // Boot 3 saat 9Router ONLINE: cek /api/health saja (instan!), sajikan #2, refill #3 di background.
+    const boot3Urls: string[] = [];
+    let releaseRefill!: () => void;
+    const refillGate = new Promise<void>((r) => {
+      releaseRefill = r;
+    });
+    const boot3 = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      greetingModel: "openrouter-fast-model",
+      now: () => nowMs + 10_000,
+      fetchImpl: async (url) => {
+        boot3Urls.push(url);
+        if (url.endsWith("/api/health")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        await refillGate;
+        seq += 1;
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: `Fresh workshop line ${String(seq)}` }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    // Kembali instan SEBELUM /v1/messages refill selesai!
+    const g2 = await boot3.generateGreeting({ locale: "en" });
+    expect(g2.ok).toBe(true);
+    expect(g2.greeting).toBe("Fresh workshop line 2");
+    expect(boot3Urls[0]).toBe("http://127.0.0.1:20128/api/health");
+
+    releaseRefill();
+    await new Promise((r) => setTimeout(r, 50));
+    const bufAfter = await readFile(join(cacheDir, "greeting-buffer.json"), "utf8");
+    expect(bufAfter).toContain("Fresh workshop line 3");
+  });
+
+  it("greeting locale 'id' memakai slot 'en' yang tersedia di buffer saat 9Router sehat lalu refill 'id' di background", async () => {
+    const fixture = await writeSettings(baseSettings());
+    const cacheDir = await mkdtemp(join(tmpdir(), "claude-gui-greeting-locale-"));
+    const nowMs = 3_000_000;
+    await writeFile(
+      join(cacheDir, "greeting-buffer.json"),
+      JSON.stringify({
+        baseUrl: "http://127.0.0.1:20128/v1",
+        slots: {
+          en: {
+            greeting: "Ready to shape something sharp?",
+            model: "haiku-lama",
+            generatedAtMs: nowMs - 10_000,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const urls: string[] = [];
+    let releaseRefill!: () => void;
+    const refillGate = new Promise<void>((r) => {
+      releaseRefill = r;
+    });
+    const client = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      cacheDir,
+      now: () => nowMs,
+      fetchImpl: async (url) => {
+        urls.push(url);
+        if (url.endsWith("/api/health")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        await refillGate;
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Siap merapikan kode malam ini?" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    // Kembali instan dari slot "en" sebelum refill "id" selesai!
+    const res = await client.generateGreeting({ locale: "id" });
+    expect(res.ok).toBe(true);
+    expect(res.greeting).toBe("Ready to shape something sharp?");
+    expect(urls[0]).toBe("http://127.0.0.1:20128/api/health");
+
+    // Tunggu background refill mengisi slot "id"
+    releaseRefill();
+    await new Promise((r) => setTimeout(r, 50));
+    const bufAfter = JSON.parse(await readFile(join(cacheDir, "greeting-buffer.json"), "utf8")) as {
+      slots: { en?: unknown; id?: { greeting: string } };
+    };
+    expect(bufAfter.slots.en).toBeUndefined();
+    expect(bufAfter.slots.id?.greeting).toBe("Siap merapikan kode malam ini?");
+  });
+
+  it("greeting saat live fetch gagal (429 / 500 / timeout) tetapi 9Router sehat -> mengembalikan fallback statis ok:true berisi teks", async () => {
+    const fixture = await writeSettings(baseSettings());
+
+    // Kasus 1: upstream 429 pada /messages dan /chat/completions
+    const client429 = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/api/health")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: "rate_limited" }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const resId = await client429.generateGreeting({ locale: "id" });
+    expect(resId.ok).toBe(true);
+    expect(typeof resId.greeting).toBe("string");
+    expect((resId.greeting ?? "").trim().length).toBeGreaterThan(3);
+
+    // Kasus 2: live fetch throw/timeout tetapi /api/health 200 OK
+    const clientTimeout = createRouterClient({
+      settingsFile: fixture.settingsFile,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/api/health")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        throw new Error("timeout");
+      },
+    });
+    const resEn = await clientTimeout.generateGreeting({ locale: "en" });
+    expect(resEn.ok).toBe(true);
+    expect(typeof resEn.greeting).toBe("string");
+    expect((resEn.greeting ?? "").trim().length).toBeGreaterThan(3);
+  });
+});

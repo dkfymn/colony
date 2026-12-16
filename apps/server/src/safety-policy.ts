@@ -322,11 +322,38 @@ export function evaluateToolSafety(
 }
 
 /* ------------------------------------------------------------------ */
-/* Persisted Project Safety Policy Store (F03)                         */
+/* Persisted Global Safety Policy Store (F03)                          */
 /* ------------------------------------------------------------------ */
 
+interface StoredGlobalPolicy {
+  rules: ProjectPermissionRule[];
+  allowSecretFiles: boolean;
+  allowOutsideWorkspace: boolean;
+}
+
 interface StoredPoliciesFile {
-  projects: Record<string, ProjectSafetyPolicy>;
+  global: StoredGlobalPolicy;
+}
+
+interface LegacyPoliciesFile {
+  global?: Partial<StoredGlobalPolicy>;
+  projects?: Record<string, Partial<ProjectSafetyPolicy>>;
+}
+
+function emptyGlobalPolicy(): StoredGlobalPolicy {
+  return {
+    rules: [],
+    allowSecretFiles: false,
+    allowOutsideWorkspace: false,
+  };
+}
+
+function normalizeGlobalPolicy(raw: Partial<StoredGlobalPolicy> | undefined): StoredGlobalPolicy {
+  return {
+    rules: Array.isArray(raw?.rules) ? [...raw.rules] : [],
+    allowSecretFiles: Boolean(raw?.allowSecretFiles),
+    allowOutsideWorkspace: Boolean(raw?.allowOutsideWorkspace),
+  };
 }
 
 export class SafetyPolicyStore {
@@ -341,15 +368,33 @@ export class SafetyPolicyStore {
     if (this.cache) return this.cache;
     try {
       const raw = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<StoredPoliciesFile>;
+      const parsed = JSON.parse(raw) as LegacyPoliciesFile;
+      if (parsed.global && typeof parsed.global === "object") {
+        this.cache = { global: normalizeGlobalPolicy(parsed.global) };
+        return this.cache;
+      }
+      // Migrasi otomatis dari format lama per-proyek ke satu kebijakan global.
       if (parsed.projects && typeof parsed.projects === "object") {
-        this.cache = { projects: parsed.projects };
+        const merged = emptyGlobalPolicy();
+        const ruleMap = new Map<string, ProjectPermissionRule>();
+        for (const entry of Object.values(parsed.projects)) {
+          if (!entry || typeof entry !== "object") continue;
+          if (entry.allowSecretFiles) merged.allowSecretFiles = true;
+          if (entry.allowOutsideWorkspace) merged.allowOutsideWorkspace = true;
+          if (Array.isArray(entry.rules)) {
+            for (const rule of entry.rules) {
+              ruleMap.set(`${rule.actionClass}::${rule.pattern}`, rule);
+            }
+          }
+        }
+        merged.rules = [...ruleMap.values()];
+        this.cache = { global: merged };
         return this.cache;
       }
     } catch {
       // file belum ada
     }
-    this.cache = { projects: {} };
+    this.cache = { global: emptyGlobalPolicy() };
     return this.cache;
   }
 
@@ -359,38 +404,31 @@ export class SafetyPolicyStore {
     await writeFile(this.filePath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
   }
 
-  async getPolicy(cwd: string): Promise<ProjectSafetyPolicy> {
-    const key = resolve(cwd);
-    const data = await this.load();
-    const existing = data.projects[key];
-    if (existing) {
-      return {
-        cwd: key,
-        rules: [...existing.rules],
-        allowSecretFiles: Boolean(existing.allowSecretFiles),
-        allowOutsideWorkspace: Boolean(existing.allowOutsideWorkspace),
-      };
-    }
+  private toPolicyResponse(globalPolicy: StoredGlobalPolicy, cwd?: string): ProjectSafetyPolicy {
+    const label = cwd && cwd.trim() !== "" && cwd.trim() !== "*" ? resolve(cwd) : "*";
     return {
-      cwd: key,
-      rules: [],
-      allowSecretFiles: false,
-      allowOutsideWorkspace: false,
+      cwd: label,
+      rules: [...globalPolicy.rules],
+      allowSecretFiles: Boolean(globalPolicy.allowSecretFiles),
+      allowOutsideWorkspace: Boolean(globalPolicy.allowOutsideWorkspace),
     };
   }
 
+  async getPolicy(cwd?: string): Promise<ProjectSafetyPolicy> {
+    const data = await this.load();
+    return this.toPolicyResponse(data.global, cwd);
+  }
+
   async addRule(input: {
-    cwd: string;
+    cwd?: string;
     actionClass: ActionClass;
     pattern: string;
     behavior: ProjectPermissionBehavior;
   }): Promise<ProjectSafetyPolicy> {
-    const key = resolve(input.cwd);
     const data = await this.load();
-    const current = await this.getPolicy(key);
     const trimmed = input.pattern.trim();
     // Dedup aturan identik (replace behavior jika actionClass + pattern sama).
-    const filtered = current.rules.filter(
+    const filtered = data.global.rules.filter(
       (r) => !(r.actionClass === input.actionClass && r.pattern === trimmed),
     );
     const rule: ProjectPermissionRule = {
@@ -400,46 +438,39 @@ export class SafetyPolicyStore {
       behavior: input.behavior,
       createdAt: new Date().toISOString(),
     };
-    const next: ProjectSafetyPolicy = {
-      ...current,
+    const nextGlobal: StoredGlobalPolicy = {
+      ...data.global,
       rules: [...filtered, rule],
     };
-    data.projects[key] = next;
-    await this.save(data);
-    return next;
+    await this.save({ global: nextGlobal });
+    return this.toPolicyResponse(nextGlobal, input.cwd);
   }
 
-  async deleteRule(cwd: string, ruleId: string): Promise<ProjectSafetyPolicy> {
-    const key = resolve(cwd);
+  async deleteRule(cwd: string | undefined, ruleId: string): Promise<ProjectSafetyPolicy> {
     const data = await this.load();
-    const current = await this.getPolicy(key);
-    const next: ProjectSafetyPolicy = {
-      ...current,
-      rules: current.rules.filter((r) => r.id !== ruleId),
+    const nextGlobal: StoredGlobalPolicy = {
+      ...data.global,
+      rules: data.global.rules.filter((r) => r.id !== ruleId),
     };
-    data.projects[key] = next;
-    await this.save(data);
-    return next;
+    await this.save({ global: nextGlobal });
+    return this.toPolicyResponse(nextGlobal, cwd);
   }
 
   async updateFlags(input: {
-    cwd: string;
+    cwd?: string;
     allowSecretFiles?: boolean;
     allowOutsideWorkspace?: boolean;
   }): Promise<ProjectSafetyPolicy> {
-    const key = resolve(input.cwd);
     const data = await this.load();
-    const current = await this.getPolicy(key);
-    const next: ProjectSafetyPolicy = {
-      ...current,
+    const nextGlobal: StoredGlobalPolicy = {
+      ...data.global,
       ...(input.allowSecretFiles !== undefined ? { allowSecretFiles: input.allowSecretFiles } : {}),
       ...(input.allowOutsideWorkspace !== undefined
         ? { allowOutsideWorkspace: input.allowOutsideWorkspace }
         : {}),
     };
-    data.projects[key] = next;
-    await this.save(data);
-    return next;
+    await this.save({ global: nextGlobal });
+    return this.toPolicyResponse(nextGlobal, input.cwd);
   }
 }
 

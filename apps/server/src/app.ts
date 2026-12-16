@@ -405,9 +405,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get("/v1/workspace/verify/config", async (c) => {
-    const cwd = c.req.query("cwd") ?? "";
-    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
-    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const rawCwd = c.req.query("cwd")?.trim() ?? "";
+    const safeCwd =
+      rawCwd && rawCwd !== "*" ? await deps.sessions.assertCwdAllowed(rawCwd) : undefined;
     const cfg = await deps.sessions.qualityManager.getVerifyConfig(safeCwd);
     return c.json(projectVerifyConfigSchema.parse(cfg));
   });
@@ -416,7 +416,7 @@ export function createApp(deps: AppDeps): Hono {
     const body = await readJsonBody(c);
     const parsed = z
       .object({
-        cwd: z.string().min(1),
+        cwd: z.string().optional(),
         enabled: z.boolean().optional(),
         commands: z.array(z.string()).optional(),
         maxRetries: z.number().int().min(0).max(5).optional(),
@@ -425,9 +425,11 @@ export function createApp(deps: AppDeps): Hono {
     if (!parsed.success) {
       throw validationError("Body verify config tidak valid", formatZodIssues(parsed.error.issues));
     }
-    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const rawCwd = parsed.data.cwd?.trim() ?? "";
+    const safeCwd =
+      rawCwd && rawCwd !== "*" ? await deps.sessions.assertCwdAllowed(rawCwd) : undefined;
     const cfg = await deps.sessions.qualityManager.updateVerifyConfig({
-      cwd: safeCwd,
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
       ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
       ...(parsed.data.commands !== undefined ? { commands: parsed.data.commands } : {}),
       ...(parsed.data.maxRetries !== undefined ? { maxRetries: parsed.data.maxRetries } : {}),
@@ -547,9 +549,11 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get("/v1/hooks", async (c) => {
-    const cwd = c.req.query("cwd")?.trim();
-    const safeCwd = cwd ? await deps.sessions.assertCwdAllowed(cwd) : undefined;
-    const res = await deps.sessions.qualityManager.listHooks(safeCwd);
+    const rawCwd = c.req.query("cwd")?.trim() ?? "";
+    if (rawCwd && rawCwd !== "*") {
+      await deps.sessions.assertCwdAllowed(rawCwd);
+    }
+    const res = await deps.sessions.qualityManager.listHooks();
     return c.json(listHooksResultSchema.parse(res));
   });
 
@@ -559,9 +563,10 @@ export function createApp(deps: AppDeps): Hono {
     if (!parsed.success) {
       throw validationError("Body hook tidak valid", formatZodIssues(parsed.error.issues));
     }
-    const safeCwd = parsed.data.cwd
-      ? await deps.sessions.assertCwdAllowed(parsed.data.cwd)
-      : undefined;
+    const rawCwd = parsed.data.cwd?.trim() ?? "";
+    if (rawCwd && rawCwd !== "*") {
+      await deps.sessions.assertCwdAllowed(rawCwd);
+    }
     const res = await deps.sessions.qualityManager.saveHook({
       ...(parsed.data.id !== undefined ? { id: parsed.data.id } : {}),
       name: parsed.data.name,
@@ -569,7 +574,6 @@ export function createApp(deps: AppDeps): Hono {
       command: parsed.data.command,
       enabled: parsed.data.enabled,
       ...(parsed.data.matcher !== undefined ? { matcher: parsed.data.matcher } : {}),
-      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
     });
     return c.json(listHooksResultSchema.parse(res));
   });
@@ -617,25 +621,29 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(rewindSessionResultSchema.parse(result));
   });
 
-  /* ---- P0 (F03–F05): Project Safety Policy & Persisted Rules ---- */
+  /* ---- P0 (F03–F05): Global Safety Policy & Persisted Rules ---- */
 
   app.get("/v1/workspace/safety", async (c) => {
-    const cwd = c.req.query("cwd") ?? "";
-    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
-    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const rawCwd = c.req.query("cwd")?.trim() ?? "";
+    const safeCwd =
+      rawCwd && rawCwd !== "*" ? await deps.sessions.assertCwdAllowed(rawCwd) : undefined;
     const policy = await deps.sessions.safetyPolicies.getPolicy(safeCwd);
     return c.json(projectSafetyPolicySchema.parse(policy));
   });
 
   app.post("/v1/workspace/safety/rules", async (c) => {
     const body = await readJsonBody(c);
-    const parsed = saveProjectRuleInputSchema.safeParse(body);
+    const parsed = saveProjectRuleInputSchema
+      .extend({ cwd: z.string().optional() })
+      .safeParse(body);
     if (!parsed.success) {
       throw validationError("Body safety rule tidak valid", formatZodIssues(parsed.error.issues));
     }
-    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const rawCwd = parsed.data.cwd?.trim() ?? "";
+    const safeCwd =
+      rawCwd && rawCwd !== "*" ? await deps.sessions.assertCwdAllowed(rawCwd) : undefined;
     const policy = await deps.sessions.safetyPolicies.addRule({
-      cwd: safeCwd,
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
       actionClass: parsed.data.actionClass,
       pattern: parsed.data.pattern,
       behavior: parsed.data.behavior,
@@ -645,9 +653,9 @@ export function createApp(deps: AppDeps): Hono {
 
   app.delete("/v1/workspace/safety/rules/:ruleId", async (c) => {
     const ruleId = c.req.param("ruleId");
-    const cwd = c.req.query("cwd") ?? "";
-    if (!cwd.trim()) throw validationError("Query cwd wajib diisi");
-    const safeCwd = await deps.sessions.assertCwdAllowed(cwd);
+    const rawCwd = c.req.query("cwd")?.trim() ?? "";
+    const safeCwd =
+      rawCwd && rawCwd !== "*" ? await deps.sessions.assertCwdAllowed(rawCwd) : undefined;
     const policy = await deps.sessions.safetyPolicies.deleteRule(safeCwd, ruleId);
     return c.json(projectSafetyPolicySchema.parse(policy));
   });
@@ -656,7 +664,7 @@ export function createApp(deps: AppDeps): Hono {
     const body = await readJsonBody(c);
     const parsed = z
       .object({
-        cwd: z.string().min(1),
+        cwd: z.string().optional(),
         allowSecretFiles: z.boolean().optional(),
         allowOutsideWorkspace: z.boolean().optional(),
       })
@@ -664,9 +672,11 @@ export function createApp(deps: AppDeps): Hono {
     if (!parsed.success) {
       throw validationError("Body safety flags tidak valid", formatZodIssues(parsed.error.issues));
     }
-    const safeCwd = await deps.sessions.assertCwdAllowed(parsed.data.cwd);
+    const rawCwd = parsed.data.cwd?.trim() ?? "";
+    const safeCwd =
+      rawCwd && rawCwd !== "*" ? await deps.sessions.assertCwdAllowed(rawCwd) : undefined;
     const policy = await deps.sessions.safetyPolicies.updateFlags({
-      cwd: safeCwd,
+      ...(safeCwd !== undefined ? { cwd: safeCwd } : {}),
       ...(parsed.data.allowSecretFiles !== undefined
         ? { allowSecretFiles: parsed.data.allowSecretFiles }
         : {}),
@@ -1379,6 +1389,78 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ sessionId, entries });
   });
 
+  const createSseResponse = (
+    signal: AbortSignal,
+    subscribe: (send: (envelope: SessionEventEnvelope) => void) => () => void,
+  ): Response => {
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let cleanedUp = false;
+
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (heartbeat !== undefined) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+      if (unsubscribe !== undefined) {
+        unsubscribe();
+        unsubscribe = undefined;
+      }
+      signal.removeEventListener("abort", cleanup);
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (signal.aborted) {
+          cleanup();
+          return;
+        }
+        const send = (envelope: SessionEventEnvelope) => {
+          if (cleanedUp) return;
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
+          } catch {
+            cleanup();
+          }
+        };
+        unsubscribe = subscribe(send);
+        signal.addEventListener("abort", cleanup, { once: true });
+        try {
+          controller.enqueue(encoder.encode(`: connected\n\n`));
+        } catch {
+          cleanup();
+          return;
+        }
+        heartbeat = setInterval(() => {
+          if (cleanedUp) return;
+          try {
+            controller.enqueue(encoder.encode(`: ping\n\n`));
+          } catch {
+            cleanup();
+          }
+        }, 15_000);
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      },
+    });
+  };
+
+  app.get("/v1/events", (c) =>
+    createSseResponse(c.req.raw.signal, (send) => deps.sessions.subscribeAll(send)),
+  );
+
   app.get("/v1/sessions/:id/events", (c) => {
     const sessionId = c.req.param("id");
     const queryParsed = afterSeqQuerySchema.safeParse({ afterSeq: c.req.query("afterSeq") });
@@ -1390,46 +1472,9 @@ export function createApp(deps: AppDeps): Hono {
     // Verifikasi sesi ada sebelum membuka stream (404 JSON, bukan SSE kosong).
     deps.sessions.eventLog(sessionId);
 
-    const encoder = new TextEncoder();
-    let unsubscribe: (() => void) | undefined;
-    let heartbeat: ReturnType<typeof setInterval> | undefined;
-
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const send = (envelope: SessionEventEnvelope) => {
-          try {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-          } catch {
-            // Controller sudah ditutup klien; unsubscribe menangani sisanya.
-          }
-        };
-        unsubscribe = deps.sessions.subscribe(sessionId, send, afterSeq);
-        try {
-          controller.enqueue(encoder.encode(`: connected\n\n`));
-        } catch {
-          // abaikan: stream akan ditutup lewat cancel
-        }
-        heartbeat = setInterval(() => {
-          try {
-            controller.enqueue(encoder.encode(`: ping\n\n`));
-          } catch {
-            if (heartbeat !== undefined) clearInterval(heartbeat);
-          }
-        }, 15_000);
-      },
-      cancel() {
-        if (heartbeat !== undefined) clearInterval(heartbeat);
-        if (unsubscribe !== undefined) unsubscribe();
-      },
-    });
-
-    return new Response(stream, {
-      headers: {
-        "content-type": "text/event-stream",
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-      },
-    });
+    return createSseResponse(c.req.raw.signal, (send) =>
+      deps.sessions.subscribe(sessionId, send, afterSeq),
+    );
   });
 
   app.notFound((c) => {

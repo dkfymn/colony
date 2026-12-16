@@ -1151,7 +1151,11 @@ export class SwarmManager {
               worker.outputTokens += outTok;
               rec.state.budgetUsed.tokens += inTok + outTok;
               if (ev.is_error) {
-                const msg = ev.result ?? ev.api_error_status ?? "Worker returned error";
+                const statusStr =
+                  ev.api_error_status !== undefined && ev.api_error_status !== null
+                    ? String(ev.api_error_status)
+                    : undefined;
+                const msg = ev.result ?? statusStr ?? "Worker returned error";
                 finish(false, msg, isRateLimitText(msg));
               } else {
                 if (!textOut && ev.result) textOut = ev.result;
@@ -1160,9 +1164,13 @@ export class SwarmManager {
             } else if (ev.type === "unknown" && ev.type_raw === "result" && ev.raw && typeof ev.raw === "object") {
               const rawObj = ev.raw as Record<string, unknown>;
               const rawResult = typeof rawObj["result"] === "string" ? rawObj["result"] : undefined;
+              const rawApiErr =
+                typeof rawObj["api_error_status"] === "string" || typeof rawObj["api_error_status"] === "number"
+                  ? String(rawObj["api_error_status"])
+                  : undefined;
               const rawErr =
                 rawResult ??
-                (typeof rawObj["api_error_status"] === "string" ? rawObj["api_error_status"] : undefined) ??
+                rawApiErr ??
                 (typeof rawObj["subtype"] === "string" ? rawObj["subtype"] : "Worker error");
               const isErr = Boolean(rawObj["is_error"]) || (typeof rawObj["subtype"] === "string" && rawObj["subtype"].startsWith("error"));
               if (isErr) {

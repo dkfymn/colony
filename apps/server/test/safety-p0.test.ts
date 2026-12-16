@@ -412,4 +412,69 @@ describe("P0 Safety & Recovery (F01–F05)", () => {
     const vOk = evaluateToolSafety(project, "Write", { file_path: "src/index.ts", content: "ok" }, policy);
     expect(vOk.decision).toBe("passthrough");
   });
+
+  it("Global Safety Settings: mengubah flags/rules di satu proyek (atau tanpa cwd) langsung berlaku untuk semua proyek", async () => {
+    const root = await makeTempDir("p0-global-safety-");
+    const projectA = join(root, "proj-a");
+    const projectB = join(root, "proj-b");
+    const policyFile = join(root, "rules.json");
+    await mkdir(projectA, { recursive: true });
+    await mkdir(projectB, { recursive: true });
+
+    const config = loadConfig({
+      CLAUDE_GUI_TOKEN: TOKEN,
+      CLAUDE_GUI_ALLOWED_ROOTS: root,
+    } as NodeJS.ProcessEnv);
+    const safetyPolicies = new SafetyPolicyStore(policyFile);
+    const sessions = new SessionManager({
+      config,
+      createEngine: () => ({ start() {}, pushUserText() {}, stop() {} }),
+      cwdExists: async (p) => p === projectA || p === projectB,
+      safetyPolicies,
+    });
+    const app = createApp({ config, sessions });
+
+    // Matikan Workspace Sandbox lewat projectA -> harus langsung berlaku di projectB & tanpa cwd!
+    const patchRes = await app.request("/v1/workspace/safety/flags", {
+      method: "PATCH",
+      headers: headers(),
+      body: JSON.stringify({ cwd: projectA, allowOutsideWorkspace: true }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    // Tambah rule TANPA cwd -> harus diterima (200) dan berlaku global
+    const ruleRes = await app.request("/v1/workspace/safety/rules", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ actionClass: "shell", pattern: "Bash:npm test", behavior: "always_allow" }),
+    });
+    expect(ruleRes.status).toBe(200);
+
+    // Cek dari projectB dan tanpa query cwd: keduanya melihat konfigurasi global yang sama persis
+    const polBRes = await app.request(
+      `/v1/workspace/safety?cwd=${encodeURIComponent(projectB)}`,
+      { headers: headers() },
+    );
+    expect(polBRes.status).toBe(200);
+    const polB = (await polBRes.json()) as {
+      allowOutsideWorkspace: boolean;
+      rules: Array<{ pattern: string }>;
+    };
+    expect(polB.allowOutsideWorkspace).toBe(true);
+    expect(polB.rules.some((r) => r.pattern === "Bash:npm test")).toBe(true);
+
+    const polGlobalRes = await app.request("/v1/workspace/safety", { headers: headers() });
+    expect(polGlobalRes.status).toBe(200);
+    const polGlobal = (await polGlobalRes.json()) as {
+      allowOutsideWorkspace: boolean;
+      rules: Array<{ pattern: string }>;
+    };
+    expect(polGlobal.allowOutsideWorkspace).toBe(true);
+    expect(polGlobal.rules.some((r) => r.pattern === "Bash:npm test")).toBe(true);
+
+    // Restart simulasi: instance SafetyPolicyStore baru tetap membaca state global untuk projectB
+    const reloaded = await new SafetyPolicyStore(policyFile).getPolicy(projectB);
+    expect(reloaded.allowOutsideWorkspace).toBe(true);
+    expect(reloaded.rules.some((r) => r.pattern === "Bash:npm test")).toBe(true);
+  });
 });

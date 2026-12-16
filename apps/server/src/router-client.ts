@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   ListModelsResult,
@@ -17,25 +17,54 @@ import { internalError, upstreamError } from "./errors.js";
  *
  * Batas token (gate keamanan Fase 2A): token dari blok env settings HANYA
  * dipakai sebagai header Authorization ke 9Router; ia tidak pernah masuk
- * response, log, atau pesan error. Response klien hanya membawa boolean
- * `tokenConfigured`. Semua pembacaan settings dibungkus agar kegagalan
- * parse tidak membocorkan isi file ke pesan error.
+ * response, log, cache disk, atau pesan error. Response klien hanya membawa
+ * boolean `tokenConfigured`. Semua pembacaan settings dibungkus agar
+ * kegagalan parse tidak membocorkan isi file ke pesan error.
  *
- * Dependensi injectable (fetchImpl/settingsFile/now) untuk test tanpa
- * jaringan dan tanpa menyentuh settings asli.
+ * Optimasi startup:
+ *  - `getRouterStatus()` memeriksa `GET <root>/api/health` (~10ms di 9Router)
+ *    alih-alih `GET /v1/models` (5–10s), dengan fallback ke `/v1/models`
+ *    hanya bila endpoint `/api/health` mengembalikan 404/405.
+ *  - `listModels()` memakai in-flight deduplication, TTL memori 5 menit,
+ *    cache disk opsional (`models-cache.json`), dan stale-while-revalidate.
+ *  - `generateGreeting()` memakai health-gated 1-slot pre-warmed buffer
+ *    (`greeting-buffer.json`) saat `cacheDir` aktif: verifikasi 9Router
+ *    hidup lewat `/api/health` (~10ms), sajikan 1 greeting segar sekali
+ *    pakai, lalu isi ulang di background untuk pembukaan berikutnya.
+ *
+ * Dependensi injectable (fetchImpl/settingsFile/cacheDir/now) untuk test
+ * tanpa jaringan dan tanpa menyentuh settings/cache asli.
  */
 
 export const DEFAULT_ROUTER_BASE_URL = "http://127.0.0.1:20128/v1";
-const MODELS_CACHE_MS = 30_000;
-/** Status & daftar model ke router lokal (±2,7-7s saat dingin): 15s. */
-const STATUS_TIMEOUT_MS = 15000;
-const MODELS_TIMEOUT_MS = 15000;
-const GREETING_TIMEOUT_MS = 12000;
+const MODELS_CACHE_MS = 300_000;
+const MODELS_DISK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const GREETING_BUFFER_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const HEALTH_TIMEOUT_MS = 3_000;
+/** Fallback status ke /v1/models (router non-9Router) & daftar model: 15s. */
+const STATUS_TIMEOUT_MS = 15_000;
+const MODELS_TIMEOUT_MS = 15_000;
+const GREETING_PRIMARY_TIMEOUT_MS = 8_000;
+const GREETING_FALLBACK_TIMEOUT_MS = 6_000;
+const MODELS_CACHE_FILENAME = "models-cache.json";
+const GREETING_BUFFER_FILENAME = "greeting-buffer.json";
+const STATIC_FALLBACK_GREETING: Record<"en" | "id", string> = {
+  en: "What shall we build together today?",
+  id: "Apa yang ingin kita bangun hari ini?",
+};
 
 export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface RouterClientDeps {
   settingsFile: string;
+  /**
+   * Direktori cache persisten (mis. ~/.claude-gui) untuk models-cache.json
+   * dan greeting-buffer.json. Bila undefined (default di unit test),
+   * tidak ada pembacaan/penulisan disk maupun background refill.
+   */
+  cacheDir?: string;
+  /** Override opsional nama model khusus untuk greeting (mis. model cepat via 9Router). */
+  greetingModel?: string;
   fetchImpl?: FetchImpl;
   now?: () => number;
 }
@@ -45,6 +74,8 @@ export interface RouterClient {
   listModels(refresh?: boolean): Promise<ListModelsResult>;
   updateAliases(partial: UpdateRouterAliasesInput): Promise<UpdateRouterAliasesResult>;
   generateGreeting(options?: { locale?: "en" | "id" }): Promise<WelcomeGreetingResult>;
+  /** Pemanasan non-blocking saat server boot (hidrasi cache & siapkan buffer greeting). */
+  warmup?(options?: { locale?: "en" | "id" }): void;
 }
 
 interface SettingsSnapshot {
@@ -75,6 +106,95 @@ function stripTrailingSlash(url: string): string {
 function normalizeV1Base(baseUrl: string): string {
   const clean = stripTrailingSlash(baseUrl);
   return clean.endsWith("/v1") ? clean : `${clean}/v1`;
+}
+
+function healthUrlFromBase(baseUrl: string): string {
+  const clean = stripTrailingSlash(baseUrl);
+  const root = clean.endsWith("/v1") ? clean.slice(0, -3) : clean;
+  return `${root}/api/health`;
+}
+
+interface DiskModelsCache {
+  baseUrl: string;
+  fetchedAtMs: number;
+  fetchedAt: string;
+  models: RouterModel[];
+}
+
+interface GreetingBufferSlot {
+  greeting: string;
+  model: string;
+  generatedAtMs: number;
+}
+
+interface DiskGreetingBuffer {
+  baseUrl: string;
+  slots: Partial<Record<"en" | "id", GreetingBufferSlot>>;
+}
+
+async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = join(
+    dir,
+    `.tmp.${String(process.pid)}.${String(Date.now())}.${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    await writeFile(tmpPath, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+function parseDiskModelsCache(raw: unknown): DiskModelsCache | undefined {
+  if (!isRecord(raw)) return undefined;
+  const baseUrl = stringOrUndefined(raw["baseUrl"]);
+  const fetchedAt = stringOrUndefined(raw["fetchedAt"]);
+  const fetchedAtMs = typeof raw["fetchedAtMs"] === "number" && Number.isFinite(raw["fetchedAtMs"])
+    ? raw["fetchedAtMs"]
+    : undefined;
+  const modelsRaw = raw["models"];
+  if (!baseUrl || !fetchedAt || fetchedAtMs === undefined || !Array.isArray(modelsRaw)) {
+    return undefined;
+  }
+  const models: RouterModel[] = [];
+  for (const item of modelsRaw) {
+    if (!isRecord(item) || typeof item["id"] !== "string" || item["id"] === "") continue;
+    const model: RouterModel = { id: item["id"] };
+    if (typeof item["ownedBy"] === "string" && item["ownedBy"] !== "") {
+      model.ownedBy = item["ownedBy"];
+    }
+    models.push(model);
+  }
+  if (models.length === 0) return undefined;
+  return { baseUrl, fetchedAtMs, fetchedAt, models };
+}
+
+function parseGreetingSlot(raw: unknown): GreetingBufferSlot | undefined {
+  if (!isRecord(raw)) return undefined;
+  const greeting = stringOrUndefined(raw["greeting"]);
+  const model = stringOrUndefined(raw["model"]);
+  const generatedAtMs =
+    typeof raw["generatedAtMs"] === "number" && Number.isFinite(raw["generatedAtMs"])
+      ? raw["generatedAtMs"]
+      : undefined;
+  if (!greeting || !model || generatedAtMs === undefined) return undefined;
+  return { greeting, model, generatedAtMs };
+}
+
+function parseDiskGreetingBuffer(raw: unknown): DiskGreetingBuffer | undefined {
+  if (!isRecord(raw)) return undefined;
+  const baseUrl = stringOrUndefined(raw["baseUrl"]);
+  const slotsRaw = raw["slots"];
+  if (!baseUrl || !isRecord(slotsRaw)) return undefined;
+  const slots: Partial<Record<"en" | "id", GreetingBufferSlot>> = {};
+  const en = parseGreetingSlot(slotsRaw["en"]);
+  if (en) slots.en = en;
+  const id = parseGreetingSlot(slotsRaw["id"]);
+  if (id) slots.id = id;
+  return { baseUrl, slots };
 }
 
 function sanitizeGreetingText(raw: string): string | null {
@@ -215,7 +335,20 @@ function parseModelsBody(body: unknown): RouterModel[] {
 export function createRouterClient(deps: RouterClientDeps): RouterClient {
   const fetchImpl: FetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = deps.now ?? (() => Date.now());
-  let cache: { fetchedAtMs: number; fetchedAt: string; models: RouterModel[] } | undefined;
+  const cacheDir = deps.cacheDir;
+  const modelsCachePath = cacheDir !== undefined ? join(cacheDir, MODELS_CACHE_FILENAME) : undefined;
+  const greetingBufferPath =
+    cacheDir !== undefined ? join(cacheDir, GREETING_BUFFER_FILENAME) : undefined;
+  const greetingModelOverride = stringOrUndefined(deps.greetingModel?.trim());
+
+  let modelsCache: DiskModelsCache | undefined;
+  let modelsDiskLoaded = false;
+  let modelsInFlight: Promise<{ fetchedAt: string; models: RouterModel[] }> | undefined;
+
+  let greetingBuffer: DiskGreetingBuffer | undefined;
+  let greetingDiskLoaded = false;
+  const greetingInFlight = new Map<"en" | "id", Promise<WelcomeGreetingResult>>();
+  const refillInFlight = new Map<"en" | "id", Promise<boolean>>();
 
   async function readSettingsJson(): Promise<Record<string, unknown>> {
     let text: string;
@@ -254,6 +387,386 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
       : {};
   }
 
+  async function probeRouterHealth(
+    snapshot: SettingsSnapshot,
+  ): Promise<{ online: true; latencyMs: number } | { online: false; error: string }> {
+    const started = now();
+    const headers = authHeaders(snapshot);
+    try {
+      const response = await fetchImpl(healthUrlFromBase(snapshot.baseUrl), {
+        headers,
+        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      });
+      if (response.ok) {
+        return { online: true, latencyMs: Math.max(0, Math.round(now() - started)) };
+      }
+      // Fallback ke /v1/models HANYA jika endpoint non-9Router tidak menyediakan /api/health.
+      if (response.status === 404 || response.status === 405) {
+        const fallback = await fetchImpl(`${normalizeV1Base(snapshot.baseUrl)}/models`, {
+          headers,
+          signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+        });
+        if (fallback.ok) {
+          return { online: true, latencyMs: Math.max(0, Math.round(now() - started)) };
+        }
+        return {
+          online: false,
+          error: `9Router merespons HTTP ${String(fallback.status)}`,
+        };
+      }
+      return {
+        online: false,
+        error: `9Router merespons HTTP ${String(response.status)}`,
+      };
+    } catch {
+      return {
+        online: false,
+        error: "9Router tidak dapat dijangkau",
+      };
+    }
+  }
+
+  async function hydrateModelsCacheFromDisk(expectedBaseUrl: string): Promise<void> {
+    if (modelsDiskLoaded || modelsCachePath === undefined) return;
+    modelsDiskLoaded = true;
+    try {
+      const text = await readFile(modelsCachePath, "utf8");
+      const parsed = parseDiskModelsCache(JSON.parse(text) as unknown);
+      if (
+        parsed !== undefined &&
+        parsed.baseUrl === expectedBaseUrl &&
+        now() - parsed.fetchedAtMs <= MODELS_DISK_MAX_AGE_MS &&
+        parsed.fetchedAtMs <= now() + 60_000
+      ) {
+        modelsCache = parsed;
+      }
+    } catch {
+      // Cache disk opsional; hilang/rusak diabaikan dengan aman.
+    }
+  }
+
+  function persistModelsCache(entry: DiskModelsCache): void {
+    if (modelsCachePath === undefined) return;
+    void writeJsonAtomic(modelsCachePath, entry).catch(() => undefined);
+  }
+
+  async function fetchModelsDeduped(
+    snapshot: SettingsSnapshot,
+  ): Promise<{ fetchedAt: string; models: RouterModel[] }> {
+    if (modelsInFlight !== undefined) {
+      return modelsInFlight;
+    }
+    const promise = (async (): Promise<{ fetchedAt: string; models: RouterModel[] }> => {
+      try {
+        const response = await fetchImpl(`${normalizeV1Base(snapshot.baseUrl)}/models`, {
+          headers: authHeaders(snapshot),
+          signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
+        });
+        if (!response.ok) throw upstreamError();
+        let body: unknown;
+        try {
+          body = (await response.json()) as unknown;
+        } catch {
+          body = undefined;
+        }
+        const models = parseModelsBody(body);
+        if (models.length === 0) {
+          // Parse kosong JANGAN masuk cache: body kosong/rusak sesaat tidak
+          // boleh mengunci daftar kosong — panggilan berikut retry.
+          if (modelsCache !== undefined && modelsCache.baseUrl === snapshot.baseUrl) {
+            return { models: modelsCache.models, fetchedAt: modelsCache.fetchedAt };
+          }
+          return { models: [], fetchedAt: new Date(now()).toISOString() };
+        }
+        const fetchedAtMs = now();
+        const entry: DiskModelsCache = {
+          baseUrl: snapshot.baseUrl,
+          fetchedAtMs,
+          fetchedAt: new Date(fetchedAtMs).toISOString(),
+          models,
+        };
+        modelsCache = entry;
+        persistModelsCache(entry);
+        return { models: entry.models, fetchedAt: entry.fetchedAt };
+      } catch (error) {
+        if (modelsCache !== undefined && modelsCache.baseUrl === snapshot.baseUrl) {
+          return { models: modelsCache.models, fetchedAt: modelsCache.fetchedAt };
+        }
+        if (error instanceof Error && error.name === "ApiError") throw error;
+        throw upstreamError();
+      } finally {
+        modelsInFlight = undefined;
+      }
+    })();
+    modelsInFlight = promise;
+    return promise;
+  }
+
+  async function hydrateGreetingBufferFromDisk(expectedBaseUrl: string): Promise<void> {
+    if (greetingDiskLoaded || greetingBufferPath === undefined) return;
+    greetingDiskLoaded = true;
+    try {
+      const text = await readFile(greetingBufferPath, "utf8");
+      const parsed = parseDiskGreetingBuffer(JSON.parse(text) as unknown);
+      if (parsed !== undefined && parsed.baseUrl === expectedBaseUrl) {
+        greetingBuffer = parsed;
+      }
+    } catch {
+      // Buffer greeting opsional; hilang/rusak diabaikan dengan aman.
+    }
+  }
+
+  function persistGreetingBuffer(): void {
+    if (greetingBufferPath === undefined) return;
+    const current = greetingBuffer;
+    const hasAny =
+      current !== undefined && (current.slots.en !== undefined || current.slots.id !== undefined);
+    if (!hasAny || current === undefined) {
+      void unlink(greetingBufferPath).catch(() => undefined);
+      return;
+    }
+    void writeJsonAtomic(greetingBufferPath, current).catch(() => undefined);
+  }
+
+  function peekFreshGreetingSlot(
+    baseUrl: string,
+    locale: "en" | "id",
+  ): GreetingBufferSlot | undefined {
+    if (greetingBuffer === undefined || greetingBuffer.baseUrl !== baseUrl) return undefined;
+    const slot = greetingBuffer.slots[locale];
+    if (slot === undefined) return undefined;
+    if (now() - slot.generatedAtMs > GREETING_BUFFER_MAX_AGE_MS || slot.generatedAtMs > now() + 60_000) {
+      delete greetingBuffer.slots[locale];
+      persistGreetingBuffer();
+      return undefined;
+    }
+    return slot;
+  }
+
+  function popFreshGreetingSlot(
+    baseUrl: string,
+    locale: "en" | "id",
+  ): GreetingBufferSlot | undefined {
+    const slot = peekFreshGreetingSlot(baseUrl, locale);
+    if (slot === undefined || greetingBuffer === undefined) return undefined;
+    delete greetingBuffer.slots[locale];
+    persistGreetingBuffer();
+    return slot;
+  }
+
+  function findFreshGreetingSlot(
+    baseUrl: string,
+    locale: "en" | "id",
+  ): { slotLocale: "en" | "id"; slot: GreetingBufferSlot } | undefined {
+    const exact = peekFreshGreetingSlot(baseUrl, locale);
+    if (exact !== undefined) return { slotLocale: locale, slot: exact };
+    const altLocale: "en" | "id" = locale === "id" ? "en" : "id";
+    const alt = peekFreshGreetingSlot(baseUrl, altLocale);
+    if (alt !== undefined) return { slotLocale: altLocale, slot: alt };
+    return undefined;
+  }
+
+  function storeGreetingSlot(
+    baseUrl: string,
+    locale: "en" | "id",
+    greeting: string,
+    model: string,
+  ): void {
+    if (greetingBuffer === undefined || greetingBuffer.baseUrl !== baseUrl) {
+      greetingBuffer = { baseUrl, slots: {} };
+    }
+    greetingBuffer.slots[locale] = {
+      greeting,
+      model,
+      generatedAtMs: now(),
+    };
+    persistGreetingBuffer();
+  }
+
+  async function fetchLiveGreeting(
+    snapshot: SettingsSnapshot,
+    locale: "en" | "id",
+  ): Promise<WelcomeGreetingResult> {
+    const v1Base = normalizeV1Base(snapshot.baseUrl);
+    const started = now();
+
+    // Pilih model tercepat: override eksplisit -> alias tercepat -> cache model -> /v1/models.
+    let modelId =
+      greetingModelOverride ??
+      snapshot.aliases.fable ??
+      snapshot.aliases.haiku ??
+      snapshot.aliases.sonnet ??
+      snapshot.aliases.opus;
+
+    if (!modelId && modelsCache !== undefined && modelsCache.baseUrl === snapshot.baseUrl) {
+      modelId = modelsCache.models[0]?.id;
+    }
+
+    if (!modelId) {
+      try {
+        const modelsRes = await fetchImpl(`${v1Base}/models`, {
+          headers: authHeaders(snapshot),
+          signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+        });
+        if (!modelsRes.ok) {
+          return {
+            ok: false,
+            latencyMs: null,
+            error: `9Router merespons HTTP ${String(modelsRes.status)}`,
+          };
+        }
+        const parsed = parseModelsBody((await modelsRes.json()) as unknown);
+        modelId = parsed[0]?.id;
+      } catch {
+        return {
+          ok: false,
+          latencyMs: null,
+          error: "9Router tidak dapat dijangkau",
+        };
+      }
+    }
+
+    if (!modelId) {
+      return {
+        ok: false,
+        latencyMs: null,
+        error: "Tidak ada model tersedia di 9Router",
+      };
+    }
+
+    const { period, weekday } = timeContextLabel(now());
+    const nonce = randomUUID().slice(0, 8);
+    const langInstruction =
+      locale === "id"
+        ? "Write in natural, warm Indonesian."
+        : "Write in natural, warm English.";
+
+    const systemPrompt =
+      "You write the single short welcome headline on the home screen of Colony, a calm local AI coding workshop. " +
+      "Produce ONE fresh, original, inviting question or short thought for a software builder (3 to 7 words). " +
+      "Vary the angle creatively every time (crafting, shipping, refactoring, debugging, exploring ideas, calm focus). " +
+      "Avoid clichés like 'What are we building today?' or 'How can I help?'. " +
+      "Output ONLY the plain headline text — no quotes, no emojis, no markdown, no explanation.";
+
+    const userPrompt = `${langInstruction} Local context: ${weekday} ${period}. Fresh variation seed: ${nonce}.`;
+
+    type AttemptOutcome =
+      | { kind: "text"; text: string }
+      | { kind: "http"; status: number }
+      | { kind: "threw" };
+    const attempt = async (call: () => Promise<Response>): Promise<AttemptOutcome> => {
+      try {
+        const response = await call();
+        if (!response.ok) return { kind: "http", status: response.status };
+        return { kind: "text", text: extractGreetingText(await response.text()) };
+      } catch {
+        return { kind: "threw" };
+      }
+    };
+    const latencyNow = (): number => Math.max(0, Math.round(now() - started));
+
+    // 1. Jalur utama: Anthropic POST /v1/messages (JSON atau SSE)
+    const anthropic = await attempt(() =>
+      fetchImpl(`${v1Base}/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "anthropic-version": "2023-06-01",
+          ...(snapshot.token !== undefined ? { "x-api-key": snapshot.token } : {}),
+          ...authHeaders(snapshot),
+        },
+        body: JSON.stringify({
+          model: modelId,
+          max_tokens: 160,
+          temperature: 1.0,
+          thinking: { type: "disabled" },
+          system: systemPrompt,
+          messages: [{ role: "user", content: userPrompt }],
+        }),
+        signal: AbortSignal.timeout(GREETING_PRIMARY_TIMEOUT_MS),
+      }),
+    );
+    if (anthropic.kind === "text") {
+      const greeting = sanitizeGreetingText(anthropic.text);
+      if (greeting) {
+        return { ok: true, greeting, model: modelId, latencyMs: latencyNow() };
+      }
+    }
+
+    // 2. Fallback: OpenAI-compatible POST /v1/chat/completions (JSON atau SSE)
+    const openAi = await attempt(() =>
+      fetchImpl(`${v1Base}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(snapshot),
+        },
+        body: JSON.stringify({
+          model: modelId,
+          temperature: 1.05,
+          max_tokens: 160,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(GREETING_FALLBACK_TIMEOUT_MS),
+      }),
+    );
+    if (openAi.kind === "text") {
+      const greeting = sanitizeGreetingText(openAi.text);
+      if (greeting) {
+        return { ok: true, greeting, model: modelId, latencyMs: latencyNow() };
+      }
+    }
+
+    const httpStatus =
+      openAi.kind === "http" ? openAi.status : anthropic.kind === "http" ? anthropic.status : undefined;
+    if (httpStatus !== undefined) {
+      return {
+        ok: false,
+        model: modelId,
+        latencyMs: latencyNow(),
+        error: `9Router merespons HTTP ${String(httpStatus)}`,
+      };
+    }
+    if (anthropic.kind === "text" || openAi.kind === "text") {
+      return {
+        ok: false,
+        model: modelId,
+        latencyMs: latencyNow(),
+        error: "9Router mengembalikan teks greeting kosong",
+      };
+    }
+    return {
+      ok: false,
+      model: modelId,
+      latencyMs: null,
+      error: "9Router tidak dapat dijangkau",
+    };
+  }
+
+  function scheduleGreetingRefill(snapshot: SettingsSnapshot, locale: "en" | "id"): void {
+    if (greetingBufferPath === undefined) return;
+    if (refillInFlight.has(locale)) return;
+    const task = (async (): Promise<boolean> => {
+      try {
+        const res = await fetchLiveGreeting(snapshot, locale);
+        if (res.ok && res.greeting && res.model) {
+          storeGreetingSlot(snapshot.baseUrl, locale, res.greeting, res.model);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        refillInFlight.delete(locale);
+      }
+    })();
+    refillInFlight.set(locale, task);
+    void task;
+  }
+
   return {
     async getRouterStatus(): Promise<RouterStatus> {
       // MINOR reviewer: snapshot gagal (settings hilang/rusak) TIDAK boleh
@@ -271,39 +784,24 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
           error: "Settings CLI tidak dapat dibaca",
         };
       }
-      const started = now();
-      try {
-        const response = await fetchImpl(`${snapshot.baseUrl}/models`, {
-          headers: authHeaders(snapshot),
-          signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
-        });
-        if (!response.ok) {
-          return {
-            online: false,
-            baseUrl: snapshot.baseUrl,
-            latencyMs: null,
-            tokenConfigured: snapshot.token !== undefined,
-            aliases: snapshot.aliases,
-            error: `9Router merespons HTTP ${String(response.status)}`,
-          };
-        }
-        return {
-          online: true,
-          baseUrl: snapshot.baseUrl,
-          latencyMs: Math.max(0, Math.round(now() - started)),
-          tokenConfigured: snapshot.token !== undefined,
-          aliases: snapshot.aliases,
-        };
-      } catch {
+      const health = await probeRouterHealth(snapshot);
+      if (!health.online) {
         return {
           online: false,
           baseUrl: snapshot.baseUrl,
           latencyMs: null,
           tokenConfigured: snapshot.token !== undefined,
           aliases: snapshot.aliases,
-          error: "9Router tidak dapat dijangkau",
+          error: health.error,
         };
       }
+      return {
+        online: true,
+        baseUrl: snapshot.baseUrl,
+        latencyMs: health.latencyMs,
+        tokenConfigured: snapshot.token !== undefined,
+        aliases: snapshot.aliases,
+      };
     },
 
     async listModels(refresh?: boolean): Promise<ListModelsResult> {
@@ -313,49 +811,38 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
       try {
         snapshot = await readSnapshot();
       } catch {
-        if (cache !== undefined) {
-          return { aliases: {}, models: cache.models, fetchedAt: cache.fetchedAt };
+        if (modelsCache !== undefined) {
+          return { aliases: {}, models: modelsCache.models, fetchedAt: modelsCache.fetchedAt };
         }
         throw upstreamError();
-      }
-      const fresh = cache !== undefined && now() - cache.fetchedAtMs < MODELS_CACHE_MS;
-      if (fresh && refresh !== true && cache !== undefined) {
-        return { aliases: snapshot.aliases, models: cache.models, fetchedAt: cache.fetchedAt };
       }
 
-      try {
-        const response = await fetchImpl(`${snapshot.baseUrl}/models`, {
-          headers: authHeaders(snapshot),
-          signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
-        });
-        if (!response.ok) throw upstreamError();
-        let body: unknown;
-        try {
-          body = (await response.json()) as unknown;
-        } catch {
-          body = undefined;
-        }
-        const models = parseModelsBody(body);
-        if (models.length === 0) {
-          // Parse kosong JANGAN masuk cache: body kosong/rusak sesaat tidak
-          // boleh mengunci daftar kosong selama 30s — panggilan berikut
-          // retry. Upstream yang benar-benar kosong pun tidak di-cache
-          // (perilaku sama, didokumentasikan di sini). Cache lama tetap
-          // disajikan apa adanya bila ada.
-          if (cache !== undefined) {
-            return { aliases: snapshot.aliases, models: cache.models, fetchedAt: cache.fetchedAt };
-          }
-          return { aliases: snapshot.aliases, models: [], fetchedAt: new Date(now()).toISOString() };
-        }
-        cache = { fetchedAtMs: now(), fetchedAt: new Date(now()).toISOString(), models };
-        return { aliases: snapshot.aliases, models, fetchedAt: cache.fetchedAt };
-      } catch (error) {
-        if (cache !== undefined) {
-          return { aliases: snapshot.aliases, models: cache.models, fetchedAt: cache.fetchedAt };
-        }
-        if (error instanceof Error && error.name === "ApiError") throw error;
-        throw upstreamError();
+      if (modelsCache !== undefined && modelsCache.baseUrl !== snapshot.baseUrl) {
+        modelsCache = undefined;
       }
+      if (modelsCache === undefined) {
+        await hydrateModelsCacheFromDisk(snapshot.baseUrl);
+      }
+
+      if (modelsCache !== undefined && refresh !== true) {
+        const isFresh = now() - modelsCache.fetchedAtMs < MODELS_CACHE_MS;
+        if (!isFresh) {
+          // Stale-while-revalidate: sajikan cache instan, segarkan di background.
+          void fetchModelsDeduped(snapshot).catch(() => undefined);
+        }
+        return {
+          aliases: snapshot.aliases,
+          models: modelsCache.models,
+          fetchedAt: modelsCache.fetchedAt,
+        };
+      }
+
+      const result = await fetchModelsDeduped(snapshot);
+      return {
+        aliases: snapshot.aliases,
+        models: result.models,
+        fetchedAt: result.fetchedAt,
+      };
     },
 
     async updateAliases(partial: UpdateRouterAliasesInput): Promise<UpdateRouterAliasesResult> {
@@ -383,177 +870,134 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
     },
 
     async generateGreeting(options?: { locale?: "en" | "id" }): Promise<WelcomeGreetingResult> {
-      let snapshot: SettingsSnapshot;
-      try {
-        snapshot = await readSnapshot();
-      } catch {
-        return {
-          ok: false,
-          latencyMs: null,
-          error: "Settings CLI tidak dapat dibaca",
-        };
-      }
+      const locale = options?.locale === "id" ? "id" : "en";
+      const existing = greetingInFlight.get(locale);
+      if (existing !== undefined) return existing;
 
-      const v1Base = normalizeV1Base(snapshot.baseUrl);
-      const started = now();
-
-      // Pilih model tercepat dari alias; jika belum dikonfigurasi, ambil model pertama dari /models.
-      let modelId =
-        snapshot.aliases.fable ??
-        snapshot.aliases.haiku ??
-        snapshot.aliases.sonnet ??
-        snapshot.aliases.opus;
-
-      if (!modelId) {
+      const task = (async (): Promise<WelcomeGreetingResult> => {
+        let snapshot: SettingsSnapshot;
         try {
-          const modelsRes = await fetchImpl(`${v1Base}/models`, {
-            headers: authHeaders(snapshot),
-            signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
-          });
-          if (!modelsRes.ok) {
-            return {
-              ok: false,
-              latencyMs: null,
-              error: `9Router merespons HTTP ${String(modelsRes.status)}`,
-            };
-          }
-          const parsed = parseModelsBody((await modelsRes.json()) as unknown);
-          modelId = parsed[0]?.id;
+          snapshot = await readSnapshot();
         } catch {
           return {
             ok: false,
             latencyMs: null,
-            error: "9Router tidak dapat dijangkau",
+            error: "Settings CLI tidak dapat dibaca",
           };
         }
-      }
 
-      if (!modelId) {
-        return {
-          ok: false,
-          latencyMs: null,
-          error: "Tidak ada model tersedia di 9Router",
-        };
-      }
+        if (greetingBufferPath !== undefined) {
+          await hydrateGreetingBufferFromDisk(snapshot.baseUrl);
+          const matched = findFreshGreetingSlot(snapshot.baseUrl, locale);
+          if (matched !== undefined) {
+            // Wajib verifikasi 9Router benar-benar hidup (~10ms) sebelum menyajikan buffer.
+            const health = await probeRouterHealth(snapshot);
+            if (!health.online) {
+              return {
+                ok: false,
+                latencyMs: null,
+                error: health.error,
+              };
+            }
+            const consumed = popFreshGreetingSlot(snapshot.baseUrl, matched.slotLocale);
+            if (consumed !== undefined) {
+              scheduleGreetingRefill(snapshot, locale);
+              return {
+                ok: true,
+                greeting: consumed.greeting,
+                model: consumed.model,
+                latencyMs: health.latencyMs,
+              };
+            }
+          }
 
+          // Jika warmup() saat boot sudah lebih dulu menjalankan generate di background,
+          // tumpangi request yang sedang berjalan agar tidak dobel inferensi.
+          const altLocale: "en" | "id" = locale === "id" ? "en" : "id";
+          const pendingLocale: "en" | "id" | undefined = refillInFlight.has(locale)
+            ? locale
+            : refillInFlight.has(altLocale)
+              ? altLocale
+              : undefined;
+          const pendingRefill =
+            pendingLocale !== undefined ? refillInFlight.get(pendingLocale) : undefined;
+          if (pendingRefill !== undefined && pendingLocale !== undefined) {
+            const started = now();
+            const filled = await pendingRefill;
+            if (filled) {
+              const consumed = popFreshGreetingSlot(snapshot.baseUrl, pendingLocale);
+              if (consumed !== undefined) {
+                scheduleGreetingRefill(snapshot, locale);
+                return {
+                  ok: true,
+                  greeting: consumed.greeting,
+                  model: consumed.model,
+                  latencyMs: Math.max(0, Math.round(now() - started)),
+                };
+              }
+            }
+          }
+        }
+
+        const live = await fetchLiveGreeting(snapshot, locale);
+        if (live.ok) {
+          if (greetingBufferPath !== undefined) {
+            scheduleGreetingRefill(snapshot, locale);
+          }
+          return live;
+        }
+
+        // Bila 9Router merespons secara HTTP (mis. 429/5xx/teks kosong), atau
+        // /api/health membuktikan 9Router sehat meski inferensi LLM timeout,
+        // sajikan fallback statis agar Welcome tidak terkunci. Bila 9Router
+        // benar-benar offline, tetap kembalikan ok:false.
+        if (live.latencyMs !== null) {
+          return {
+            ok: true,
+            greeting: STATIC_FALLBACK_GREETING[locale],
+            model: live.model ?? "fallback",
+            latencyMs: live.latencyMs,
+          };
+        }
+        const health = await probeRouterHealth(snapshot);
+        if (health.online) {
+          return {
+            ok: true,
+            greeting: STATIC_FALLBACK_GREETING[locale],
+            model: live.model ?? "fallback",
+            latencyMs: health.latencyMs,
+          };
+        }
+        return live;
+      })().finally(() => {
+        greetingInFlight.delete(locale);
+      });
+
+      greetingInFlight.set(locale, task);
+      return task;
+    },
+
+    warmup(options?: { locale?: "en" | "id" }): void {
+      if (cacheDir === undefined) return;
       const locale = options?.locale === "id" ? "id" : "en";
-      const { period, weekday } = timeContextLabel(now());
-      const nonce = randomUUID().slice(0, 8);
-      const langInstruction =
-        locale === "id"
-          ? "Write in natural, warm Indonesian."
-          : "Write in natural, warm English.";
-
-      const systemPrompt =
-        "You write the single short welcome headline on the home screen of Colony, a calm local AI coding workshop. " +
-        "Produce ONE fresh, original, inviting question or short thought for a software builder (3 to 7 words). " +
-        "Vary the angle creatively every time (crafting, shipping, refactoring, debugging, exploring ideas, calm focus). " +
-        "Avoid clichés like 'What are we building today?' or 'How can I help?'. " +
-        "Output ONLY the plain headline text — no quotes, no emojis, no markdown, no explanation.";
-
-      const userPrompt = `${langInstruction} Local context: ${weekday} ${period}. Fresh variation seed: ${nonce}.`;
-
-      // Dua transport dicoba berurutan; kegagalan satu transport
-      // (throw/timeout, HTTP non-ok, atau teks kosong) tidak langsung
-      // menyerah — transport berikutnya tetap dicoba. Urutan Anthropic
-      // dulu karena konfigurasi router berbentuk Anthropic
-      // (ANTHROPIC_BASE_URL/token/alias ANTHROPIC_DEFAULT_*_MODEL) dan
-      // 9Router menjawab /v1/messages dengan SSE yang berhasil untuk
-      // model terpilih, sedangkan /chat/completions pada model yang sama
-      // dapat gagal HTTP setelah jauh melampaui timeout greeting.
-      type AttemptOutcome =
-        | { kind: "text"; text: string }
-        | { kind: "http"; status: number }
-        | { kind: "threw" };
-      const attempt = async (call: () => Promise<Response>): Promise<AttemptOutcome> => {
+      void (async () => {
+        let snapshot: SettingsSnapshot;
         try {
-          const response = await call();
-          if (!response.ok) return { kind: "http", status: response.status };
-          return { kind: "text", text: extractGreetingText(await response.text()) };
+          snapshot = await readSnapshot();
         } catch {
-          return { kind: "threw" };
+          return;
         }
-      };
-      const latencyNow = (): number => Math.max(0, Math.round(now() - started));
-
-      // 1. Jalur utama: Anthropic POST /v1/messages (JSON atau SSE)
-      const anthropic = await attempt(() =>
-        fetchImpl(`${v1Base}/messages`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "anthropic-version": "2023-06-01",
-            ...(snapshot.token !== undefined ? { "x-api-key": snapshot.token } : {}),
-            ...authHeaders(snapshot),
-          },
-          body: JSON.stringify({
-            model: modelId,
-            max_tokens: 96,
-            temperature: 1.0,
-            system: systemPrompt,
-            messages: [{ role: "user", content: userPrompt }],
-          }),
-          signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
-        }),
-      );
-      if (anthropic.kind === "text") {
-        const greeting = sanitizeGreetingText(anthropic.text);
-        if (greeting) {
-          return { ok: true, greeting, model: modelId, latencyMs: latencyNow() };
+        await Promise.all([
+          hydrateModelsCacheFromDisk(snapshot.baseUrl),
+          hydrateGreetingBufferFromDisk(snapshot.baseUrl),
+        ]);
+        if (peekFreshGreetingSlot(snapshot.baseUrl, locale) === undefined) {
+          const health = await probeRouterHealth(snapshot);
+          if (health.online) {
+            scheduleGreetingRefill(snapshot, locale);
+          }
         }
-      }
-
-      // 2. Fallback: OpenAI-compatible POST /v1/chat/completions (JSON atau SSE)
-      const openAi = await attempt(() =>
-        fetchImpl(`${v1Base}/chat/completions`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...authHeaders(snapshot),
-          },
-          body: JSON.stringify({
-            model: modelId,
-            temperature: 1.05,
-            max_tokens: 96,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-          }),
-          signal: AbortSignal.timeout(GREETING_TIMEOUT_MS),
-        }),
-      );
-      if (openAi.kind === "text") {
-        const greeting = sanitizeGreetingText(openAi.text);
-        if (greeting) {
-          return { ok: true, greeting, model: modelId, latencyMs: latencyNow() };
-        }
-      }
-
-      const httpStatus =
-        openAi.kind === "http" ? openAi.status : anthropic.kind === "http" ? anthropic.status : undefined;
-      if (httpStatus !== undefined) {
-        return {
-          ok: false,
-          model: modelId,
-          latencyMs: latencyNow(),
-          error: `9Router merespons HTTP ${String(httpStatus)}`,
-        };
-      }
-      if (anthropic.kind === "text" || openAi.kind === "text") {
-        return {
-          ok: false,
-          model: modelId,
-          latencyMs: latencyNow(),
-          error: "9Router mengembalikan teks greeting kosong",
-        };
-      }
-      return {
-        ok: false,
-        model: modelId,
-        latencyMs: null,
-        error: "9Router tidak dapat dijangkau",
-      };
+      })().catch(() => undefined);
     },
   };
 }
