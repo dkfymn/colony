@@ -6,7 +6,7 @@
  *
  * Environment jsdom hanya untuk file ini; konfigurasi global tidak diubah.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App, { CommandPalette } from "../App";
 import { useStore } from "../store/useStore";
@@ -1663,6 +1663,81 @@ describe("clean UI layout verification", () => {
       const items = state.timelines[state.activeSessionId] ?? [];
       expect(items.some((i) => i.kind === "user")).toBe(true);
     });
+  });
+  it("side panel Welcome: tanpa sesi aktif tidak memakai badge/badge proyek pertama", () => {
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      workspaces: [{ path: "/tmp/ai-short", name: "ai-short" }],
+      gitStatus: {
+        cwd: "/tmp/ai-short",
+        isGit: true,
+        branch: "main",
+        ahead: 0,
+        behind: 0,
+        files: Array.from({ length: 120 }, (_, i) => ({
+          path: `src/file-${i}.ts`,
+          status: "M" as const,
+          staged: false,
+          additions: 1,
+          deletions: 0,
+        })),
+      },
+      fileTree: {
+        cwd: "/tmp/ai-short",
+        entries: [
+          { kind: "file", name: "README.md", path: "README.md" },
+          { kind: "file", name: "AGENTS.md", path: "AGENTS.md" },
+        ],
+        truncated: false,
+      },
+      transparentLogs: [
+        { id: "log-1", kind: "tool", title: "npm test", sessionId: "sesi-lama", at: "2026-01-01T00:00:00.000Z" },
+      ],
+      inspectorTab: "home",
+    } as never);
+    const { container } = render(<Inspector />);
+    const review = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.trim().startsWith("Review"),
+    );
+    expect(review).toBeDefined();
+    expect(review!.textContent?.trim()).toBe("Review");
+    expect(container.querySelector('[aria-label="Artifacts"]')!.textContent).toContain("0");
+    expect(container.querySelector('[aria-label="Background Tasks"]')!.textContent).toContain("0");
+    expect(container.querySelector('[aria-label="Side Questions"]')!.textContent).toContain("0");
+  });
+
+  it("side panel: tab dan Side Questions disimpan per sesi, tidak bocor antar sesi", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "sA", cwd: "/tmp/proj-a", title: "Sesi A", status: "idle", updatedLabel: "now" },
+        { sessionId: "sB", cwd: "/tmp/proj-b", title: "Sesi B", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "sA",
+      timelines: { sA: [], sB: [] },
+      inspectorTab: "home",
+    });
+    const { container } = render(<Inspector />);
+    const quickAction = (label: string) =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!;
+    fireEvent.click(quickAction("Terminal"));
+    const tabs = () => container.querySelector('[aria-label="Side panel tabs"]')!.textContent ?? "";
+    const questions = () => container.querySelector('[aria-label="Side Questions"]')!.textContent ?? "";
+    expect(tabs()).toContain("Terminal");
+    act(() => useStore.getState().setInspectorTab("home"));
+    fireEvent.click(quickAction("Side Question"));
+    expect(tabs()).toContain("Side Question");
+    act(() => useStore.getState().setInspectorTab("home"));
+    expect(questions()).toContain("1");
+
+    act(() => useStore.getState().setActiveSession("sB"));
+    expect(tabs()).not.toContain("Terminal");
+    expect(questions()).toContain("0");
+
+    act(() => useStore.getState().setActiveSession("sA"));
+    expect(tabs()).toContain("Terminal");
+    act(() => useStore.getState().setInspectorTab("home"));
+    expect(questions()).toContain("1");
   });
 });
 

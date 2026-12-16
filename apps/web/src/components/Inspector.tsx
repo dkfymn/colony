@@ -35,7 +35,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { client, useStore, type InspectorTab } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
-import type { FileTreeNode, GitChangedFile } from "../lib/transport/types";
+import { isNoProjectCwd, type FileTreeNode, type GitChangedFile } from "../lib/transport/types";
 import { LivePreviewTab } from "./LivePreviewTab";
 import { PanelRightIcon } from "./PanelToggleIcons";
 import { SideChatTab } from "./SideChatTab";
@@ -47,8 +47,15 @@ import { TransparentLogsTab } from "./TransparentLogsTab";
 
 function useActiveCwd(): string {
   return useStore((s) => {
+    // Welcome / tanpa sesi aktif: tidak ada proyek — jangan fallback ke
+    // workspaces[0] supaya panel kanan tidak memuat data proyek lain.
+    if (!s.activeSessionId) return "";
     const active = s.sessions.find((x) => x.sessionId === s.activeSessionId);
-    return active?.cwd || s.newSessionOptions.cwd || s.workspaces[0]?.path || "";
+    const cwd = active?.cwd?.trim() ?? "";
+    if (!cwd) return "";
+    // Sesi "No Project" juga dianggap tanpa proyek: jangan baca git/file
+    // dari root folder atau proyek lain.
+    return isNoProjectCwd(cwd, s.allowedRoots) ? "" : cwd;
   });
 }
 
@@ -303,7 +310,7 @@ function DiffTab({ mode }: { mode: "unified" | "split" }) {
       {/* Daftar file berubah */}
       <div className="max-h-[200px] shrink-0 overflow-y-auto border-b border-line px-2 py-2">
         <div className="flex items-center gap-1 px-1 pb-1">
-          <span className="flex-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-ink3">
+          <span className="flex-1 text-[10px] font-medium text-ink3">
             Changed files ({files.length})
           </span>
           <button
@@ -1425,6 +1432,23 @@ interface SideQuestionThread {
   title: string;
 }
 
+/* State panel kanan milik satu sesi; Welcome memakai key "__welcome__". */
+export const WELCOME_PANEL_KEY = "__welcome__";
+interface PanelSessionState {
+  openTabs: DynamicPanelTab[];
+  activeTabId: string | null;
+  sideQuestions: SideQuestionThread[];
+  diffMode: "unified" | "split";
+  query: string;
+}
+const EMPTY_PANEL_STATE: PanelSessionState = {
+  openTabs: [],
+  activeTabId: null,
+  sideQuestions: [],
+  diffMode: "unified",
+  query: "",
+};
+
 function storeTabToDynamicKind(tab: InspectorTab): DynamicTabKind | null {
   switch (tab) {
     case "diff":
@@ -1555,14 +1579,35 @@ export function Inspector({
   const activeSessionId = useStore((s) => s.activeSessionId);
   const activeTimeline = useStore((s) => s.timelines[s.activeSessionId]);
 
-  const [openTabs, setOpenTabs] = useState<DynamicPanelTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [sideQuestions, setSideQuestions] = useState<SideQuestionThread[]>([]);
-  const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
-  const [query, setQuery] = useState("");
+  const [panelStates, setPanelStates] = useState<Record<string, PanelSessionState>>({});
+  const panelKey = activeSessionId || WELCOME_PANEL_KEY;
+  const panel = panelStates[panelKey] ?? EMPTY_PANEL_STATE;
+  const { openTabs, activeTabId, sideQuestions, diffMode, query } = panel;
   const [showAllTasks, setShowAllTasks] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const lastPanelKeyRef = useRef(panelKey);
+  const pendingRestoreRef = useRef(false);
+
+  // Semua state panel dikunci per sesi. Welcome memakai key khusus supaya
+  // tab, query, mode diff, dan Side Questions tidak bocor antar sesi.
+  const updatePanel = (
+    updater: (prev: PanelSessionState) => Partial<PanelSessionState> | null,
+  ) => {
+    setPanelStates((prev) => {
+      const cur = prev[panelKey] ?? EMPTY_PANEL_STATE;
+      const patch = updater(cur);
+      if (!patch) return prev;
+      return { ...prev, [panelKey]: { ...cur, ...patch } };
+    });
+  };
+
+  const setQuery = (value: string) => updatePanel(() => ({ query: value }));
+  const setDiffMode = (mode: PanelSessionState["diffMode"]) =>
+    updatePanel(() => ({ diffMode: mode }));
+
+  const savedActiveTab = (state: PanelSessionState | undefined) =>
+    state?.activeTabId ? state.openTabs.find((t) => t.id === state.activeTabId) ?? null : null;
 
   const openOrFocusDynamicTab = (
     kind: DynamicTabKind,
@@ -1570,83 +1615,102 @@ export function Inspector({
   ) => {
     const id = opts?.id ?? (opts?.forceNew ? `${kind}-${Date.now()}` : `tab-${kind}`);
     const label = opts?.label ?? defaultLabelForKind(kind);
-    setOpenTabs((prev) => {
-      const existingIdx = prev.findIndex((t) => t.id === id);
+    updatePanel((prev) => {
+      const existingIdx = prev.openTabs.findIndex((t) => t.id === id);
       if (existingIdx >= 0) {
-        const next = [...prev];
+        const next = [...prev.openTabs];
         next[existingIdx] = {
           ...next[existingIdx]!,
           label,
           ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}),
         };
-        return next;
+        return { openTabs: next, activeTabId: id };
       }
-      return [
-        ...prev,
-        { id, kind, label, ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}) },
-      ];
+      return {
+        openTabs: [
+          ...prev.openTabs,
+          { id, kind, label, ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}) },
+        ],
+        activeTabId: id,
+      };
     });
-    setActiveTabId(id);
     setTab(dynamicKindToStoreTab(kind));
   };
 
+  // Pindah sesi: pulihkan tab aktif milik sesi tujuan (atau Home), jangan
+  // membawa tab sesi sebelumnya.
+  useEffect(() => {
+    if (lastPanelKeyRef.current === panelKey) return;
+    lastPanelKeyRef.current = panelKey;
+    const savedTab = savedActiveTab(panelStates[panelKey]);
+    const target: InspectorTab = savedTab ? dynamicKindToStoreTab(savedTab.kind) : "home";
+    pendingRestoreRef.current = tab !== target;
+    setTab(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelKey]);
+
   // Sync external store navigation (Ctrl+J Terminal, Ctrl+; Side Question, SwarmBoard Review, etc.)
   useEffect(() => {
+    if (lastPanelKeyRef.current !== panelKey) return;
+    if (pendingRestoreRef.current) {
+      const savedTab = savedActiveTab(panelStates[panelKey]);
+      const expected: InspectorTab = savedTab ? dynamicKindToStoreTab(savedTab.kind) : "home";
+      // Tab lama dari sesi sebelumnya: tunggu efek pemulihan di atas.
+      if (tab !== expected) return;
+      pendingRestoreRef.current = false;
+    }
     if (tab === "home") {
-      setActiveTabId(null);
+      if (activeTabId !== null) updatePanel(() => ({ activeTabId: null }));
       return;
     }
     const kind = storeTabToDynamicKind(tab);
     if (!kind) return;
-    setOpenTabs((prev) => {
-      if (activeTabId && prev.some((t) => t.id === activeTabId && t.kind === kind)) {
-        return prev;
-      }
-      const existing = prev.find((t) => t.kind === kind);
-      if (existing) {
-        setActiveTabId(existing.id);
-        return prev;
-      }
-      const nextTab: DynamicPanelTab = {
-        id: `tab-${kind}`,
-        kind,
-        label: kind === "files" && selectedFile ? (selectedFile.path.split("/").pop() ?? "Files") : defaultLabelForKind(kind),
-        ...(kind === "files" && selectedFile ? { filePath: selectedFile.path } : {}),
-      };
-      setActiveTabId(nextTab.id);
-      return [...prev, nextTab];
-    });
-  }, [tab, activeTabId, selectedFile]);
+    if (activeTabId && openTabs.some((t) => t.id === activeTabId && t.kind === kind)) return;
+    const existing = openTabs.find((t) => t.kind === kind);
+    if (existing) {
+      updatePanel(() => ({ activeTabId: existing.id }));
+      return;
+    }
+    const nextTab: DynamicPanelTab = {
+      id: `tab-${kind}`,
+      kind,
+      label: kind === "files" && selectedFile ? (selectedFile.path.split("/").pop() ?? "Files") : defaultLabelForKind(kind),
+      ...(kind === "files" && selectedFile ? { filePath: selectedFile.path } : {}),
+    };
+    updatePanel((prev) => ({ openTabs: [...prev.openTabs, nextTab], activeTabId: nextTab.id }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, activeTabId, selectedFile, panelKey, openTabs]);
 
   // Keep active file tab label updated when user clicks files inside FilesTab
   useEffect(() => {
     if (!selectedFile) return;
     const base = selectedFile.path.split("/").pop() ?? selectedFile.path;
-    setOpenTabs((prev) =>
-      prev.map((t) =>
+    if (!activeTabId || !openTabs.some((t) => t.id === activeTabId && t.kind === "files")) return;
+    updatePanel((prev) => ({
+      openTabs: prev.openTabs.map((t) =>
         t.id === activeTabId && t.kind === "files"
           ? { ...t, label: base, filePath: selectedFile.path }
           : t,
       ),
-    );
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedFile, activeTabId]);
 
   const closeDynamicTab = (id: string) => {
-    setOpenTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === id);
-      if (idx < 0) return prev;
-      const next = prev.filter((t) => t.id !== id);
-      if (activeTabId === id) {
+    updatePanel((prev) => {
+      const idx = prev.openTabs.findIndex((t) => t.id === id);
+      if (idx < 0) return null;
+      const next = prev.openTabs.filter((t) => t.id !== id);
+      if (prev.activeTabId === id) {
         const fallback = next[Math.min(idx, next.length - 1)] ?? null;
         if (fallback) {
-          setActiveTabId(fallback.id);
           setTab(dynamicKindToStoreTab(fallback.kind));
-        } else {
-          setActiveTabId(null);
-          setTab("home");
+          return { openTabs: next, activeTabId: fallback.id };
         }
+        setTab("home");
+        return { openTabs: next, activeTabId: null };
       }
-      return next;
+      return { openTabs: next };
     });
   };
 
@@ -1659,6 +1723,9 @@ export function Inspector({
       filePath,
     });
   };
+
+  const setSideQuestions = (next: SideQuestionThread[]) =>
+    updatePanel(() => ({ sideQuestions: next }));
 
   const openNewSideQuestion = (existing?: SideQuestionThread) => {
     if (existing) {
@@ -1673,7 +1740,7 @@ export function Inspector({
       id: `sq-${Date.now()}`,
       title: num === 1 ? "Side Question" : `Side Question ${num}`,
     };
-    setSideQuestions((prev) => [thread, ...prev]);
+    setSideQuestions([thread, ...sideQuestions]);
     openOrFocusDynamicTab("side_question", {
       id: thread.id,
       label: thread.title,
@@ -1682,6 +1749,7 @@ export function Inspector({
 
   // Artifacts: markdown docs & project instruction files
   const artifacts = useMemo(() => {
+    if (!activeCwd) return [];
     const seen = new Set<string>();
     const list: Array<{ path: string; title: string }> = [];
     const flatFiles = flattenFileNodes(fileTree?.entries ?? []);
@@ -1723,6 +1791,8 @@ export function Inspector({
       tasks.push({ id: item.toolUseId, label, status: item.status });
     }
     for (let i = transparentLogs.length - 1; i >= 0; i -= 1) {
+      // Log transparan terikat sesi; di Welcome jangan tampilkan sisa sesi lain.
+      if (!activeSessionId) break;
       const log = transparentLogs[i];
       if (!log) continue;
       const key = `log-${log.id}`;
@@ -1734,7 +1804,8 @@ export function Inspector({
   }, [activeTimeline, transparentLogs]);
 
   const q = query.trim().toLowerCase();
-  const changedCount = gitStatus?.files.length ?? 0;
+  // Tanpa proyek aktif (Welcome / No Project) tidak ada diff untuk dihitung.
+  const changedCount = activeCwd ? (gitStatus?.files.length ?? 0) : 0;
 
   const quickActions = [
     {
@@ -1794,11 +1865,11 @@ export function Inspector({
   const visibleTasks = showAllTasks ? filteredTasks : filteredTasks.slice(0, 4);
 
   const matchingWorkspaceFiles = useMemo(() => {
-    if (!q) return [];
+    if (!q || !activeCwd) return [];
     return flattenFileNodes(fileTree?.entries ?? [])
       .filter((f) => f.path.toLowerCase().includes(q))
       .slice(0, 6);
-  }, [fileTree, q]);
+  }, [fileTree, q, activeCwd]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1854,7 +1925,7 @@ export function Inspector({
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTabId(item.id);
+                    updatePanel(() => ({ activeTabId: item.id }));
                     if (item.kind === "files" && item.filePath && activeCwd) {
                       void openWorkspaceFile(item.filePath, activeCwd);
                     }
@@ -1886,7 +1957,7 @@ export function Inspector({
           <button
             type="button"
             onClick={() => {
-              setActiveTabId(null);
+              updatePanel(() => ({ activeTabId: null }));
               setTab("home");
               requestAnimationFrame(() => searchInputRef.current?.focus());
             }}
@@ -1997,7 +2068,7 @@ export function Inspector({
                   />
                   <div
                     role="menu"
-                    className="absolute right-0 top-full z-30 mt-1 w-44 rounded-xl border border-line2 bg-surface p-1 shadow-[0_12px_28px_rgba(0,0,0,0.45)]"
+                    className="absolute right-0 top-full z-30 mt-1 w-44 rounded-xl border border-line2 bg-surface p-1 pop-shadow"
                   >
                     <button
                       type="button"
@@ -2021,8 +2092,7 @@ export function Inspector({
                         role="menuitem"
                         onClick={() => {
                           setMenuOpen(false);
-                          setOpenTabs([]);
-                          setActiveTabId(null);
+                          updatePanel(() => ({ openTabs: [], activeTabId: null }));
                           setTab("home");
                         }}
                         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink2 hover:bg-hov hover:text-ink"

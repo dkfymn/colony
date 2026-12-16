@@ -78,6 +78,7 @@ import type {
   VerifyRunResult,
   WorkspaceFolder,
 } from "../lib/transport/types";
+import { isNoProjectCwd } from "../lib/transport/types";
 
 /* ------------------------------------------------------------------ */
 /* Timeline items                                                      */
@@ -227,6 +228,45 @@ let uidSeq = 0;
 function uid(prefix: string): string {
   uidSeq += 1;
   return `${prefix}-${Date.now()}-${uidSeq}`;
+}
+
+const TITLE_STOPWORDS = new Set([
+  // ID
+  "yang", "dan", "di", "ke", "dari", "untuk", "dengan", "adalah", "ini", "itu", "pada", "sebagai", "agar",
+  "supaya", "karena", "tentang", "tolong", "buatkan", "buatkanlah", "bikinkan", "buatlah", "buat", "tuliskan",
+  "tulis", "jelaskan", "bantu", "bisakah", "dapatkah", "mau", "ingin", "saya", "aku", "kamu", "kami", "kita",
+  "mereka", "dia", "nya", "sekali", "sangat", "juga", "ada", "akan", "bisa", "ya", "dong", "lah", "kah",
+  "bagaimana", "gimana", "kenapa", "mengapa", "kapan", "dimana", "di mana",
+  // EN
+  "the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "about", "how", "what", "why",
+  "when", "is", "are", "was", "were", "be", "been", "do", "does", "did", "can", "could", "would", "you", "i",
+  "me", "my", "we", "our", "it", "this", "that", "these", "those", "there", "here", "please", "kindly",
+  "tell", "give", "show", "describe", "explain", "write", "make", "create", "help", "want", "need",
+]);
+
+/**
+ * Ringkasan judul sesi: kata bermakna dari pesan pertama (maks. 6 kata / 48
+ * karakter), bukan kalimat pertama mentah. Filler dan kata tugas dibuang agar
+ * judul tetap terbaca sebagai topik chat.
+ */
+export function summarizeSessionTitle(text: string): string {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "New session";
+  const contentWords = cleaned
+    .split(" ")
+    .map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .filter((w) => w.length > 0 && !TITLE_STOPWORDS.has(w.toLowerCase().replace(/[^a-z0-9]/g, "")));
+  const picked = (contentWords.length > 0 ? contentWords : cleaned.split(" ")).slice(0, 6);
+  let title = picked.join(" ");
+  if (title.length > 48) {
+    title = title.slice(0, 48).replace(/\s+\S*$/, "").trim();
+  }
+  if (contentWords.length > 6 || title.length < picked.join(" ").length) title = `${title}…`;
+  return title || "New session";
 }
 
 function initialTheme(): Theme {
@@ -732,6 +772,13 @@ interface StoreState {
   triggerPreviewReload(): void;
   updateNotificationSettings(patch: Partial<DesktopNotifySettings>): void;
   newSession(cwdOverride?: string): Promise<string | null>;
+  /**
+   * Versi tertunda dari newSession untuk tombol UI: hanya membuka layar
+   * draft kosong (Welcome). Sesi nyata di server/BE dibuat oleh sendMessage
+   * saat pesan pertama dikirim, agar klik New Session berulang tidak
+   * menumpuk sesi kosong. cwdOverride bila diberikan mengganti cwd opsi.
+   */
+  openDraftSession(cwdOverride?: string): void;
   deleteSession(sessionId: string): Promise<void>;
   renameSession(sessionId: string, title: string): Promise<void>;
   setNewSessionOptions(patch: Partial<NewSessionOptions>): void;
@@ -788,8 +835,8 @@ interface StoreState {
   refreshMemories(cwdOverride?: string): Promise<void>;
   saveMemory(input: Omit<SaveMemoryInput, "cwd">): Promise<boolean>;
   deleteMemory(id: string, scope: MemoryScope): Promise<void>;
-  refreshHooks(cwdOverride?: string): Promise<void>;
-  saveHook(input: Omit<SaveUserHookInput, "cwd"> & { projectScoped?: boolean }): Promise<void>;
+  refreshHooks(): Promise<void>;
+  saveHook(input: Omit<SaveUserHookInput, "cwd">): Promise<void>;
   deleteHook(hookId: string): Promise<void>;
   runSubagent(role: SubagentRole, prompt: string): Promise<void>;
   clearSubagentResults(): void;
@@ -907,6 +954,35 @@ function closeMobileDrawers(): Partial<StoreState> {
 function activeCwdOf(state: StoreState): string {
   const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
   return active?.cwd || state.newSessionOptions.cwd || state.workspaces[0]?.path || "";
+}
+
+/** cwd proyek sesi aktif; "" untuk Welcome atau sesi No Project. */
+function activeProjectCwdOf(state: StoreState): string {
+  if (!state.activeSessionId) return "";
+  const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+  const cwd = active?.cwd?.trim() ?? "";
+  if (!cwd) return "";
+  return isNoProjectCwd(cwd, state.allowedRoots) ? "" : cwd;
+}
+
+/**
+ * Data panel kanan terikat sesi/proyek. Setiap pergantian sesi menaikkan epoch
+ * agar respons async lama (git/file/log) tidak menimpa data sesi baru.
+ */
+let sessionDataEpoch = 0;
+
+function clearSessionPanelData(): Partial<StoreState> {
+  sessionDataEpoch += 1;
+  return {
+    gitStatus: null,
+    gitDiffs: {},
+    gitLoading: false,
+    fileTree: null,
+    filesLoading: false,
+    selectedFile: null,
+    transparentLogs: [],
+    transparentLogsLoading: false,
+  };
 }
 
 const swarmSubscriptions = new Map<string, () => void>();
@@ -1486,18 +1562,23 @@ export const useStore = create<StoreState>()((set, get) => ({
       projectsPageOpen: false,
       unreadSessionIds: s.unreadSessionIds.filter((x) => x !== id),
       openTabIds: id && !s.openTabIds.includes(id) ? [...s.openTabIds, id] : s.openTabIds,
+      ...clearSessionPanelData(),
       ...closeMobileDrawers(),
     }));
     if (resolveBackendMode() !== "mock") {
       const target = get().sessions.find((s) => s.sessionId === id);
-      if (target?.cwd) {
-        void get().refreshGitStatus(target.cwd);
-        void get().refreshFileTree(target.cwd);
-        void get().refreshProjectSafetyPolicy(target.cwd);
-        void get().refreshCommandsAndSkills(target.cwd);
-        void get().refreshAgents(target.cwd);
-        void get().refreshUnifiedCommands(target.cwd);
-        void get().refreshSkillIndex(target.cwd);
+      const cwd = target?.cwd?.trim() ?? "";
+      // Refresh hanya untuk sesi dengan cwd proyek nyata. Sesi No Project /
+      // Welcome tidak memuat git, file tree, atau data proyek lain.
+      const projectCwd = cwd && !isNoProjectCwd(cwd, get().allowedRoots) ? cwd : "";
+      if (projectCwd) {
+        void get().refreshGitStatus(projectCwd);
+        void get().refreshFileTree(projectCwd);
+        void get().refreshProjectSafetyPolicy(projectCwd);
+        void get().refreshCommandsAndSkills(projectCwd);
+        void get().refreshAgents(projectCwd);
+        void get().refreshUnifiedCommands(projectCwd);
+        void get().refreshSkillIndex(projectCwd);
       }
       if (id) {
         ensureSubscribed(id);
@@ -1652,19 +1733,22 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
 
   closeTab(sessionId) {
-    set((s) => {
-      const nextTabs = s.openTabIds.filter((tid) => tid !== sessionId);
-      let nextActive = s.activeSessionId;
-      if (s.activeSessionId === sessionId) {
-        const idx = s.openTabIds.indexOf(sessionId);
-        nextActive = nextTabs[Math.max(0, idx - 1)] ?? nextTabs[0] ?? "";
-      }
-      return { openTabIds: nextTabs, activeSessionId: nextActive };
+    const s = get();
+    const nextTabs = s.openTabIds.filter((tid) => tid !== sessionId);
+    let nextActive = s.activeSessionId;
+    if (s.activeSessionId === sessionId) {
+      const idx = s.openTabIds.indexOf(sessionId);
+      nextActive = nextTabs[Math.max(0, idx - 1)] ?? nextTabs[0] ?? "";
+    }
+    set({
+      openTabIds: nextTabs,
+      activeSessionId: nextActive,
+      ...(nextActive !== s.activeSessionId ? clearSessionPanelData() : {}),
     });
   },
 
   openNewTab() {
-    set({ activeSessionId: "", ...closeMobileDrawers() });
+    set({ activeSessionId: "", ...clearSessionPanelData(), ...closeMobileDrawers() });
   },
 
   addImageAttachment(draftKey, img) {
@@ -1823,11 +1907,14 @@ export const useStore = create<StoreState>()((set, get) => ({
       set({ transparentLogs: [] });
       return;
     }
+    const epoch = sessionDataEpoch;
     set({ transparentLogsLoading: true });
     try {
       const res = await client.getTransparentLogs(sid);
+      if (epoch !== sessionDataEpoch) return;
       set({ transparentLogs: res.entries, transparentLogsLoading: false });
     } catch {
+      if (epoch !== sessionDataEpoch) return;
       set({ transparentLogsLoading: false });
     }
   },
@@ -1851,14 +1938,8 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
 
   setNewSessionOptions(patch) {
-    set((state) => {
-      const next = { ...state.newSessionOptions, ...patch };
-      // cwd kosong tidak valid: pertahankan nilai lama jika sudah ada.
-      if (typeof next.cwd !== "string" || next.cwd.trim() === "") {
-        next.cwd = state.newSessionOptions.cwd;
-      }
-      return { newSessionOptions: next };
-    });
+    // cwd kosong VALID: berarti mode No Project (chat tanpa folder proyek).
+    set((state) => ({ newSessionOptions: { ...state.newSessionOptions, ...patch } }));
     if (patch.cwd && resolveBackendMode() !== "mock") {
       void get().refreshGitStatus(patch.cwd);
       void get().refreshFileTree(patch.cwd);
@@ -1866,13 +1947,43 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
   },
 
+  openDraftSession(cwdOverride) {
+    if (cwdOverride !== undefined) {
+      get().setNewSessionOptions({ cwd: cwdOverride });
+    }
+    set((s) => ({
+      activeSessionId: "",
+      toolPage: null,
+      projectPagePath: null,
+      projectsPageOpen: false,
+      swarmBoardOpen: false,
+      openTabIds: s.openTabIds,
+      ...closeMobileDrawers(),
+    }));
+  },
+
   async newSession(cwdOverride) {
     const state = get();
     const options = state.newSessionOptions;
-    const cwd = (cwdOverride ?? options.cwd ?? state.workspaces[0]?.path ?? "").trim();
-    if (cwd === "") {
-      set({ actionError: "Pilih folder proyek terlebih dahulu (klik Open Folder atau pilih dari daftar)." });
-      return null;
+    const explicitCwd = cwdOverride?.trim() || options.cwd?.trim() || "";
+    const noProject = explicitCwd === "";
+    let cwd = explicitCwd;
+    if (noProject) {
+      // Chat tanpa folder: BE mewajibkan cwd di dalam allowed roots, jadi FE
+      // memakai allowed root itu sendiri (bukan folder proyek mana pun).
+      // Fallback terakhir: induk workspace pertama.
+      const firstWs = state.workspaces[0]?.path?.trim() ?? "";
+      const wsParent = firstWs.includes("/")
+        ? firstWs.slice(0, firstWs.lastIndexOf("/")) || "/"
+        : "";
+      cwd = state.allowedRoots[0]?.trim() || wsParent;
+      if (cwd === "") {
+        set({
+          actionError:
+            "Belum ada allowed root dari server untuk chat tanpa proyek. Buka folder proyek terlebih dahulu.",
+        });
+        return null;
+      }
     }
     const input: {
       cwd: string;
@@ -1914,7 +2025,8 @@ export const useStore = create<StoreState>()((set, get) => ({
         openTabIds: s.openTabIds.includes(result.sessionId)
           ? s.openTabIds
           : [...s.openTabIds, result.sessionId],
-        newSessionOptions: { ...s.newSessionOptions, cwd: result.cwd },
+        // Mode No Project tetap kosong agar chat berikutnya juga tanpa folder.
+        newSessionOptions: { ...s.newSessionOptions, cwd: noProject ? "" : result.cwd },
         ...closeMobileDrawers(),
       }));
       if (resolveBackendMode() !== "mock") {
@@ -1953,6 +2065,7 @@ export const useStore = create<StoreState>()((set, get) => ({
         timelines,
         activeSessionId,
         openTabIds,
+        ...(activeSessionId !== s.activeSessionId ? clearSessionPanelData() : {}),
         pinnedSessionIds: s.pinnedSessionIds.filter((id) => id !== sessionId),
         unreadSessionIds: s.unreadSessionIds.filter((id) => id !== sessionId),
       };
@@ -2067,8 +2180,15 @@ export const useStore = create<StoreState>()((set, get) => ({
           : validExistingTabs;
       return { sessions, timelines, activeSessionId, openTabIds };
     });
-    for (const summary of summaries) {
-      ensureSubscribed(summary.sessionId);
+    if (typeof client.subscribeAllEvents === "function") {
+      // Mode HTTP: SATU koneksi SSE multiplex (GET /v1/events) untuk semua
+      // sesi — langganan per sesi akan menghabiskan 6 slot koneksi
+      // HTTP/1.1 browser dan membuat POST pesan antre selamanya.
+      ensureGlobalSubscribed();
+    } else {
+      for (const summary of summaries) {
+        ensureSubscribed(summary.sessionId);
+      }
     }
     const active = get().sessions.find((s) => s.sessionId === get().activeSessionId);
     if (active?.cwd && mode !== "mock") {
@@ -2082,15 +2202,11 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (typeof client.listWorkspaces !== "function") return;
     try {
       const res = await client.listWorkspaces();
-      const firstPath = res.workspaces[0]?.path ?? res.allowedRoots[0] ?? "";
-      set((s) => ({
+      // cwd TIDAK diisi otomatis: default sesi baru adalah No Project.
+      set({
         workspaces: res.workspaces,
         allowedRoots: res.allowedRoots,
-        newSessionOptions:
-          s.newSessionOptions.cwd.trim() === "" && firstPath !== ""
-            ? { ...s.newSessionOptions, cwd: firstPath }
-            : s.newSessionOptions,
-      }));
+      });
       const cwd = activeCwdOf(get());
       if (cwd) {
         void get().refreshGitStatus(cwd);
@@ -2146,11 +2262,14 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (typeof client.getGitStatus !== "function") return;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
     if (!cwd) return;
+    const epoch = sessionDataEpoch;
     set({ gitLoading: true });
     try {
       const status = await client.getGitStatus(cwd);
+      if (epoch !== sessionDataEpoch) return;
       set({ gitStatus: status, gitLoading: false });
     } catch {
+      if (epoch !== sessionDataEpoch) return;
       set({ gitLoading: false });
     }
   },
@@ -2224,11 +2343,14 @@ export const useStore = create<StoreState>()((set, get) => ({
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
     if (!cwd) return;
     const hidden = showHidden ?? get().showHiddenFiles;
+    const epoch = sessionDataEpoch;
     set({ filesLoading: true, showHiddenFiles: hidden });
     try {
       const tree = await client.listWorkspaceFiles(cwd, hidden);
+      if (epoch !== sessionDataEpoch) return;
       set({ fileTree: tree, filesLoading: false });
     } catch {
+      if (epoch !== sessionDataEpoch) return;
       set({ filesLoading: false });
     }
   },
@@ -2237,10 +2359,13 @@ export const useStore = create<StoreState>()((set, get) => ({
     if (typeof client.readWorkspaceFile !== "function") return;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
     if (!cwd) return;
+    const epoch = sessionDataEpoch;
     try {
       const content = await client.readWorkspaceFile(cwd, path);
+      if (epoch !== sessionDataEpoch) return;
       set({ selectedFile: content });
     } catch (err) {
+      if (epoch !== sessionDataEpoch) return;
       set({ actionError: err instanceof Error ? err.message : "Gagal membaca file" });
     }
   },
@@ -2368,10 +2493,10 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   async refreshProjectSafetyPolicy(cwdOverride) {
     if (typeof client.getProjectSafetyPolicy !== "function") return;
+    // Kebijakan keamanan global: tetap dimuat walau tidak ada proyek aktif.
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return;
     try {
-      const policy = await client.getProjectSafetyPolicy(cwd);
+      const policy = await client.getProjectSafetyPolicy(cwd || undefined);
       set({ projectSafetyPolicy: policy });
     } catch {
       // abaikan
@@ -2381,9 +2506,13 @@ export const useStore = create<StoreState>()((set, get) => ({
   async addProjectSafetyRule(actionClass, pattern, behavior, cwdOverride) {
     if (typeof client.addProjectSafetyRule !== "function") return;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return;
     try {
-      const policy = await client.addProjectSafetyRule({ cwd, actionClass, pattern, behavior });
+      const policy = await client.addProjectSafetyRule({
+        ...(cwd ? { cwd } : {}),
+        actionClass,
+        pattern,
+        behavior,
+      } as Parameters<typeof client.addProjectSafetyRule>[0]);
       set({ projectSafetyPolicy: policy });
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan aturan keamanan" });
@@ -2393,9 +2522,8 @@ export const useStore = create<StoreState>()((set, get) => ({
   async deleteProjectSafetyRule(ruleId, cwdOverride) {
     if (typeof client.deleteProjectSafetyRule !== "function") return;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return;
     try {
-      const policy = await client.deleteProjectSafetyRule(cwd, ruleId);
+      const policy = await client.deleteProjectSafetyRule(cwd || undefined, ruleId);
       set({ projectSafetyPolicy: policy });
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : "Gagal menghapus aturan keamanan" });
@@ -2405,9 +2533,11 @@ export const useStore = create<StoreState>()((set, get) => ({
   async updateProjectSafetyFlags(patch, cwdOverride) {
     if (typeof client.updateProjectSafetyFlags !== "function") return;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return;
     try {
-      const policy = await client.updateProjectSafetyFlags({ cwd, ...patch });
+      const policy = await client.updateProjectSafetyFlags({
+        ...(cwd ? { cwd } : {}),
+        ...patch,
+      });
       set({ projectSafetyPolicy: policy });
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : "Gagal memperbarui kebijakan keamanan" });
@@ -2547,10 +2677,10 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   async refreshVerifyConfig(cwdOverride) {
     if (typeof client.getVerifyConfig !== "function") return;
+    // Auto-Verify global: tetap dimuat walau tidak ada proyek aktif.
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return;
     try {
-      const cfg = await client.getVerifyConfig(cwd);
+      const cfg = await client.getVerifyConfig(cwd || undefined);
       set({ verifyConfig: cfg });
     } catch {
       // abaikan
@@ -2560,9 +2690,8 @@ export const useStore = create<StoreState>()((set, get) => ({
   async updateVerifyConfig(patch, cwdOverride) {
     if (typeof client.updateVerifyConfig !== "function") return;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return;
     try {
-      const cfg = await client.updateVerifyConfig({ cwd, ...patch });
+      const cfg = await client.updateVerifyConfig({ ...(cwd ? { cwd } : {}), ...patch });
       set({ verifyConfig: cfg });
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan konfigurasi verifikasi" });
@@ -2572,7 +2701,11 @@ export const useStore = create<StoreState>()((set, get) => ({
   async runVerifyNow(cwdOverride) {
     if (typeof client.runVerifyNow !== "function") return null;
     const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
-    if (!cwd) return null;
+    // Konfigurasi verify global tidak menghapus kebutuhan cwd untuk eksekusi.
+    if (!cwd) {
+      set({ actionError: "Pilih proyek sebelum menjalankan verifikasi" });
+      return null;
+    }
     set({ verifyRunning: true });
     try {
       const res = await client.runVerifyNow(cwd);
@@ -2666,11 +2799,10 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
   },
 
-  async refreshHooks(cwdOverride) {
+  async refreshHooks() {
     if (typeof client.listHooks !== "function") return;
-    const cwd = (cwdOverride ?? activeCwdOf(get())).trim();
     try {
-      const res = await client.listHooks(cwd || undefined);
+      const res = await client.listHooks();
       set({ hooks: res.hooks, hookRuns: res.recentRuns });
     } catch {
       // abaikan
@@ -2679,13 +2811,8 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   async saveHook(input) {
     if (typeof client.saveHook !== "function") return;
-    const cwd = activeCwdOf(get()).trim();
     try {
-      const { projectScoped, ...rest } = input;
-      const res = await client.saveHook({
-        ...rest,
-        ...(projectScoped && cwd ? { cwd } : {}),
-      });
+      const res = await client.saveHook(input);
       set({ hooks: res.hooks, hookRuns: res.recentRuns });
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : "Gagal menyimpan hook" });
@@ -3239,7 +3366,8 @@ export const useStore = create<StoreState>()((set, get) => ({
     ];
     const displayText = trimmed || (images.length > 0 ? `[${images.length} gambar dilampirkan]` : `[${refs.length} referensi dilampirkan]`);
     const shouldAutoTitle = !activeSess?.title || activeSess.title === "New session";
-    const autoTitle = displayText.replace(/\s+/g, " ").slice(0, 52);
+    // Judul = ringkasan singkat dari chat (bukan kalimat pertama mentah).
+    const autoTitle = summarizeSessionTitle(displayText);
 
     set((s) => ({
       actionError: null,
@@ -3274,6 +3402,16 @@ export const useStore = create<StoreState>()((set, get) => ({
     }));
     ensureSubscribed(sessionId);
     const modelOverride = commandModelOverride ?? get().messageModelOverride;
+    // Persist judul ringkas ke BE SEBELUM pesan dikirim: BE mengisi judul dari
+    // prompt pertama hanya bila judul masih kosong/"New session", jadi rename
+    // lebih dulu mencegah judul BE menimpa ringkasan FE saat daftar dimuat ulang.
+    if (shouldAutoTitle && typeof client.renameSession === "function") {
+      try {
+        await client.renameSession({ sessionId, title: autoTitle });
+      } catch {
+        // abaikan: judul lokal tetap tampil; BE akan memakai judul bawaannya
+      }
+    }
     try {
       await client.sendMessage({
         sessionId,
@@ -3463,23 +3601,30 @@ export const useStore = create<StoreState>()((set, get) => ({
     }));
     if (open && resolveBackendMode() !== "mock") {
       const tab = get().inspectorTab;
+      const projectCwd = activeProjectCwdOf(get());
       if (tab === "home") {
-        void get().refreshFileTree();
-        void get().refreshGitStatus();
+        // Hanya muat panel kanan bila sesi aktif punya proyek nyata.
+        if (projectCwd) {
+          void get().refreshFileTree(projectCwd);
+          void get().refreshGitStatus(projectCwd);
+          void get().refreshClaudeConfig(projectCwd);
+        }
         void get().refreshTransparentLogs();
-        void get().refreshClaudeConfig();
-      } else if (tab === "diff") void get().refreshGitStatus();
-      else if (tab === "files") void get().refreshFileTree();
-      else if (tab === "checkpoints") void get().refreshCheckpoints();
+      } else if (tab === "diff" && projectCwd) void get().refreshGitStatus(projectCwd);
+      else if (tab === "files") {
+        if (projectCwd) void get().refreshFileTree(projectCwd);
+      } else if (tab === "checkpoints") void get().refreshCheckpoints();
       else if (tab === "logs") void get().refreshTransparentLogs();
     }
   },
   setInspectorTab(tab) {
     set({ inspectorTab: tab, inspectorOpen: true, sideChatOpen: tab === "chat" });
     if (resolveBackendMode() !== "mock") {
-      if (tab === "diff") void get().refreshGitStatus();
-      else if (tab === "files") void get().refreshFileTree();
-      else if (tab === "checkpoints") void get().refreshCheckpoints();
+      const projectCwd = activeProjectCwdOf(get());
+      if (tab === "diff" && projectCwd) void get().refreshGitStatus(projectCwd);
+      else if (tab === "files") {
+        if (projectCwd) void get().refreshFileTree(projectCwd);
+      } else if (tab === "checkpoints") void get().refreshCheckpoints();
       else if (tab === "logs") void get().refreshTransparentLogs();
     }
   },
@@ -3791,6 +3936,8 @@ function applyEvent(event: UiEvent): void {
 
 const lastSeqBySession = new Map<string, number>();
 const subscribedSessions = new Map<string, () => void>();
+/** Unsubscribe koneksi SSE multiplex global (mode HTTP); null = belum dibuka. */
+let globalEventsUnsub: (() => void) | null = null;
 const thinkingSegmentByBlock = new Map<string, string>();
 const thinkingStartedAtBySegment = new Map<string, number>();
 const lastThinkingSegmentBySession = new Map<string, string>();
@@ -4046,7 +4193,23 @@ export function handleEnvelope(envelope: SessionEventEnvelope): void {
   for (const uiEvent of translateEnvelope(envelope)) applyEvent(uiEvent);
 }
 
+/**
+ * Buka (sekali saja) koneksi SSE multiplex global untuk semua sesi.
+ * Idempoten: panggilan berikutnya no-op selama koneksi masih terdaftar.
+ */
+function ensureGlobalSubscribed(): void {
+  if (typeof client.subscribeAllEvents !== "function") return;
+  if (globalEventsUnsub !== null) return;
+  globalEventsUnsub = client.subscribeAllEvents(handleEnvelope);
+}
+
 function ensureSubscribed(sessionId: string): void {
+  // Client dengan subscribeAllEvents (mode HTTP) hanya memakai 1 koneksi
+  // global; langganan per sesi hanya untuk client mock/legacy.
+  if (typeof client.subscribeAllEvents === "function") {
+    ensureGlobalSubscribed();
+    return;
+  }
   if (subscribedSessions.has(sessionId)) return;
   const unsub = client.subscribeEvents(sessionId, handleEnvelope, {
     afterSeq: lastSeqBySession.get(sessionId) ?? 0,
