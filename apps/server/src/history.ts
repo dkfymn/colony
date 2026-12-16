@@ -35,7 +35,38 @@ export async function readSessionHistory(args: {
   cwd: string;
   sessionId: string;
   sdkSessionId?: string | undefined;
+  priorSdkSessionIds?: readonly string[] | undefined;
 }): Promise<SessionHistoryEntry[]> {
+  const prior = (args.priorSdkSessionIds ?? []).filter((id) => id && id.trim() !== "");
+  if (prior.length > 0) {
+    const orderedIds: string[] = [];
+    for (const id of prior) {
+      if (!orderedIds.includes(id)) orderedIds.push(id);
+    }
+    if (args.sdkSessionId && !orderedIds.includes(args.sdkSessionId)) {
+      orderedIds.push(args.sdkSessionId);
+    }
+    if (!orderedIds.includes(args.sessionId)) {
+      orderedIds.push(args.sessionId);
+    }
+    const merged: SessionHistoryEntry[] = [];
+    let foundAny = false;
+    for (const id of orderedIds) {
+      const path = sessionHistoryPath(args.projectsDir, args.cwd, id);
+      try {
+        const text = await readFile(path, "utf8");
+        foundAny = true;
+        merged.push(...parseSessionHistoryLines(text));
+      } catch {
+        // file sesi tertentu mungkin belum ditulis; lanjutkan ke segmen berikutnya
+      }
+    }
+    if (foundAny) return merged;
+    throw notFoundError(
+      `Riwayat sesi tidak ditemukan (dicoba: ${orderedIds.join(", ")})`,
+    );
+  }
+
   const candidates: string[] = [];
   if (args.sdkSessionId !== undefined && args.sdkSessionId !== "") {
     candidates.push(args.sdkSessionId);

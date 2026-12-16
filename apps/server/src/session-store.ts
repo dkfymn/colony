@@ -6,7 +6,12 @@ import type {
   DatabaseSync as DatabaseSyncType,
   StatementSync,
 } from "node:sqlite";
-import type { SessionEffort, SessionPermissionMode, SessionStatus } from "@claude-gui/shared";
+import type {
+  CompactionRecord,
+  SessionEffort,
+  SessionPermissionMode,
+  SessionStatus,
+} from "@claude-gui/shared";
 
 /**
  * Registry sesi persisten berbasis SQLite (node:sqlite bawaan Node —
@@ -34,6 +39,8 @@ export interface PersistedSession {
   estimatedContextTokens?: number;
   compactionCount?: number;
   lastCompactedAt?: string;
+  compactedSummary?: string;
+  priorSdkSessionIds?: string[];
   status: SessionStatus;
   lastActivityAt: string;
   createdAt: string;
@@ -57,6 +64,8 @@ interface SessionRow {
   estimated_context_tokens: number | null;
   compaction_count: number | null;
   last_compacted_at: string | null;
+  compacted_summary: string | null;
+  prior_sdk_session_ids: string | null;
   status: string;
   last_activity_at: string;
   created_at: string;
@@ -75,6 +84,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   estimated_context_tokens INTEGER,
   compaction_count INTEGER,
   last_compacted_at TEXT,
+  compacted_summary TEXT,
+  prior_sdk_session_ids TEXT,
   status TEXT NOT NULL,
   last_activity_at TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -84,8 +95,9 @@ const UPSERT_SQL = `
 INSERT INTO sessions (
   session_id, sdk_session_id, cwd, title, model, permission_mode, effort,
   context_budget, estimated_context_tokens, compaction_count, last_compacted_at,
+  compacted_summary, prior_sdk_session_ids,
   status, last_activity_at, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
   sdk_session_id = excluded.sdk_session_id,
   cwd = excluded.cwd,
@@ -97,6 +109,8 @@ ON CONFLICT(session_id) DO UPDATE SET
   estimated_context_tokens = excluded.estimated_context_tokens,
   compaction_count = excluded.compaction_count,
   last_compacted_at = excluded.last_compacted_at,
+  compacted_summary = excluded.compacted_summary,
+  prior_sdk_session_ids = excluded.prior_sdk_session_ids,
   status = excluded.status,
   last_activity_at = excluded.last_activity_at`;
 
@@ -130,6 +144,46 @@ ON CONFLICT(session_id, path) DO UPDATE SET
   title = excluded.title,
   updated_at = excluded.updated_at`;
 
+interface CompactionRow {
+  id: string;
+  session_id: string;
+  summary: string;
+  before_tokens: number;
+  after_tokens: number;
+  kept_turns: number;
+  method: string;
+  created_at: string;
+}
+
+const CREATE_COMPACTIONS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS session_compactions (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  before_tokens INTEGER NOT NULL,
+  after_tokens INTEGER NOT NULL,
+  kept_turns INTEGER NOT NULL,
+  method TEXT NOT NULL,
+  created_at TEXT NOT NULL
+)`;
+
+const INSERT_COMPACTION_SQL = `
+INSERT OR REPLACE INTO session_compactions (
+  id, session_id, summary, before_tokens, after_tokens, kept_turns, method, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function parseStringArrayJson(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const list = parsed.filter((x): x is string => typeof x === "string" && x.trim() !== "");
+    return list.length > 0 ? list : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class SessionStore {
   readonly dbPath: string;
   private db: DatabaseSyncType | null = null;
@@ -140,6 +194,9 @@ export class SessionStore {
   private listArtifactsStmt: StatementSync | null = null;
   private deleteArtifactStmt: StatementSync | null = null;
   private deleteSessionArtifactsStmt: StatementSync | null = null;
+  private insertCompactionStmt: StatementSync | null = null;
+  private listCompactionsStmt: StatementSync | null = null;
+  private deleteSessionCompactionsStmt: StatementSync | null = null;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath === ":memory:" ? dbPath : resolve(dbPath);
@@ -156,6 +213,7 @@ export class SessionStore {
       const db = new sqlite.DatabaseSync(this.dbPath);
       db.exec(CREATE_TABLE_SQL);
       db.exec(CREATE_ARTIFACTS_TABLE_SQL);
+      db.exec(CREATE_COMPACTIONS_TABLE_SQL);
       // Migrasi DB lama: tambah kolom konteks bila belum ada.
       const cols = db.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{
         name: string;
@@ -172,6 +230,12 @@ export class SessionStore {
       }
       if (!colNames.has("last_compacted_at")) {
         db.exec("ALTER TABLE sessions ADD COLUMN last_compacted_at TEXT");
+      }
+      if (!colNames.has("compacted_summary")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN compacted_summary TEXT");
+      }
+      if (!colNames.has("prior_sdk_session_ids")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN prior_sdk_session_ids TEXT");
       }
       if (this.dbPath !== ":memory:") {
         db.exec("PRAGMA journal_mode=WAL");
@@ -211,6 +275,10 @@ export class SessionStore {
           : null,
         row.compactionCount !== undefined ? Math.max(0, Math.round(row.compactionCount)) : null,
         row.lastCompactedAt ?? null,
+        row.compactedSummary ?? null,
+        row.priorSdkSessionIds && row.priorSdkSessionIds.length > 0
+          ? JSON.stringify(row.priorSdkSessionIds)
+          : null,
         row.status,
         row.lastActivityAt,
         row.createdAt || row.lastActivityAt,
@@ -231,33 +299,39 @@ export class SessionStore {
       this.listStmt ??= db.prepare(
         `SELECT session_id, sdk_session_id, cwd, title, model, permission_mode, effort,
                 context_budget, estimated_context_tokens, compaction_count, last_compacted_at,
+                compacted_summary, prior_sdk_session_ids,
                 status, last_activity_at, created_at
          FROM sessions
          ORDER BY last_activity_at ASC, created_at ASC`,
       );
       const rows = this.listStmt.all() as unknown as SessionRow[];
-      return rows.map((r) => ({
-        sessionId: r.session_id,
-        ...(r.sdk_session_id ? { sdkSessionId: r.sdk_session_id } : {}),
-        cwd: r.cwd,
-        ...(r.title ? { title: r.title } : {}),
-        ...(r.model ? { model: r.model } : {}),
-        ...(r.permission_mode
-          ? { permissionMode: r.permission_mode as SessionPermissionMode }
-          : {}),
-        ...(r.effort ? { effort: r.effort as SessionEffort } : {}),
-        ...(r.context_budget ? { contextBudget: r.context_budget } : {}),
-        ...(r.estimated_context_tokens !== null && r.estimated_context_tokens !== undefined
-          ? { estimatedContextTokens: Math.max(0, r.estimated_context_tokens) }
-          : {}),
-        ...(r.compaction_count !== null && r.compaction_count !== undefined
-          ? { compactionCount: Math.max(0, r.compaction_count) }
-          : {}),
-        ...(r.last_compacted_at ? { lastCompactedAt: r.last_compacted_at } : {}),
-        status: r.status as SessionStatus,
-        lastActivityAt: r.last_activity_at,
-        createdAt: r.created_at,
-      }));
+      return rows.map((r) => {
+        const priorIds = parseStringArrayJson(r.prior_sdk_session_ids);
+        return {
+          sessionId: r.session_id,
+          ...(r.sdk_session_id ? { sdkSessionId: r.sdk_session_id } : {}),
+          cwd: r.cwd,
+          ...(r.title ? { title: r.title } : {}),
+          ...(r.model ? { model: r.model } : {}),
+          ...(r.permission_mode
+            ? { permissionMode: r.permission_mode as SessionPermissionMode }
+            : {}),
+          ...(r.effort ? { effort: r.effort as SessionEffort } : {}),
+          ...(r.context_budget ? { contextBudget: r.context_budget } : {}),
+          ...(r.estimated_context_tokens !== null && r.estimated_context_tokens !== undefined
+            ? { estimatedContextTokens: Math.max(0, r.estimated_context_tokens) }
+            : {}),
+          ...(r.compaction_count !== null && r.compaction_count !== undefined
+            ? { compactionCount: Math.max(0, r.compaction_count) }
+            : {}),
+          ...(r.last_compacted_at ? { lastCompactedAt: r.last_compacted_at } : {}),
+          ...(r.compacted_summary ? { compactedSummary: r.compacted_summary } : {}),
+          ...(priorIds !== undefined ? { priorSdkSessionIds: priorIds } : {}),
+          status: r.status as SessionStatus,
+          lastActivityAt: r.last_activity_at,
+          createdAt: r.created_at,
+        };
+      });
     } catch (err) {
       console.warn(
         `[session-store] list gagal: ${err instanceof Error ? err.message : String(err)}`,
@@ -276,8 +350,57 @@ export class SessionStore {
         "DELETE FROM session_artifacts WHERE session_id = ?",
       );
       this.deleteSessionArtifactsStmt.run(sessionId);
+      this.deleteSessionCompactionsStmt ??= db.prepare(
+        "DELETE FROM session_compactions WHERE session_id = ?",
+      );
+      this.deleteSessionCompactionsStmt.run(sessionId);
     } catch {
       // best-effort: baris yatim lebih baik daripada crash.
+    }
+  }
+
+  insertCompaction(sessionId: string, record: CompactionRecord): void {
+    const db = this.db;
+    if (db === null) return;
+    try {
+      this.insertCompactionStmt ??= db.prepare(INSERT_COMPACTION_SQL);
+      this.insertCompactionStmt.run(
+        record.id,
+        sessionId,
+        record.summary,
+        Math.max(0, Math.round(record.beforeTokens)),
+        Math.max(0, Math.round(record.afterTokens)),
+        Math.max(0, Math.round(record.keptTurns)),
+        record.method,
+        record.createdAt,
+      );
+    } catch {
+      // best-effort
+    }
+  }
+
+  listCompactions(sessionId: string): CompactionRecord[] {
+    const db = this.db;
+    if (db === null) return [];
+    try {
+      this.listCompactionsStmt ??= db.prepare(
+        `SELECT id, session_id, summary, before_tokens, after_tokens, kept_turns, method, created_at
+         FROM session_compactions
+         WHERE session_id = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      );
+      const rows = this.listCompactionsStmt.all(sessionId) as unknown as CompactionRow[];
+      return rows.map((r) => ({
+        id: r.id,
+        summary: r.summary,
+        beforeTokens: Math.max(0, r.before_tokens),
+        afterTokens: Math.max(0, r.after_tokens),
+        keptTurns: Math.max(0, r.kept_turns),
+        method: r.method === "llm" ? "llm" : "fallback",
+        createdAt: r.created_at,
+      }));
+    } catch {
+      return [];
     }
   }
 
@@ -342,6 +465,9 @@ export class SessionStore {
       this.listArtifactsStmt = null;
       this.deleteArtifactStmt = null;
       this.deleteSessionArtifactsStmt = null;
+      this.insertCompactionStmt = null;
+      this.listCompactionsStmt = null;
+      this.deleteSessionCompactionsStmt = null;
     }
   }
 }

@@ -655,4 +655,152 @@ describe("SessionManager persistence: sesi pulih setelah restart", () => {
     expect(afterSecondRestart.estimatedTokens).toBe(afterCompact.estimatedTokens);
     mgr3.close();
   });
+
+  it("compact pakai LLM summarizer, bertahan di SQLite setelah restart (masuk systemPrompt lagi), tidak spam chat, dan history tetap utuh lintas compact", async () => {
+    const { cwd, config, dbPath } = await setup();
+    const store1 = new SessionStore(dbPath);
+    const sdkBefore = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const sdkAfter = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let spawnCount = 0;
+    let emitMsg!: (msg: unknown) => void;
+
+    const llmMarkdown = [
+      "## Objective",
+      "- Upgrade mekanisme compact di Colony agar seperti OpenCode.",
+      "",
+      "## Progress",
+      "- Menambahkan tabel session_compactions di SQLite.",
+      "",
+      "## Next Steps",
+      "- Sambungkan tab Compact di Right Side Panel.",
+    ].join("\n");
+
+    const mgr1 = new SessionManager({
+      config,
+      sessionStore: store1,
+      compactionSummarizer: async () => llmMarkdown,
+      createEngine: (_input, hooks) => {
+        spawnCount += 1;
+        const currentSdkId = spawnCount === 1 ? sdkBefore : sdkAfter;
+        emitMsg = hooks.onMessage;
+        return {
+          start() {
+            hooks.onMessage({
+              type: "system",
+              subtype: "init",
+              session_id: currentSdkId,
+              cwd,
+              tools: ["Read"],
+              model: "top-models[1m]",
+            });
+          },
+          pushUserText() {},
+          stop() {},
+        };
+      },
+    });
+
+    const { sessionId } = await mgr1.startSession({ cwd, model: "top-models[1m]" });
+    await mgr1.sendMessage(sessionId, "Pesan sebelum compact");
+    emitMsg({
+      type: "assistant",
+      message: {
+        id: "m-before",
+        type: "message",
+        role: "assistant",
+        model: "top-models[1m]",
+        content: [{ type: "text", text: "Jawaban sebelum compact" }],
+        stop_reason: "end_turn",
+      },
+    });
+    emitMsg({
+      type: "result",
+      subtype: "success",
+      session_id: sdkBefore,
+      duration_ms: 20,
+      is_error: false,
+      result: "Jawaban sebelum compact",
+      usage: { input_tokens: 42_000, output_tokens: 1_500 },
+    });
+    await vi.waitFor(() => {
+      expect(mgr1.listSessions().find((s) => s.sessionId === sessionId)?.status).toBe("idle");
+    });
+
+    // Tulis file transkrip JSONL untuk sesi sebelum compact
+    const projDir = join(config.projectsDir, encodeCwdForProjects(cwd));
+    await mkdir(projDir, { recursive: true });
+    await writeFile(
+      join(projDir, `${sdkBefore}.jsonl`),
+      [
+        JSON.stringify({ type: "user", message: { role: "user", content: "Pesan sebelum compact" } }),
+        JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Jawaban sebelum compact" }] } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const logLenBeforeCompact = mgr1.eventLog(sessionId).length;
+    const compacted = await mgr1.compactSession(sessionId);
+    expect(compacted.ok).toBe(true);
+    expect(compacted.method).toBe("llm");
+    expect(compacted.summary).toContain("Upgrade mekanisme compact di Colony");
+    expect(compacted.compactionId).toBeTruthy();
+
+    // Tidak boleh menyuntikkan bubble assistant hasil compact ke chat timeline!
+    const addedEvents = mgr1.eventLog(sessionId).slice(logLenBeforeCompact);
+    expect(addedEvents.some((e) => e.event.type === "assistant")).toBe(false);
+
+    // Tulis file transkrip JSONL untuk sesi sesudah compact
+    await writeFile(
+      join(projDir, `${sdkAfter}.jsonl`),
+      [
+        JSON.stringify({ type: "user", message: { role: "user", content: "Pesan sesudah compact" } }),
+        JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Jawaban sesudah compact" }] } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    await vi.waitFor(() => {
+      expect(store1.listSessions().find((s) => s.sessionId === sessionId)?.sdkSessionId).toBe(sdkAfter);
+    });
+
+    mgr1.stopAllSessions();
+    mgr1.close();
+
+    // Restart server: compactedSummary & riwayat compactions bertahan, systemPrompt otomatis terisi lagi,
+    // dan getSessionHistory menggabungkan transkrip sebelum + sesudah compact!
+    let restoredSystemPrompt = "";
+    const store2 = new SessionStore(dbPath);
+    const mgr2 = new SessionManager({
+      config,
+      sessionStore: store2,
+      compactionSummarizer: async () => null, // uji jalur fallback pada compact kedua
+      createEngine: (input) => {
+        restoredSystemPrompt = input.systemPrompt ?? "";
+        return { start() {}, pushUserText() {}, stop() {} };
+      },
+    });
+
+    expect(restoredSystemPrompt).toContain("Upgrade mekanisme compact di Colony");
+
+    const ctxAfterRestart = await mgr2.getSessionContextState(sessionId);
+    expect(ctxAfterRestart.compactedSummary).toContain("Upgrade mekanisme compact di Colony");
+    expect(ctxAfterRestart.compactions?.length).toBe(1);
+    expect(ctxAfterRestart.compactions?.[0]?.method).toBe("llm");
+    expect(ctxAfterRestart.compactions?.[0]?.beforeTokens).toBeGreaterThanOrEqual(43_500);
+
+    const history = await mgr2.getSessionHistory(sessionId);
+    const historyText = JSON.stringify(history);
+    expect(historyText).toContain("Pesan sebelum compact");
+    expect(historyText).toContain("Pesan sesudah compact");
+
+    // Compact kedua saat LLM mengembalikan null -> fallback lokal tetap sukses & menambah riwayat ke 2
+    const secondCompact = await mgr2.compactSession(sessionId);
+    expect(secondCompact.ok).toBe(true);
+    expect(secondCompact.method).toBe("fallback");
+    const ctxAfterSecond = await mgr2.getSessionContextState(sessionId);
+    expect(ctxAfterSecond.compactions?.length).toBe(2);
+    expect(ctxAfterSecond.compactions?.[0]?.method).toBe("fallback");
+
+    mgr2.close();
+  });
 });

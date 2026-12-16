@@ -74,6 +74,14 @@ export interface RouterClient {
   listModels(refresh?: boolean): Promise<ListModelsResult>;
   updateAliases(partial: UpdateRouterAliasesInput): Promise<UpdateRouterAliasesResult>;
   generateGreeting(options?: { locale?: "en" | "id" }): Promise<WelcomeGreetingResult>;
+  /** Panggil LLM teks-saja via 9Router (mis. untuk compaction summary). */
+  completePrompt?(options: {
+    system?: string;
+    prompt: string;
+    model?: string;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<string | null>;
   /** Pemanasan non-blocking saat server boot (hidrasi cache & siapkan buffer greeting). */
   warmup?(options?: { locale?: "en" | "id" }): void;
 }
@@ -975,6 +983,88 @@ export function createRouterClient(deps: RouterClientDeps): RouterClient {
 
       greetingInFlight.set(locale, task);
       return task;
+    },
+
+    async completePrompt(options: {
+      system?: string;
+      prompt: string;
+      model?: string;
+      maxTokens?: number;
+      timeoutMs?: number;
+    }): Promise<string | null> {
+      let snapshot: SettingsSnapshot;
+      try {
+        snapshot = await readSnapshot();
+      } catch {
+        return null;
+      }
+      const modelId =
+        (options.model && options.model.trim() !== "" ? options.model.trim() : undefined) ??
+        snapshot.aliases.sonnet ??
+        snapshot.aliases.haiku ??
+        snapshot.aliases.opus ??
+        snapshot.aliases.fable ??
+        "claude-sonnet-4-5";
+      const v1Base = snapshot.baseUrl.endsWith("/v1")
+        ? snapshot.baseUrl
+        : `${snapshot.baseUrl}/v1`;
+      const maxTokens = Math.max(256, Math.min(4096, Math.round(options.maxTokens ?? 1800)));
+      const timeoutMs = Math.max(2_000, Math.min(45_000, Math.round(options.timeoutMs ?? 20_000)));
+      const system = options.system?.trim() || "You are a concise, precise technical summarizer.";
+
+      try {
+        const res = await fetchImpl(`${v1Base}/messages`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            ...(snapshot.token !== undefined ? { "x-api-key": snapshot.token } : {}),
+            ...authHeaders(snapshot),
+          },
+          body: JSON.stringify({
+            model: modelId,
+            max_tokens: maxTokens,
+            temperature: 0.2,
+            thinking: { type: "disabled" },
+            system,
+            messages: [{ role: "user", content: options.prompt }],
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.ok) {
+          const text = extractGreetingText(await res.text())?.trim();
+          if (text) return text;
+        }
+      } catch {
+        // Lanjut coba jalur OpenAI-compatible
+      }
+
+      try {
+        const res = await fetchImpl(`${v1Base}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...authHeaders(snapshot),
+          },
+          body: JSON.stringify({
+            model: modelId,
+            temperature: 0.2,
+            max_tokens: maxTokens,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: options.prompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.ok) {
+          const text = extractGreetingText(await res.text())?.trim();
+          if (text) return text;
+        }
+      } catch {
+        // Fallback ke ringkasan lokal oleh pemanggil
+      }
+      return null;
     },
 
     warmup(options?: { locale?: "en" | "id" }): void {

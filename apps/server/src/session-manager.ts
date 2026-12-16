@@ -7,6 +7,7 @@ import {
   permissionRequestPayloadSchema,
   type ActiveSkillSelection,
   type CheckpointSummary,
+  type CompactionRecord,
   type CompactSessionResult,
   type ImageAttachment,
   type ListSessionArtifactsResult,
@@ -158,6 +159,8 @@ export interface SessionRecord {
   compactionCount: number;
   lastCompactedAt?: string;
   compactedSummary?: string;
+  priorSdkSessionIds: string[];
+  compactions: CompactionRecord[];
   modifiedFiles: Set<string>;
   turnDigests: TurnDigest[];
   lastTurnPrompt?: string;
@@ -205,9 +208,17 @@ export type EngineFactory = (
   },
 ) => SdkEngine;
 
+export type CompactionSummarizer = (input: {
+  system: string;
+  prompt: string;
+  model?: string;
+  maxTokens?: number;
+}) => Promise<string | null>;
+
 export interface SessionManagerDeps {
   config: ServerConfig;
   createEngine?: EngineFactory;
+  compactionSummarizer?: CompactionSummarizer;
   cwdExists?: (cwd: string) => Promise<boolean>;
   now?: () => string;
   checkpoints?: CheckpointManager;
@@ -265,6 +276,12 @@ const defaultEngineFactory = (
         : {}),
     },
   );
+
+function formatCompactedSystemPrompt(summary: string): string {
+  return summary.includes("COMPACTED SESSION CONTEXT")
+    ? summary
+    : `=== COMPACTED SESSION CONTEXT ===\n\n${summary}`;
+}
 
 function isoNow(): string {
   return new Date().toISOString();
@@ -355,6 +372,7 @@ export class SessionManager {
   readonly skillDiscovery: SkillDiscoveryManager;
   private readonly smallModelSkillRanker?: SmallModelSkillRanker;
   private readonly globalSkillDirs?: string[];
+  private readonly compactionSummarizer?: CompactionSummarizer;
   private readonly sessionStore: SessionStore | undefined;
   private readonly lastPersistAt = new Map<string, number>();
 
@@ -426,6 +444,9 @@ export class SessionManager {
     }
     if (deps.globalSkillDirs !== undefined) {
       this.globalSkillDirs = deps.globalSkillDirs;
+    }
+    if (deps.compactionSummarizer !== undefined) {
+      this.compactionSummarizer = deps.compactionSummarizer;
     }
     this.sessionStore =
       deps.sessionStore ??
@@ -590,7 +611,9 @@ export class SessionManager {
     const carryPrompt =
       record.sdkSessionId === undefined && record.turnDigests.length > 0
         ? this.buildCarryoverSystemPrompt(record)
-        : undefined;
+        : record.compactedSummary !== undefined
+          ? formatCompactedSystemPrompt(record.compactedSummary)
+          : undefined;
     const nextInput: StartSessionInput = {
       ...record.startInput,
       ...(model !== undefined ? { model } : {}),
@@ -731,6 +754,9 @@ export class SessionManager {
     contextBudget?: number | undefined;
     compactionCount?: number | undefined;
     lastCompactedAt?: string | undefined;
+    compactedSummary?: string | undefined;
+    priorSdkSessionIds?: string[] | undefined;
+    compactions?: CompactionRecord[] | undefined;
   }): SessionRecord {
     const ts = this.now();
     return {
@@ -762,6 +788,9 @@ export class SessionManager {
       estimatedContextTokens: args.estimatedContextTokens ?? 0,
       compactionCount: args.compactionCount ?? 0,
       ...(args.lastCompactedAt !== undefined ? { lastCompactedAt: args.lastCompactedAt } : {}),
+      ...(args.compactedSummary !== undefined ? { compactedSummary: args.compactedSummary } : {}),
+      priorSdkSessionIds: args.priorSdkSessionIds ? [...args.priorSdkSessionIds] : [],
+      compactions: args.compactions ? [...args.compactions] : [],
       modifiedFiles: new Set<string>(),
       turnDigests: [],
       triedFallbackModels: new Set<string>(),
@@ -810,6 +839,12 @@ export class SessionManager {
         compactionCount: Math.max(0, Math.round(record.compactionCount)),
         ...(record.lastCompactedAt !== undefined
           ? { lastCompactedAt: record.lastCompactedAt }
+          : {}),
+        ...(record.compactedSummary !== undefined
+          ? { compactedSummary: record.compactedSummary }
+          : {}),
+        ...(record.priorSdkSessionIds.length > 0
+          ? { priorSdkSessionIds: [...record.priorSdkSessionIds] }
           : {}),
         status: record.status,
         lastActivityAt: record.lastActivityAt,
@@ -864,8 +899,12 @@ export class SessionManager {
         ...(mode !== undefined ? { permissionMode: mode } : {}),
         ...(row.sdkSessionId !== undefined ? { resumeSessionId: row.sdkSessionId } : {}),
         ...(row.title !== undefined ? { name: row.title } : {}),
+        ...(row.compactedSummary !== undefined
+          ? { systemPrompt: formatCompactedSystemPrompt(row.compactedSummary) }
+          : {}),
       };
       const canRespawn = resumable && existsSync(row.cwd);
+      const persistedCompactions = store.listCompactions(row.sessionId);
       const record = this.createRecordShell({
         sessionId: row.sessionId,
         cwd: row.cwd,
@@ -881,6 +920,9 @@ export class SessionManager {
         estimatedContextTokens: row.estimatedContextTokens,
         compactionCount: row.compactionCount,
         lastCompactedAt: row.lastCompactedAt,
+        compactedSummary: row.compactedSummary,
+        priorSdkSessionIds: row.priorSdkSessionIds,
+        compactions: persistedCompactions,
       });
       this.sessions.set(row.sessionId, record);
       for (const art of store.listArtifacts(row.sessionId)) {
@@ -1225,6 +1267,7 @@ export class SessionManager {
           cwd: record.cwd,
           sessionId: record.sessionId,
           sdkSessionId: record.sdkSessionId,
+          priorSdkSessionIds: record.priorSdkSessionIds,
         });
         if (entries.length > 0) {
           const estimated = estimateTokens(JSON.stringify(entries));
@@ -1249,6 +1292,10 @@ export class SessionManager {
       usagePct,
       compactionCount: record.compactionCount,
       ...(record.lastCompactedAt !== undefined ? { lastCompactedAt: record.lastCompactedAt } : {}),
+      ...(record.compactedSummary !== undefined
+        ? { compactedSummary: record.compactedSummary }
+        : {}),
+      ...(record.compactions.length > 0 ? { compactions: [...record.compactions] } : {}),
       ...(record.activeModel !== undefined ? { activeModel: record.activeModel } : {}),
       ...(record.lastFallbackNotice !== undefined
         ? { lastFallbackNotice: record.lastFallbackNotice }
@@ -1589,15 +1636,56 @@ export class SessionManager {
     const beforeTokens = record.estimatedContextTokens;
     const keepLast = Math.max(1, cfg.compactKeepLastTurns);
 
-    const allDigests = record.turnDigests;
+    // Bila turnDigests kosong (mis. sesi baru dipulihkan setelah restart),
+    // baca transkrip JSONL dari disk agar compact tetap merangkum percakapan nyata.
+    let allDigests = [...record.turnDigests];
+    if (allDigests.length === 0) {
+      try {
+        const histEntries = await readSessionHistory({
+          projectsDir: this.config.projectsDir,
+          cwd: record.cwd,
+          sessionId: record.sessionId,
+          sdkSessionId: record.sdkSessionId,
+          priorSdkSessionIds: record.priorSdkSessionIds,
+        });
+        let currentPrompt = "";
+        let currentReply = "";
+        for (const entry of histEntries) {
+          const entryText = extractToolResultText(entry.message["content"]).trim();
+          if (entry.kind === "user" && entryText) {
+            if (currentPrompt) {
+              allDigests.push({
+                prompt: currentPrompt,
+                assistantSnippet: currentReply.slice(0, 600),
+                files: [],
+              });
+            }
+            currentPrompt = entryText;
+            currentReply = "";
+          } else if (entry.kind === "assistant" && entryText) {
+            currentReply = `${currentReply} ${entryText}`.trim();
+          }
+        }
+        if (currentPrompt) {
+          allDigests.push({
+            prompt: currentPrompt,
+            assistantSnippet: currentReply.slice(0, 600),
+            files: [],
+          });
+        }
+      } catch {
+        // transkrip belum tersedia di disk
+      }
+    }
+
     const splitAt = Math.max(0, allDigests.length - keepLast);
     const older = allDigests.slice(0, splitAt);
     const kept = allDigests.slice(splitAt);
 
     const primaryGoal = allDigests[0]?.prompt.slice(0, 220) ?? record.title ?? "Continue session";
     const decisions = older
-      .map((t, i) => `- Turn ${i + 1}: ${t.prompt.slice(0, 110)}${t.assistantSnippet ? ` → ${t.assistantSnippet.slice(0, 110)}` : ""}`)
-      .slice(-8);
+      .map((t, i) => `- Turn ${i + 1}: ${t.prompt.slice(0, 140)}${t.assistantSnippet ? ` → ${t.assistantSnippet.slice(0, 140)}` : ""}`)
+      .slice(-10);
     const files = [...record.modifiedFiles].slice(0, 30);
     const todos = allDigests
       .flatMap((t) =>
@@ -1606,38 +1694,108 @@ export class SessionManager {
           .filter((l) => /\b(todo|next|remaining|belum|lanjut)\b/i.test(l)),
       )
       .slice(-6)
-      .map((l) => `- ${l.trim().slice(0, 120)}`);
+      .map((l) => `- ${l.trim().slice(0, 140)}`);
 
     const verbatimBlock = kept
       .map(
         (t, idx) =>
-          `[Recent Turn ${splitAt + idx + 1}]\nUser: ${t.prompt.slice(0, 350)}\nAssistant: ${t.assistantSnippet.slice(0, 350)}`,
+          `### Turn ${splitAt + idx + 1}\n**User:** ${t.prompt.slice(0, 400)}\n**Assistant:** ${t.assistantSnippet.slice(0, 400)}`,
       )
       .join("\n\n");
 
-    const summaryLines = [
-      "=== COMPACTED SESSION CONTEXT ===",
-      `Goal: ${primaryGoal}`,
-      decisions.length > 0 ? `Older Decisions & Progress:\n${decisions.join("\n")}` : "",
-      files.length > 0 ? `Files Touched: ${files.join(", ")}` : "",
-      todos.length > 0 ? `Open TODOs:\n${todos.join("\n")}` : "",
-      verbatimBlock ? `Last ${kept.length} Turns (Verbatim):\n${verbatimBlock}` : "",
-    ].filter(Boolean);
+    const fallbackSummary = [
+      "## Objective",
+      `- ${primaryGoal}`,
+      decisions.length > 0 ? `## Progress & Decisions\n${decisions.join("\n")}` : "",
+      files.length > 0 ? `## Files Touched\n${files.map((f) => `- \`${f}\``).join("\n")}` : "",
+      todos.length > 0 ? `## Open TODOs & Next Steps\n${todos.join("\n")}` : "",
+      verbatimBlock ? `## Recent Turns (${kept.length})\n${verbatimBlock}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
-    const summaryText = summaryLines.join("\n\n");
+    let summaryText = fallbackSummary;
+    let method: "llm" | "fallback" = "fallback";
+
+    if (this.compactionSummarizer !== undefined) {
+      const transcriptInput = [
+        record.compactedSummary
+          ? `=== PREVIOUS COMPACTED SUMMARY ===\n${record.compactedSummary.slice(0, 4000)}`
+          : "",
+        `=== SESSION METADATA ===\nTitle: ${record.title ?? "Untitled"}\nWorkspace: ${record.cwd}\nFiles touched: ${files.join(", ") || "(none)"}`,
+        `=== CONVERSATION TURNS (${allDigests.length}) ===\n${allDigests
+          .slice(-24)
+          .map(
+            (t, idx) =>
+              `[Turn ${idx + 1}]\nUser: ${t.prompt.slice(0, 800)}\nAssistant: ${t.assistantSnippet.slice(0, 800)}`,
+          )
+          .join("\n\n")}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const systemPromptForSummarizer = [
+        "You are a technical session compaction agent (like OpenCode compaction).",
+        "Create a concise, high-signal, anchored Markdown summary so the coding agent can continue seamlessly without losing important context.",
+        "Use exact sections: ## Objective, ## Progress, ## Key Findings, ## Files Touched, ## Errors & Fixes, ## Next Steps.",
+        "Preserve exact file paths, symbol names, decisions, and constraints. Reply in the same language as the user's messages. Output ONLY the Markdown summary.",
+      ].join(" ");
+
+      try {
+        const llmSummary = await this.compactionSummarizer({
+          system: systemPromptForSummarizer,
+          prompt: transcriptInput.slice(0, 24_000),
+          ...(record.activeModel !== undefined ? { model: record.activeModel } : {}),
+          maxTokens: 1800,
+        });
+        if (llmSummary && llmSummary.trim().length >= 20) {
+          summaryText = llmSummary.trim();
+          method = "llm";
+        }
+      } catch {
+        // fallback ke ringkasan lokal
+      }
+    }
+
+    const createdAt = this.now();
+    const compactionId = `compact-${randomUUID().slice(0, 8)}`;
+    const afterTokens = estimateTokens(summaryText);
+
     record.compactedSummary = summaryText;
     record.turnDigests = kept;
     record.compactionCount += 1;
-    record.lastCompactedAt = this.now();
-    record.estimatedContextTokens = estimateTokens(summaryText);
+    record.lastCompactedAt = createdAt;
+    record.estimatedContextTokens = afterTokens;
+
+    // Simpan sdkSessionId lama ke priorSdkSessionIds sebelum memulai sesi SDK baru
+    // agar GET /v1/sessions/:id/history tetap menggabungkan chat sebelum & sesudah compact!
+    if (record.sdkSessionId && !record.priorSdkSessionIds.includes(record.sdkSessionId)) {
+      record.priorSdkSessionIds.push(record.sdkSessionId);
+    }
+
+    const compactionEntry: CompactionRecord = {
+      id: compactionId,
+      summary: summaryText,
+      beforeTokens,
+      afterTokens,
+      keptTurns: kept.length,
+      method,
+      createdAt,
+    };
+    record.compactions.unshift(compactionEntry);
+    if (record.compactions.length > 30) {
+      record.compactions.splice(30);
+    }
+    this.sessionStore?.insertCompaction(record.sessionId, compactionEntry);
 
     // Restart engine dengan systemPrompt ringkas agar konteks window benar-benar bersih!
+    // Hasil compact TIDAK disuntikkan sebagai bubble chat (tampil khusus di panel Compact kanan).
     const nextModel = record.activeModel ?? record.startInput.model;
     const baseInput: StartSessionInput = {
       ...record.startInput,
       resumeSessionId: undefined,
       ...(nextModel !== undefined ? { model: nextModel } : {}),
-      systemPrompt: summaryText,
+      systemPrompt: formatCompactedSystemPrompt(summaryText),
     };
     try {
       record.engine.stop();
@@ -1649,6 +1807,7 @@ export class SessionManager {
     record.startInput = baseInput;
     record.engine = this.spawnEngineForRecord(record, baseInput);
     record.engine.start();
+    record.running = true;
     record.hasActiveTurn = false;
     if (record.status !== "stopped") record.status = "idle";
     this.persistRecord(record, true);
@@ -1657,9 +1816,13 @@ export class SessionManager {
       ok: true,
       sessionId: record.sessionId,
       beforeTokens,
-      afterTokens: record.estimatedContextTokens,
+      afterTokens,
       summaryPreview: summaryText.slice(0, 300),
+      summary: summaryText,
       keptTurns: kept.length,
+      method,
+      compactionId,
+      createdAt,
     };
   }
 
@@ -2197,6 +2360,7 @@ export class SessionManager {
       cwd: record.cwd,
       sessionId: record.sessionId,
       sdkSessionId: record.sdkSessionId,
+      priorSdkSessionIds: record.priorSdkSessionIds,
     });
   }
 

@@ -55,7 +55,11 @@ export async function startServer(options?: StartServerOptions): Promise<Started
     ...(greetingModel !== undefined && greetingModel !== "" ? { greetingModel } : {}),
   });
 
-  const sessions = new SessionManager({ config });
+  const sessions = new SessionManager({
+    config,
+    compactionSummarizer: (args) =>
+      router.completePrompt ? router.completePrompt(args) : Promise.resolve(null),
+  });
   const terminals = new TerminalManager(config);
   const app = createApp({ config, sessions, terminals, router });
 

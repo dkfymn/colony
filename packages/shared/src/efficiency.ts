@@ -107,6 +107,17 @@ export const loopAlertSchema = z.object({
 });
 export type LoopAlert = z.infer<typeof loopAlertSchema>;
 
+export const compactionRecordSchema = z.object({
+  id: z.string(),
+  summary: z.string(),
+  beforeTokens: z.number().int().nonnegative(),
+  afterTokens: z.number().int().nonnegative(),
+  keptTurns: z.number().int().nonnegative(),
+  method: z.enum(["llm", "fallback"]),
+  createdAt: z.string(),
+});
+export type CompactionRecord = z.infer<typeof compactionRecordSchema>;
+
 export const sessionContextStateSchema = z.object({
   sessionId: z.string(),
   estimatedTokens: z.number().int().nonnegative(),
@@ -114,6 +125,8 @@ export const sessionContextStateSchema = z.object({
   usagePct: z.number().min(0).max(100),
   compactionCount: z.number().int().nonnegative(),
   lastCompactedAt: z.string().optional(),
+  compactedSummary: z.string().optional(),
+  compactions: z.array(compactionRecordSchema).optional(),
   activeModel: z.string().optional(),
   lastFallbackNotice: z.string().optional(),
   loopAlert: loopAlertSchema.nullable(),
@@ -127,6 +140,10 @@ export const compactSessionResultSchema = z.object({
   beforeTokens: z.number().int().nonnegative(),
   afterTokens: z.number().int().nonnegative(),
   summaryPreview: z.string(),
+  summary: z.string().optional(),
   keptTurns: z.number().int().nonnegative(),
+  method: z.enum(["llm", "fallback"]).optional(),
+  compactionId: z.string().optional(),
+  createdAt: z.string().optional(),
 });
 export type CompactSessionResult = z.infer<typeof compactSessionResultSchema>;
