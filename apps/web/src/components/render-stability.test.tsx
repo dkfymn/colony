@@ -1287,11 +1287,11 @@ describe("clean UI layout verification", () => {
     // Bar lama di atas Composer sudah tidak ada: tanpa tombol Compact / teks Hari ini yang selalu tampil.
     expect(screen.queryByRole("button", { name: /Compact/ })).toBeNull();
     expect(container.textContent).not.toContain("Hari ini:");
-    // Klik indikator membuka detail konteks; Compact tetap tersedia di popover.
+    // Klik indikator langsung membuka tab Compact di Right Side Panel.
     fireEvent.click(indicator!.querySelector("button")!);
-    const popover = screen.getByRole("dialog", { name: /Context/i });
-    expect(popover.textContent).toContain("81%");
-    expect(screen.getByRole("button", { name: /Compact/ })).not.toBeNull();
+    expect(useStore.getState().inspectorOpen).toBe(true);
+    expect(useStore.getState().inspectorTab).toBe("compact");
+    expect(screen.queryByRole("dialog", { name: /Context/i })).toBeNull();
   });
 
   it("Side Panel (Inspector) bergaya Antigravity: tanpa tab statis Diff/Preview/Logs/Undo, dengan launcher & tab dinamis", () => {
@@ -1823,6 +1823,155 @@ describe("side panel artifacts per sesi", () => {
     });
     client.readSessionArtifact = original;
     client.listSessionArtifacts = originalList;
+  });
+});
+
+describe("compact context di side panel", () => {
+  const context = () => ({
+    sessionId: "s1",
+    estimatedTokens: 162_000,
+    contextBudget: 200_000,
+    usagePct: 81,
+    compactionCount: 1,
+    lastCompactedAt: "2026-01-02T03:04:00.000Z",
+    compactedSummary:
+      "# Objective\nRingkas riwayat sesi.\n\n# Progress\n- Selesai\n\n# Key Findings\n- Temuan\n\n# Files Touched\n- `src/app.ts`\n\n# Errors & Fixes\n- Tidak ada\n\n# Next Steps\n- Lanjut",
+    compactions: [
+      {
+        id: "c2",
+        summary: "# Objective\nRingkas riwayat sesi.",
+        beforeTokens: 162_000,
+        afterTokens: 4_200,
+        keptTurns: 3,
+        method: "llm" as const,
+        createdAt: "2026-01-02T03:04:00.000Z",
+      },
+      {
+        id: "c1",
+        summary: "Ringkasan fallback lama",
+        beforeTokens: 44_000,
+        afterTokens: 9_000,
+        keptTurns: 2,
+        method: "fallback" as const,
+        createdAt: "2026-01-01T01:02:00.000Z",
+      },
+    ],
+    loopAlert: null,
+    lastVerification: null,
+  });
+
+  it("klik indikator Context membuka tab Compact di Right Side Panel, bukan popover chat", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj", title: "Sesi konteks", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [{ kind: "user", id: "u1", text: "Halo" }] },
+      sessionContext: context(),
+      inspectorOpen: false,
+      inspectorTab: "home",
+    } as never);
+    const { container } = render(<App />);
+    fireEvent.click(container.querySelector('[data-context-token-indicator="true"] button')!);
+    expect(useStore.getState().inspectorOpen).toBe(true);
+    expect(useStore.getState().inspectorTab).toBe("compact");
+    expect(screen.queryByRole("dialog", { name: /Context/i })).toBeNull();
+    expect(container.textContent).toContain("Compact Now");
+  });
+
+  it("tab Compact menampilkan meter, summary Markdown, dan riwayat LLM/Fallback", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj", title: "Sesi konteks", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [] },
+      sessionContext: context(),
+      compacting: false,
+      inspectorOpen: true,
+      inspectorTab: "compact",
+    } as never);
+    const { container } = render(<Inspector />);
+    const tab = container.querySelector('[data-compact-tab="true"]');
+    expect(tab).not.toBeNull();
+    expect(container.textContent).toContain("81%");
+    expect(container.textContent).toContain("162k");
+    expect(container.textContent).toContain("200k");
+    expect(container.textContent).toContain("Compact Now");
+    const summary = container.querySelector('[data-compact-summary="true"]')!;
+    expect(summary.textContent).toContain("Objective");
+    expect(summary.textContent).toContain("Next Steps");
+    expect(summary.textContent).toContain("src/app.ts");
+    const history = container.querySelector('[data-compact-history="true"]')!;
+    expect(history.textContent).toContain("Fallback");
+    expect(history.textContent).toContain("44k");
+    expect(history.textContent).toContain("9k");
+    expect(container.querySelector('[data-compact-copy="true"]')).not.toBeNull();
+  });
+
+  it("tab Compact menampilkan empty state pada sesi tanpa riwayat compact", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj", title: "Sesi konteks", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [] },
+      sessionContext: {
+        sessionId: "s1",
+        estimatedTokens: 1_000,
+        contextBudget: 200_000,
+        usagePct: 1,
+        compactionCount: 0,
+        loopAlert: null,
+        lastVerification: null,
+      },
+      inspectorOpen: true,
+      inspectorTab: "compact",
+    } as never);
+    const { container } = render(<Inspector />);
+    expect(container.querySelector('[data-compact-empty="true"]')?.textContent).toContain(
+      "Belum ada ringkasan compact",
+    );
+  });
+
+  it("Compact Now memperbarui konteks tanpa menyuntik pesan ke timeline chat", async () => {
+    const compactSession = vi.fn().mockResolvedValue({
+      ok: true,
+      sessionId: "s1",
+      beforeTokens: 162_000,
+      afterTokens: 4_200,
+      summaryPreview: "Ringkas riwayat sesi.",
+      summary: "# Objective\nRingkas riwayat sesi.",
+      keptTurns: 3,
+      method: "llm",
+      compactionId: "c2",
+      createdAt: "2026-01-02T03:04:00.000Z",
+    });
+    const getSessionContextState = vi.fn().mockResolvedValue(context());
+    const originalCompact = client.compactSession;
+    const originalContext = client.getSessionContextState;
+    client.compactSession = compactSession;
+    client.getSessionContextState = getSessionContextState;
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj", title: "Sesi konteks", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [{ kind: "user", id: "u1", text: "Halo" }] },
+      sessionContext: { ...context(), compactedSummary: undefined, compactions: [], compactionCount: 0 },
+      compacting: false,
+      inspectorOpen: false,
+      inspectorTab: "home",
+    } as never);
+    await act(async () => {
+      await useStore.getState().compactActiveSession();
+    });
+    expect(useStore.getState().timelines.s1).toHaveLength(1);
+    expect(useStore.getState().sessionContext?.compactedSummary).toContain("Objective");
+    expect(useStore.getState().inspectorTab).toBe("compact");
+    expect(useStore.getState().inspectorOpen).toBe(true);
+    client.compactSession = originalCompact;
+    client.getSessionContextState = originalContext;
   });
 });
 

@@ -33,11 +33,14 @@ import {
 } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { client, useStore, type InspectorTab } from "../store/useStore";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
 import { isNoProjectCwd, type FileTreeNode, type GitChangedFile } from "../lib/transport/types";
 import { LivePreviewTab } from "./LivePreviewTab";
 import { PanelRightIcon } from "./PanelToggleIcons";
+import { formatCompactTokens } from "./ContextRing";
 import { SideChatTab } from "./SideChatTab";
 import { TransparentLogsTab } from "./TransparentLogsTab";
 
@@ -1418,7 +1421,8 @@ type DynamicTabKind =
   | "browser"
   | "side_question"
   | "tasks"
-  | "checkpoints";
+  | "checkpoints"
+  | "compact";
 
 interface DynamicPanelTab {
   id: string;
@@ -1465,6 +1469,8 @@ function storeTabToDynamicKind(tab: InspectorTab): DynamicTabKind | null {
       return "tasks";
     case "checkpoints":
       return "checkpoints";
+    case "compact":
+      return "compact";
     default:
       return null;
   }
@@ -1486,6 +1492,8 @@ function dynamicKindToStoreTab(kind: DynamicTabKind): InspectorTab {
       return "logs";
     case "checkpoints":
       return "checkpoints";
+    case "compact":
+      return "compact";
   }
 }
 
@@ -1505,6 +1513,8 @@ function defaultLabelForKind(kind: DynamicTabKind): string {
       return "Background Tasks";
     case "checkpoints":
       return "Restore";
+    case "compact":
+      return "Compact";
   }
 }
 
@@ -1524,6 +1534,8 @@ function TabIcon({ kind, size = 14 }: { kind: DynamicTabKind; size?: number }) {
       return <TerminalIcon size={size} strokeWidth={1.5} className="shrink-0" />;
     case "checkpoints":
       return <History size={size} strokeWidth={1.5} className="shrink-0" />;
+    case "compact":
+      return <Minimize2 size={size} strokeWidth={1.5} className="shrink-0" />;
   }
 }
 
@@ -1536,6 +1548,159 @@ function looksLikeUrl(input: string): string | null {
     return `https://${q}`;
   }
   return null;
+}
+
+function compactTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+/**
+ * Tab Compact: meter context + ringkasan Markdown + riwayat compact.
+ * Hasil compact tidak pernah dirender sebagai bubble di timeline chat.
+ */
+function CompactTab() {
+  const activeSessionId = useStore((s) => s.activeSessionId);
+  const sessionContext = useStore((s) => s.sessionContext);
+  const compacting = useStore((s) => s.compacting);
+  const compactActiveSession = useStore((s) => s.compactActiveSession);
+  const refreshSessionContext = useStore((s) => s.refreshSessionContext);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (activeSessionId) void refreshSessionContext(activeSessionId);
+  }, [activeSessionId, refreshSessionContext]);
+
+  const ctx = sessionContext && sessionContext.sessionId === activeSessionId ? sessionContext : null;
+  const compactions = ctx?.compactions ?? [];
+  const latestSummary = ctx?.compactedSummary?.trim() || compactions[0]?.summary?.trim() || "";
+  const older = compactions.length > 1 ? compactions.slice(1) : [];
+
+  const copySummary = async () => {
+    if (!latestSummary) return;
+    try {
+      await navigator.clipboard?.writeText(latestSummary);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    } catch {
+      // clipboard bisa tidak tersedia di lingkungan tanpa izin
+    }
+  };
+
+  if (!ctx) {
+    return (
+      <div data-compact-tab="true" className="flex flex-1 items-center justify-center p-6 text-[12px] text-ink3">
+        Memuat konteks sesi…
+      </div>
+    );
+  }
+
+  const pct = Math.min(100, Math.max(0, ctx.usagePct));
+  const barTone = pct >= 80 ? "bg-danger" : pct >= 60 ? "bg-warning" : "bg-primary";
+
+  return (
+    <div data-compact-tab="true" className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      {/* Meter context */}
+      <section data-compact-meter="true" aria-label="Context meter">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-medium text-ink">Context</span>
+          <span className="font-mono text-[11px] text-ink2">
+            {ctx.usagePct}% ({formatCompactTokens(ctx.estimatedTokens)} /{" "}
+            {formatCompactTokens(ctx.contextBudget)})
+          </span>
+        </div>
+        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-elev">
+          <div className={`h-full rounded-full ${barTone}`} style={{ width: `${pct}%` }} />
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink3">
+          <span>{ctx.compactionCount} compaction</span>
+          {ctx.lastCompactedAt && <span>Terakhir: {compactTime(ctx.lastCompactedAt)}</span>}
+        </div>
+        <button
+          type="button"
+          disabled={compacting || !activeSessionId}
+          onClick={() => void compactActiveSession()}
+          className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-lg border border-line2 bg-elev px-3 text-[12px] text-ink2 transition-colors hover:border-primary-border hover:text-primary disabled:opacity-50"
+        >
+          <Minimize2 size={12} strokeWidth={1.6} />
+          {compacting ? "Compacting…" : "Compact Now"}
+        </button>
+      </section>
+
+      {/* Latest summary */}
+      <section className="mt-5" aria-label="Latest Compacted Summary">
+        <div className="mb-1 flex items-center justify-between gap-2 px-1 text-[12px] font-medium text-ink3">
+          <span>Latest Compacted Summary</span>
+          {latestSummary && (
+            <button
+              type="button"
+              data-compact-copy="true"
+              onClick={() => void copySummary()}
+              aria-label="Copy compacted summary"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink3 transition-colors hover:bg-hov hover:text-ink"
+            >
+              {copied ? <Check size={11} strokeWidth={2} className="text-success" /> : <Copy size={11} strokeWidth={1.6} />}
+              {copied ? "Copied" : "Copy"}
+            </button>
+          )}
+        </div>
+        {latestSummary ? (
+          <div
+            data-compact-summary="true"
+            className="md-body rounded-xl border border-line bg-surface px-4 py-3 text-[13px] leading-[1.6] text-ink"
+          >
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{latestSummary}</ReactMarkdown>
+          </div>
+        ) : (
+          <p data-compact-empty="true" className="rounded-xl border border-line bg-surface px-4 py-3 text-[12.5px] text-ink3">
+            Belum ada ringkasan compact pada sesi ini. Klik Compact Now untuk meringkas konteks.
+          </p>
+        )}
+      </section>
+
+      {/* Older compactions */}
+      {older.length > 0 && (
+        <section className="mt-5" aria-label="Compaction history">
+          <div className="mb-1 px-1 text-[12px] font-medium text-ink3">Riwayat Compact</div>
+          <div data-compact-history="true" className="space-y-1.5">
+            {older.map((record) => (
+              <details
+                key={record.id}
+                className="group rounded-lg border border-line bg-surface px-3 py-2"
+              >
+                <summary className="flex cursor-pointer list-none items-center gap-2 text-[12px] text-ink2">
+                  <ChevronRight
+                    size={12}
+                    strokeWidth={1.6}
+                    className="shrink-0 text-ink3 transition-transform group-open:rotate-90"
+                  />
+                  <span
+                    className={`rounded-full px-1.5 py-px text-[10px] font-semibold uppercase ${
+                      record.method === "llm"
+                        ? "bg-primary-subtle text-primary"
+                        : "bg-elev text-ink3"
+                    }`}
+                  >
+                    {record.method === "llm" ? "LLM" : "Fallback"}
+                  </span>
+                  <span className="font-mono text-[11px] text-ink3">
+                    {formatCompactTokens(record.beforeTokens)} → {formatCompactTokens(record.afterTokens)}
+                  </span>
+                  <span className="ml-auto shrink-0 text-[10.5px] text-ink3">
+                    {compactTime(record.createdAt)}
+                  </span>
+                </summary>
+                <div className="md-body mt-2 border-t border-line pt-2 text-[12.5px] leading-[1.6] text-ink2">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{record.summary}</ReactMarkdown>
+                </div>
+              </details>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
 }
 
 export interface InspectorProps {
@@ -2285,6 +2450,8 @@ export function Inspector({
         <TransparentLogsTab />
       ) : activeDynamicTab.kind === "checkpoints" ? (
         <CheckpointsTab />
+      ) : activeDynamicTab.kind === "compact" ? (
+        <CompactTab />
       ) : (
         <SideChatTab key={activeDynamicTab.id} />
       )}

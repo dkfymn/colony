@@ -221,6 +221,7 @@ export type InspectorTab =
   | "preview"
   | "logs"
   | "checkpoints"
+  | "compact"
   | "chat";
 
 const DENSITIES: Density[] = ["summary", "normal", "verbose"];
@@ -2660,12 +2661,11 @@ export const useStore = create<StoreState>()((set, get) => ({
     set({ compacting: true });
     try {
       const res = await client.compactSession(sid);
-      set({
-        compacting: false,
-        lastRestoreNotice: `Konteks diringkas (${res.beforeTokens} → ${res.afterTokens} token, ${res.keptTurns} turn terakhir dipertahankan).`,
-      });
+      set({ compacting: false });
       await get().refreshSessionContext(sid);
-      return true;
+      // Hasil compact TIDAK masuk timeline chat: tampilkan di tab Compact.
+      set({ inspectorOpen: true, inspectorTab: "compact" });
+      return res.ok !== false;
     } catch (err) {
       set({
         compacting: false,
@@ -3664,6 +3664,7 @@ export const useStore = create<StoreState>()((set, get) => ({
         if (projectCwd) void get().refreshFileTree(projectCwd);
       } else if (tab === "checkpoints") void get().refreshCheckpoints();
       else if (tab === "logs") void get().refreshTransparentLogs();
+      else if (tab === "compact") void get().refreshSessionContext();
     }
   },
   setInspectorTab(tab) {
@@ -3675,6 +3676,7 @@ export const useStore = create<StoreState>()((set, get) => ({
         if (projectCwd) void get().refreshFileTree(projectCwd);
       } else if (tab === "checkpoints") void get().refreshCheckpoints();
       else if (tab === "logs") void get().refreshTransparentLogs();
+      else if (tab === "compact") void get().refreshSessionContext();
     }
   },
   setSettingsOpen(open) {
