@@ -63,6 +63,7 @@ export type {
   ListCommandsAndSkillsResult,
   ListHooksResult,
   ListMemoriesResult,
+  ListSessionArtifactsResult,
   ListSwarmsResult,
   ListTransparentLogsResult,
   ListUnifiedCommandsResult,
@@ -118,6 +119,8 @@ export type {
   SessionContextState,
   SessionEventEnvelope,
   SessionHistoryEntry,
+  SessionArtifact,
+  SessionArtifactContentResult,
   SessionSkillState,
   SessionStatus,
   SessionSummary,
@@ -183,6 +186,17 @@ export interface UiSession extends SessionSummary {
   title: string;
   /** Label waktu relatif untuk sidebar, mis. "2m", "1h" (presentasi lokal). */
   updatedLabel: string;
+}
+
+/**
+ * Apakah cwd berarti sesi "chat tanpa proyek"? FE memakai cwd kosong pada
+ * opsi sesi baru, dan allowed root itu sendiri saat sesi (BE) dibuat pada
+ * mode tersebut — keduanya ditampilkan sebagai No Project, bukan nama folder.
+ */
+export function isNoProjectCwd(cwd: string, allowedRoots: readonly string[]): boolean {
+  const clean = cwd.replace(/\/+$/, "");
+  if (clean === "") return true;
+  return allowedRoots.some((root) => root.replace(/\/+$/, "") === clean);
 }
 
 /** Label folder proyek dari cwd final, mis. "/home/u/my-app" -> "my-app". */

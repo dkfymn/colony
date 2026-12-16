@@ -5,6 +5,7 @@ import type {
   GetSessionHistoryInput,
   GetSessionHistoryResult,
   ListModelsResult,
+  ListSessionArtifactsResult,
   ListSessionsResult,
   PermissionDecision,
   PermissionRequestPayload,
@@ -15,6 +16,8 @@ import type {
   RouterStatus,
   SendMessageInput,
   SendMessageResult,
+  SessionArtifact,
+  SessionArtifactContentResult,
   SessionEventEnvelope,
   SessionEventHandler,
   SessionEventPayload,
@@ -25,6 +28,7 @@ import type {
   Unsubscribe,
   UpdateRouterAliasesInput,
   UpdateRouterAliasesResult,
+  UsageSummary,
 } from "@claude-gui/shared";
 
 const MOCK_ROUTER_BASE_URL = "http://127.0.0.1:20128/v1";
@@ -102,6 +106,7 @@ export class MockBackendClient implements BackendClient {
   private activePermissions = new Map<string, Continuation | null>();
   private respondedPermissions = new Set<string>();
   private runSeq = 0;
+  private artifactsBySession = new Map<string, SessionArtifact[]>();
   private routerAliases: RouterAliases = { ...MOCK_ALIASES };
 
   constructor() {
@@ -359,7 +364,56 @@ export class MockBackendClient implements BackendClient {
     return { sessionId: input.sessionId, entries: [] };
   }
 
+  /* ---------------- Artifact per-sesi (mock in-memory) ---------------- */
+
+  async listSessionArtifacts(sessionId: string): Promise<ListSessionArtifactsResult> {
+    return { sessionId, artifacts: this.artifactsBySession.get(sessionId) ?? [] };
+  }
+
+  async readSessionArtifact(
+    sessionId: string,
+    path: string,
+  ): Promise<SessionArtifactContentResult> {
+    const artifact = (this.artifactsBySession.get(sessionId) ?? []).find((a) => a.path === path);
+    if (!artifact) throw new Error(`Artifact tidak ditemukan: ${path}`);
+    return {
+      sessionId,
+      path: artifact.path,
+      relativePath: artifact.relativePath,
+      title: artifact.title,
+      content: "",
+      size: 0,
+    };
+  }
+
+  async deleteSessionArtifact(
+    sessionId: string,
+    path: string,
+  ): Promise<ListSessionArtifactsResult> {
+    const next = (this.artifactsBySession.get(sessionId) ?? []).filter((a) => a.path !== path);
+    this.artifactsBySession.set(sessionId, next);
+    return { sessionId, artifacts: next };
+  }
+
   /* ---------------- Fase 2A: status & model 9Router (mock) ---------------- */
+
+  async getUsageSummary(): Promise<UsageSummary> {
+    return {
+      date: new Date().toISOString().slice(0, 10),
+      today: { inputTokens: 120_000, outputTokens: 42_000, requests: 12 },
+      bySession: {},
+      byModel: {},
+      byProvider: {},
+      limits: {
+        dailySoftTokenLimit: 0,
+        dailyHardTokenLimit: 0,
+        dailySoftRequestLimit: 0,
+        dailyHardRequestLimit: 0,
+      },
+      softLimitReached: false,
+      hardLimitReached: false,
+    };
+  }
 
   async getRouterStatus(): Promise<RouterStatus> {
     return {

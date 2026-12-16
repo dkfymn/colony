@@ -136,6 +136,58 @@ describe("HttpBackendClient HTTP methods", () => {
     expect(url).toBe(`${BASE}/v1/sessions/s-1/history`);
   });
 
+  it("artifact per-sesi: list, read, delete memakai path/query terenkode", async () => {
+    const artifact = {
+      id: "s-1:/tmp/proj/docs/plan.md",
+      sessionId: "s-1",
+      path: "/tmp/proj/docs/plan.md",
+      relativePath: "docs/plan.md",
+      title: "Plan",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      exists: true,
+    };
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { sessionId: "s-1", artifacts: [artifact] }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          sessionId: "s-1",
+          path: artifact.path,
+          relativePath: artifact.relativePath,
+          title: artifact.title,
+          content: "# Plan",
+          size: 6,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { sessionId: "s-1", artifacts: [] }));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    const listed = await client.listSessionArtifacts("s-1");
+    expect(listed.artifacts).toHaveLength(1);
+    expect(listed.artifacts[0]?.title).toBe("Plan");
+
+    const read = await client.readSessionArtifact("s-1", "/tmp/proj/docs/plan.md");
+    expect(read.content).toBe("# Plan");
+    expect(read.size).toBe(6);
+
+    const deleted = await client.deleteSessionArtifact("s-1", "/tmp/proj/docs/plan.md");
+    expect(deleted.artifacts).toHaveLength(0);
+
+    const [listUrl, listInit] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(listUrl).toBe(`${BASE}/v1/sessions/s-1/artifacts`);
+    expect(listInit.method).toBe("GET");
+    const [readUrl, readInit] = fetchFn.mock.calls[1] as unknown as [string, RequestInit];
+    expect(readUrl).toBe(
+      `${BASE}/v1/sessions/s-1/artifacts/content?path=${encodeURIComponent("/tmp/proj/docs/plan.md")}`,
+    );
+    expect(readInit.method).toBe("GET");
+    const [deleteUrl, deleteInit] = fetchFn.mock.calls[2] as unknown as [string, RequestInit];
+    expect(deleteUrl).toBe(
+      `${BASE}/v1/sessions/s-1/artifacts?path=${encodeURIComponent("/tmp/proj/docs/plan.md")}`,
+    );
+    expect(deleteInit.method).toBe("DELETE");
+  });
+
   it("error HTTP menjadi throw dengan status + pesan server, tanpa token", async () => {
     const fetchFn = vi.fn(async () =>
       jsonResponse(409, { error: { code: "CONFLICT", message: "sudah resolved (respons kedua ditolak)" } }),
@@ -382,6 +434,75 @@ describe("HttpBackendClient.subscribeEvents (fetch streaming)", () => {
   });
 });
 
+describe("HttpBackendClient.subscribeAllEvents (SSE multiplex tunggal)", () => {
+  it("membuka GET /v1/events dengan header token dan meneruskan envelope dari beberapa sessionId", async () => {
+    const envA = { ...envelope(1), sessionId: "s-alpha" };
+    const envB = { ...envelope(1), sessionId: "s-beta" };
+    const fetchFn = vi.fn(async () =>
+      streamResponse([
+        ": connected\n\n",
+        `data: ${JSON.stringify(envA)}\n\n`,
+        `data: ${JSON.stringify(envB)}\n\n`,
+      ]),
+    );
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+    const received: SessionEventEnvelope[] = [];
+    const unsub = client.subscribeAllEvents((e) => received.push(e));
+
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    expect(received.map((e) => e.sessionId)).toEqual(["s-alpha", "s-beta"]);
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/events`);
+    expect(init.headers).toMatchObject({ "X-Claude-Gui-Token": "test-token" });
+    unsub();
+  });
+
+  it("tanpa token: fetch tidak dipanggil dan unsubscribe aman", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, {}));
+    const client = new HttpBackendClient({
+      baseUrl: BASE,
+      token: "",
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    const handler = vi.fn();
+    const unsub = client.subscribeAllEvents(handler);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(handler).not.toHaveBeenCalled();
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(() => unsub()).not.toThrow();
+  });
+
+  it("auto-reconnect setelah stream putus (bukan karena unsubscribe)", async () => {
+    vi.useFakeTimers();
+    try {
+      const envFirst = { ...envelope(1), sessionId: "s-first" };
+      const envSecond = { ...envelope(1), sessionId: "s-second" };
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce(streamResponse([`data: ${JSON.stringify(envFirst)}\n\n`]))
+        .mockResolvedValueOnce(streamResponse([`data: ${JSON.stringify(envSecond)}\n\n`]));
+      const client = makeClient(fetchFn as unknown as typeof fetch);
+      const received: SessionEventEnvelope[] = [];
+      const unsub = client.subscribeAllEvents((e) => received.push(e));
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(received.map((e) => e.sessionId)).toEqual(["s-first"]);
+      // Backoff awal 500ms, lalu fetch kedua membuka stream baru.
+      await vi.advanceTimersByTimeAsync(600);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(received.map((e) => e.sessionId)).toEqual(["s-first", "s-second"]);
+
+      unsub();
+      const callsAfterUnsub = fetchFn.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(fetchFn).toHaveBeenCalledTimes(callsAfterUnsub);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("HttpBackendClient tanpa token: gagal eksplisit sebelum fetch", () => {
   it("semua method HTTP reject MissingBackendTokenError (status 0) dan fetch tidak pernah dipanggil", async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, { sessions: [] }));
@@ -576,5 +697,103 @@ describe("createBackendClient / resolveBackendMode", () => {
     expect(client).toBeInstanceOf(HttpBackendClient);
     await expect(client.listSessions()).rejects.toBeInstanceOf(MissingBackendTokenError);
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+describe("HttpBackendClient pengaturan global tanpa cwd", () => {
+  const POLICY = {
+    cwd: "*",
+    rules: [],
+    allowSecretFiles: false,
+    allowOutsideWorkspace: false,
+  };
+  const VERIFY = {
+    cwd: "*",
+    enabled: false,
+    commands: [],
+    detectedCommands: [],
+    maxRetries: 2,
+  };
+
+  it("getProjectSafetyPolicy() tanpa cwd mengirim GET /v1/workspace/safety tanpa query", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, POLICY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.getProjectSafetyPolicy();
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/safety`);
+    expect(init.method).toBe("GET");
+  });
+
+  it("getProjectSafetyPolicy(cwd) tetap meneruskan cwd sebagai label proyek aktif", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, POLICY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.getProjectSafetyPolicy("/tmp/proj");
+
+    const [url] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/safety?cwd=%2Ftmp%2Fproj`);
+  });
+
+  it("updateProjectSafetyFlags tanpa cwd mengirim body tanpa kunci cwd", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, POLICY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.updateProjectSafetyFlags({ allowSecretFiles: true });
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/safety/flags`);
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body as string)).toEqual({ allowSecretFiles: true });
+  });
+
+  it("deleteProjectSafetyRule tanpa cwd menghapus aturan global", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, POLICY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.deleteProjectSafetyRule(undefined, "rule-1");
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/safety/rules/rule-1`);
+    expect(init.method).toBe("DELETE");
+  });
+
+  it("addProjectSafetyRule tanpa cwd menyimpan aturan global", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, POLICY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.addProjectSafetyRule({
+      actionClass: "shell",
+      pattern: "Bash:npm test",
+      behavior: "always_allow",
+    });
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/safety/rules`);
+    expect(JSON.parse(init.body as string)).not.toHaveProperty("cwd");
+  });
+
+  it("getVerifyConfig() tanpa cwd mengirim GET tanpa query", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, VERIFY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.getVerifyConfig();
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/verify/config`);
+    expect(init.method).toBe("GET");
+  });
+
+  it("updateVerifyConfig tanpa cwd mengirim body tanpa kunci cwd", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, VERIFY));
+    const client = makeClient(fetchFn as unknown as typeof fetch);
+
+    await client.updateVerifyConfig({ enabled: true, commands: ["npm test"] });
+
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${BASE}/v1/workspace/verify/config`);
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body as string)).toEqual({ enabled: true, commands: ["npm test"] });
   });
 });

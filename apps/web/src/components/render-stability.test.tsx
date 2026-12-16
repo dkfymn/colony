@@ -9,7 +9,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App, { CommandPalette } from "../App";
-import { useStore } from "../store/useStore";
+import { client, useStore } from "../store/useStore";
 import { Timeline } from "./Timeline";
 import { Composer } from "./Composer";
 import { Sidebar } from "./Sidebar";
@@ -42,6 +42,9 @@ function resetStoreToEmptySession(): void {
     pinnedSessionIds: [],
     unreadSessionIds: [],
     newSessionOptions: { cwd: "/home/dkaary/my-app" },
+    artifactsBySession: {},
+    selectedFile: null,
+    fileTree: null,
   });
 }
 
@@ -1738,6 +1741,88 @@ describe("clean UI layout verification", () => {
     expect(tabs()).toContain("Terminal");
     act(() => useStore.getState().setInspectorTab("home"));
     expect(questions()).toContain("1");
+  });
+});
+
+describe("side panel artifacts per sesi", () => {
+  const artifact = (sessionId: string, path: string, title: string) => ({
+    id: `${sessionId}:${path}`,
+    sessionId,
+    path,
+    relativePath: path.replace("/tmp/proj-a/", ""),
+    title,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    exists: true,
+  });
+
+  it("Welcome tidak memakai artifact sesi lain; sesi baru mulai dari 0", () => {
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      workspaces: [{ path: "/tmp/ai-short", name: "ai-short" }],
+      artifactsBySession: {
+        "sesi-lama": [artifact("sesi-lama", "/tmp/proj-a/docs/plan.md", "Plan Lama")],
+      },
+      inspectorTab: "home",
+    } as never);
+    const { container, unmount } = render(<Inspector />);
+    expect(container.querySelector('[aria-label="Artifacts"]')!.textContent).toContain("0");
+    expect(container.textContent).not.toContain("Plan Lama");
+    unmount();
+
+    useStore.setState({
+      sessions: [
+        { sessionId: "sesi-baru", cwd: "/tmp/proj-b", title: "Baru", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "sesi-baru",
+      artifactsBySession: {
+        "sesi-lama": [artifact("sesi-lama", "/tmp/proj-a/docs/plan.md", "Plan Lama")],
+      },
+      inspectorTab: "home",
+    } as never);
+    const second = render(<Inspector />);
+    expect(second.container.querySelector('[aria-label="Artifacts"]')!.textContent).toContain("0");
+    expect(second.container.textContent).not.toContain("Plan Lama");
+  });
+
+  it("menampilkan artifact sesi aktif dan membuka kontennya lewat readSessionArtifact", async () => {
+    const readSessionArtifact = vi.fn().mockResolvedValue({
+      sessionId: "s1",
+      path: "/tmp/proj-a/docs/plan.md",
+      relativePath: "docs/plan.md",
+      title: "Plan",
+      content: "# Plan\nlangkah satu",
+      size: 20,
+    });
+    const original = client.readSessionArtifact;
+    client.readSessionArtifact = readSessionArtifact;
+    const originalList = client.listSessionArtifacts;
+    client.listSessionArtifacts = vi.fn().mockResolvedValue({
+      sessionId: "s1",
+      artifacts: [artifact("s1", "/tmp/proj-a/docs/plan.md", "Plan")],
+    });
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi 1", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [] },
+      artifactsBySession: { s1: [artifact("s1", "/tmp/proj-a/docs/plan.md", "Plan")] },
+      inspectorTab: "home",
+    } as never);
+    const { container } = render(<Inspector />);
+    const section = container.querySelector('[aria-label="Artifacts"]')!;
+    expect(section.textContent).toContain("1");
+    const button = [...section.querySelectorAll("button")].find((b) =>
+      b.textContent?.trim().startsWith("Plan"),
+    )!;
+    fireEvent.click(button);
+    await waitFor(() => {
+      expect(readSessionArtifact).toHaveBeenCalledWith("s1", "/tmp/proj-a/docs/plan.md");
+      expect(container.textContent).toContain("langkah satu");
+    });
+    client.readSessionArtifact = original;
+    client.listSessionArtifacts = originalList;
   });
 });
 

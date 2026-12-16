@@ -779,7 +779,7 @@ function FilesTab() {
     );
   };
 
-  if (!activeCwd) {
+  if (!activeCwd && !selectedFile) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-[12px] text-ink3">
         <Folder size={24} strokeWidth={1.4} className="mb-2 text-ink3" />
@@ -1538,17 +1538,6 @@ function looksLikeUrl(input: string): string | null {
   return null;
 }
 
-function artifactDisplayName(filePath: string): string {
-  const base = filePath.split("/").pop() ?? filePath;
-  const stem = base.replace(/\.md$/i, "");
-  if (stem.toUpperCase() === stem && stem.length > 1) {
-    return stem.charAt(0).toUpperCase() + stem.slice(1).toLowerCase();
-  }
-  return stem
-    .replace(/[-_]+/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
 export interface InspectorProps {
   maximized?: boolean;
   onToggleMaximize?: () => void;
@@ -1573,8 +1562,10 @@ export function Inspector({
   const refreshFileTree = useStore((s) => s.refreshFileTree);
   const refreshGitStatus = useStore((s) => s.refreshGitStatus);
   const refreshTransparentLogs = useStore((s) => s.refreshTransparentLogs);
+  const refreshSessionArtifacts = useStore((s) => s.refreshSessionArtifacts);
+  const openSessionArtifact = useStore((s) => s.openSessionArtifact);
+  const artifactsBySession = useStore((s) => s.artifactsBySession);
   const gitStatus = useStore((s) => s.gitStatus);
-  const claudeConfig = useStore((s) => s.claudeConfig);
   const transparentLogs = useStore((s) => s.transparentLogs);
   const activeSessionId = useStore((s) => s.activeSessionId);
   const activeTimeline = useStore((s) => s.timelines[s.activeSessionId]);
@@ -1588,6 +1579,11 @@ export function Inspector({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastPanelKeyRef = useRef(panelKey);
   const pendingRestoreRef = useRef(false);
+
+  // Artifact sesi aktif dimuat saat panel dibuka / sesi berpindah.
+  useEffect(() => {
+    if (activeSessionId) void refreshSessionArtifacts(activeSessionId);
+  }, [activeSessionId, refreshSessionArtifacts]);
 
   // Semua state panel dikunci per sesi. Welcome memakai key khusus supaya
   // tab, query, mode diff, dan Side Questions tidak bocor antar sesi.
@@ -1714,11 +1710,29 @@ export function Inspector({
     });
   };
 
-  const openArtifactFile = (filePath: string) => {
+  const openArtifactFile = (art: { path: string; relativePath: string; title: string }) => {
+    // Viewer membaca konten dari endpoint artifact sesi; fallback ke file
+    // workspace bila artifact berada di dalam cwd proyek.
+    const open = async () => {
+      if (activeSessionId) {
+        const ok = await openSessionArtifact(activeSessionId, art.path);
+        if (ok) return;
+      }
+      if (activeCwd) void openWorkspaceFile(art.relativePath || art.path, activeCwd);
+    };
+    void open();
+    openOrFocusDynamicTab("files", {
+      id: `file-${art.path}`,
+      label: art.title,
+      filePath: art.relativePath,
+    });
+  };
+
+  const openWorkspacePath = (filePath: string) => {
     const base = filePath.split("/").pop() ?? filePath;
     if (activeCwd) void openWorkspaceFile(filePath, activeCwd);
     openOrFocusDynamicTab("files", {
-      id: `file-${filePath}`,
+      id: `ws-${filePath}`,
       label: base,
       filePath,
     });
@@ -1747,29 +1761,13 @@ export function Inspector({
     });
   };
 
-  // Artifacts: markdown docs & project instruction files
+  // Artifacts: dokumen .md/.mdx yang dibuat/diedit agent di sesi aktif.
   const artifacts = useMemo(() => {
-    if (!activeCwd) return [];
-    const seen = new Set<string>();
-    const list: Array<{ path: string; title: string }> = [];
-    const flatFiles = flattenFileNodes(fileTree?.entries ?? []);
-    for (const f of flatFiles) {
-      if (!/\.md$/i.test(f.path)) continue;
-      if (seen.has(f.path)) continue;
-      seen.add(f.path);
-      list.push({ path: f.path, title: artifactDisplayName(f.path) });
-      if (list.length >= 12) break;
-    }
-    for (const mdPath of claudeConfig?.claudeMdFiles ?? []) {
-      const rel = activeCwd && mdPath.startsWith(activeCwd)
-        ? mdPath.slice(activeCwd.length).replace(/^\/+/, "")
-        : mdPath;
-      if (!rel || seen.has(rel)) continue;
-      seen.add(rel);
-      list.push({ path: rel, title: artifactDisplayName(rel) });
-    }
-    return list;
-  }, [fileTree, claudeConfig, activeCwd]);
+    if (!activeSessionId) return [];
+    return (artifactsBySession[activeSessionId] ?? [])
+      .filter((a) => a.exists)
+      .map((a) => ({ path: a.path, relativePath: a.relativePath, title: a.title }));
+  }, [artifactsBySession, activeSessionId]);
 
   // Background Tasks: active session tool executions + transparent logs
   const backgroundTasks = useMemo(() => {
@@ -1881,7 +1879,7 @@ export function Inspector({
       return;
     }
     if (matchingWorkspaceFiles.length > 0 && matchingWorkspaceFiles[0]) {
-      openArtifactFile(matchingWorkspaceFiles[0].path);
+      openWorkspacePath(matchingWorkspaceFiles[0].path);
       setQuery("");
       return;
     }
@@ -2167,7 +2165,7 @@ export function Inspector({
                   <button
                     key={f.path}
                     type="button"
-                    onClick={() => openArtifactFile(f.path)}
+                    onClick={() => openWorkspacePath(f.path)}
                     title={f.path}
                     className="flex h-7 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
                   >
@@ -2188,15 +2186,15 @@ export function Inspector({
               </span>
             </div>
             {filteredArtifacts.length === 0 ? (
-              <p className="px-2 py-1 text-[12.5px] text-ink3/80">No markdown artifacts in workspace.</p>
+              <p className="px-2 py-1 text-[12.5px] text-ink3/80">No artifacts in this session yet.</p>
             ) : (
               <div className="space-y-1">
                 {filteredArtifacts.slice(0, 6).map((art) => (
                   <button
                     key={art.path}
                     type="button"
-                    onClick={() => openArtifactFile(art.path)}
-                    title={art.path}
+                    onClick={() => openArtifactFile(art)}
+                    title={art.relativePath || art.path}
                     className="flex h-7 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] leading-[18px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
                   >
                     <FileText size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />

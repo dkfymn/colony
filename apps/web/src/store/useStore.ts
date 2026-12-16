@@ -49,6 +49,7 @@ import type {
   RunSubagentResult,
   SaveMemoryInput,
   SaveUserHookInput,
+  SessionArtifact,
   SessionContextState,
   SessionEffort,
   SessionHistoryEntry,
@@ -666,6 +667,8 @@ interface StoreState {
   onDemandSkills: OnDemandSkillItem[];
   transparentLogs: TransparentLogEntry[];
   transparentLogsLoading: boolean;
+  /** Artifact per-sesi (.md/.mdx yang dibuat/diedit agent di sesi itu). */
+  artifactsBySession: Record<string, SessionArtifact[]>;
   previewUrl: string;
   previewAutoReload: boolean;
   previewReloadNonce: number;
@@ -767,6 +770,8 @@ interface StoreState {
   loadSkillOnDemand(draftKey: string, skillName: string): Promise<boolean>;
   applyGitHunk(path: string, hunkIndex: number, action: "accept" | "reject"): Promise<boolean>;
   refreshTransparentLogs(sessionIdOverride?: string): Promise<void>;
+  refreshSessionArtifacts(sessionIdOverride?: string): Promise<void>;
+  openSessionArtifact(sessionId: string, path: string): Promise<boolean>;
   setPreviewUrl(url: string): void;
   setPreviewAutoReload(enabled: boolean): void;
   triggerPreviewReload(): void;
@@ -1088,6 +1093,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   onDemandSkills: [],
   transparentLogs: [],
   transparentLogsLoading: false,
+  artifactsBySession: {},
   previewUrl: "http://127.0.0.1:5173",
   previewAutoReload: true,
   previewReloadNonce: 0,
@@ -1565,6 +1571,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       ...clearSessionPanelData(),
       ...closeMobileDrawers(),
     }));
+    if (id) void get().refreshSessionArtifacts(id);
     if (resolveBackendMode() !== "mock") {
       const target = get().sessions.find((s) => s.sessionId === id);
       const cwd = target?.cwd?.trim() ?? "";
@@ -1919,6 +1926,45 @@ export const useStore = create<StoreState>()((set, get) => ({
     }
   },
 
+  async refreshSessionArtifacts(sessionIdOverride) {
+    if (typeof client.listSessionArtifacts !== "function") return;
+    const sid = (sessionIdOverride ?? get().activeSessionId).trim();
+    if (!sid) return;
+    try {
+      const res = await client.listSessionArtifacts(sid);
+      set((s) => {
+        // Sesi dihapus saat request berjalan: jangan hidupkan lagi.
+        if (!s.sessions.some((x) => x.sessionId === sid) && s.activeSessionId !== sid) return {};
+        return { artifactsBySession: { ...s.artifactsBySession, [sid]: res.artifacts } };
+      });
+    } catch {
+      // abaikan: artifact opsional, panel tetap memakai cache terakhir
+    }
+  },
+
+  async openSessionArtifact(sessionId, path) {
+    if (typeof client.readSessionArtifact !== "function") return false;
+    const sid = sessionId.trim();
+    if (!sid) return false;
+    const epoch = sessionDataEpoch;
+    try {
+      const content = await client.readSessionArtifact(sid, path);
+      if (epoch !== sessionDataEpoch) return false;
+      set({
+        selectedFile: {
+          path: content.relativePath || content.path,
+          content: content.content,
+          size: content.size,
+        },
+      });
+      return true;
+    } catch (err) {
+      if (epoch !== sessionDataEpoch) return false;
+      set({ actionError: err instanceof Error ? err.message : "Gagal membaca artifact" });
+      return false;
+    }
+  },
+
   setPreviewUrl(url) {
     set({ previewUrl: url });
   },
@@ -2060,11 +2106,14 @@ export const useStore = create<StoreState>()((set, get) => ({
       const activeSessionId =
         s.activeSessionId === sessionId ? (remaining[0]?.sessionId ?? "") : s.activeSessionId;
       const openTabIds = s.openTabIds.filter((tid) => tid !== sessionId);
+      const artifactsBySession = { ...s.artifactsBySession };
+      delete artifactsBySession[sessionId];
       return {
         sessions: remaining,
         timelines,
         activeSessionId,
         openTabIds,
+        artifactsBySession,
         ...(activeSessionId !== s.activeSessionId ? clearSessionPanelData() : {}),
         pinnedSessionIds: s.pinnedSessionIds.filter((id) => id !== sessionId),
         unreadSessionIds: s.unreadSessionIds.filter((id) => id !== sessionId),
@@ -3896,6 +3945,10 @@ function applyEvent(event: UiEvent): void {
     if (edited && stateNow.previewAutoReload) {
       stateNow.triggerPreviewReload();
     }
+    if (edited && resolveBackendMode() !== "mock") {
+      // Dokumen .md/.mdx hasil edit agent langsung masuk daftar Artifact.
+      void stateNow.refreshSessionArtifacts(event.sessionId);
+    }
   } else if (event.type === "permission_requested") {
     fireCompletionNotification({
       kind: "attention",
@@ -3909,6 +3962,9 @@ function applyEvent(event: UiEvent): void {
     }
     if (resolveBackendMode() !== "mock" && stateNow.inspectorTab === "logs" && stateNow.activeSessionId === event.sessionId) {
       void stateNow.refreshTransparentLogs(event.sessionId);
+    }
+    if (resolveBackendMode() !== "mock" && stateNow.activeSessionId === event.sessionId) {
+      void stateNow.refreshSessionArtifacts(event.sessionId);
     }
     const isBackgroundTab = stateNow.activeSessionId !== event.sessionId;
     const isUnfocused = typeof document !== "undefined" && document.hasFocus?.() === false;
@@ -4152,6 +4208,7 @@ function translateEnvelope(envelope: SessionEventEnvelope): UiEvent[] {
         void useStore.getState().refreshGitStatus();
         void useStore.getState().refreshCheckpoints(sessionId);
         void useStore.getState().refreshSessionContext(sessionId);
+        void useStore.getState().refreshSessionArtifacts(sessionId);
         void useStore.getState().refreshUsageSummary();
         void useStore.getState().refreshAutoLearn();
       }

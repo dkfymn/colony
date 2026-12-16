@@ -40,6 +40,7 @@ import {
   listHooksResultSchema,
   listMemoriesResultSchema,
   listModelsResultSchema,
+  listSessionArtifactsResultSchema,
   listSessionsResultSchema,
   listSwarmsResultSchema,
   listTransparentLogsResultSchema,
@@ -59,6 +60,7 @@ import {
   routingStateSchema,
   runSubagentResultSchema,
   sendMessageResultSchema,
+  sessionArtifactContentResultSchema,
   sessionContextStateSchema,
   sessionEventEnvelopeSchema,
   sessionSkillStateSchema,
@@ -103,6 +105,7 @@ import {
   type ListHooksResult,
   type ListMemoriesResult,
   type ListModelsResult,
+  type ListSessionArtifactsResult,
   type ListSessionsResult,
   type ListSwarmsResult,
   type ListTransparentLogsResult,
@@ -133,6 +136,7 @@ import {
   type RunSubagentInput,
   type RunSubagentResult,
   type SaveMemoryInput,
+  type SessionArtifactContentResult,
   type SaveProjectRuleInput,
   type SaveUserHookInput,
   type SelectSkillsInput,
@@ -698,38 +702,44 @@ export class HttpBackendClient implements BackendClient {
     );
   }
 
-  async getProjectSafetyPolicy(cwd: string): Promise<ProjectSafetyPolicy> {
+  /* Kebijakan keamanan bersifat GLOBAL di backend: `cwd` opsional, dipakai
+     hanya sebagai label bila proyek aktif tersedia. */
+  async getProjectSafetyPolicy(cwd?: string): Promise<ProjectSafetyPolicy> {
+    const q = cwd?.trim() ? `?cwd=${encodeURIComponent(cwd.trim())}` : "";
     return this.requestJson(
-      `/v1/workspace/safety?cwd=${encodeURIComponent(cwd)}`,
+      `/v1/workspace/safety${q}`,
       { method: "GET" },
       (v) => projectSafetyPolicySchema.parse(v),
     );
   }
 
   async addProjectSafetyRule(input: SaveProjectRuleInput): Promise<ProjectSafetyPolicy> {
+    const { cwd, ...rest } = input as SaveProjectRuleInput & { cwd?: string };
     return this.requestJson(
       "/v1/workspace/safety/rules",
-      { method: "POST", body: input },
+      { method: "POST", body: { ...rest, ...(cwd?.trim() ? { cwd: cwd.trim() } : {}) } },
       (v) => projectSafetyPolicySchema.parse(v),
     );
   }
 
-  async deleteProjectSafetyRule(cwd: string, ruleId: string): Promise<ProjectSafetyPolicy> {
+  async deleteProjectSafetyRule(cwd: string | undefined, ruleId: string): Promise<ProjectSafetyPolicy> {
+    const q = cwd?.trim() ? `?cwd=${encodeURIComponent(cwd.trim())}` : "";
     return this.requestJson(
-      `/v1/workspace/safety/rules/${encodeURIComponent(ruleId)}?cwd=${encodeURIComponent(cwd)}`,
+      `/v1/workspace/safety/rules/${encodeURIComponent(ruleId)}${q}`,
       { method: "DELETE" },
       (v) => projectSafetyPolicySchema.parse(v),
     );
   }
 
   async updateProjectSafetyFlags(input: {
-    cwd: string;
+    cwd?: string;
     allowSecretFiles?: boolean;
     allowOutsideWorkspace?: boolean;
   }): Promise<ProjectSafetyPolicy> {
+    const { cwd, ...rest } = input;
     return this.requestJson(
       "/v1/workspace/safety/flags",
-      { method: "PATCH", body: input },
+      { method: "PATCH", body: { ...rest, ...(cwd?.trim() ? { cwd: cwd.trim() } : {}) } },
       (v) => projectSafetyPolicySchema.parse(v),
     );
   }
@@ -806,23 +816,26 @@ export class HttpBackendClient implements BackendClient {
     );
   }
 
-  async getVerifyConfig(cwd: string): Promise<ProjectVerifyConfig> {
+  /* Konfigurasi Auto-Verify bersifat GLOBAL di backend: `cwd` opsional. */
+  async getVerifyConfig(cwd?: string): Promise<ProjectVerifyConfig> {
+    const q = cwd?.trim() ? `?cwd=${encodeURIComponent(cwd.trim())}` : "";
     return this.requestJson(
-      `/v1/workspace/verify/config?cwd=${encodeURIComponent(cwd)}`,
+      `/v1/workspace/verify/config${q}`,
       { method: "GET" },
       (v) => projectVerifyConfigSchema.parse(v),
     );
   }
 
   async updateVerifyConfig(input: {
-    cwd: string;
+    cwd?: string;
     enabled?: boolean;
     commands?: string[];
     maxRetries?: number;
   }): Promise<ProjectVerifyConfig> {
+    const { cwd, ...rest } = input;
     return this.requestJson(
       "/v1/workspace/verify/config",
-      { method: "PATCH", body: input },
+      { method: "PATCH", body: { ...rest, ...(cwd?.trim() ? { cwd: cwd.trim() } : {}) } },
       (v) => projectVerifyConfigSchema.parse(v),
     );
   }
@@ -974,6 +987,36 @@ export class HttpBackendClient implements BackendClient {
       `/v1/sessions/${encodeURIComponent(sessionId)}/logs`,
       { method: "GET" },
       (v) => listTransparentLogsResultSchema.parse(v),
+    );
+  }
+
+  async listSessionArtifacts(sessionId: string): Promise<ListSessionArtifactsResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+      { method: "GET" },
+      (v) => listSessionArtifactsResultSchema.parse(v),
+    );
+  }
+
+  async readSessionArtifact(
+    sessionId: string,
+    path: string,
+  ): Promise<SessionArtifactContentResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/content?path=${encodeURIComponent(path)}`,
+      { method: "GET" },
+      (v) => sessionArtifactContentResultSchema.parse(v),
+    );
+  }
+
+  async deleteSessionArtifact(
+    sessionId: string,
+    path: string,
+  ): Promise<ListSessionArtifactsResult> {
+    return this.requestJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/artifacts?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+      (v) => listSessionArtifactsResultSchema.parse(v),
     );
   }
 
@@ -1293,12 +1336,36 @@ export class HttpBackendClient implements BackendClient {
     handler: SessionEventHandler,
     options?: SubscribeEventsOptions,
   ): Unsubscribe {
+    const afterSeq = options?.afterSeq ?? 0;
+    const path = `/v1/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`;
+    return this.subscribeSse(path, handler, false);
+  }
+
+  subscribeAllEvents(handler: SessionEventHandler): Unsubscribe {
+    // Satu koneksi SSE multiplex untuk semua sesi (GET /v1/events), dengan
+    // auto-reconnect — menghindari kejenuhan 6 koneksi HTTP/1.1 per origin.
+    return this.subscribeSse("/v1/events", handler, true);
+  }
+
+  /**
+   * Inti langganan SSE berbasis fetch streaming (header token wajib, jadi
+   * EventSource tidak bisa dipakai). Parsing frame `data:` + validasi
+   * envelope dipakai bersama subscribeEvents dan subscribeAllEvents.
+   * `reconnect`: bila stream putus bukan karena unsubscribe, sambung ulang
+   * dengan backoff 500ms -> 2s (direset setiap koneksi berhasil terbuka).
+   */
+  private subscribeSse(
+    path: string,
+    handler: SessionEventHandler,
+    reconnect: boolean,
+  ): Unsubscribe {
     // Tanpa token: tidak boleh ada fetch sama sekali; unsubscribe no-op.
     if (this.resolveToken() === undefined) {
       return () => undefined;
     }
-    const controller = new AbortController();
+    let controller: AbortController | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelled = false;
 
     const processFrame = (frame: string): void => {
@@ -1323,26 +1390,29 @@ export class HttpBackendClient implements BackendClient {
       handler(envelope.data as SessionEventEnvelope);
     };
 
-    const run = async (): Promise<void> => {
-      const afterSeq = options?.afterSeq ?? 0;
-      const path = `/v1/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`;
+    // Satu percobaan koneksi. Mengembalikan true bila stream berakhir
+    // wajar/error (layak reconnect), false bila berhenti karena unsubscribe.
+    const runOnce = async (onOpen: () => void): Promise<boolean> => {
+      controller = new AbortController();
+      const signal = controller.signal;
       let response: Response;
       try {
         response = await this.doFetch(`${this.baseUrl}${path}`, {
           method: "GET",
           headers: this.headers(false),
-          signal: controller.signal,
+          signal,
         });
       } catch {
         // Abort / jaringan gagal / HTTP stream tidak terbuka: langganan
         // berakhir diam-diam (handler hanya menerima envelope valid).
-        return;
+        return !cancelled;
       }
       if (!response.ok || response.body === null) {
         // Mis. 401 bila token tidak diterima server, atau 404 sesi tidak
         // dikenal: tidak ada event yang bisa diantarkan.
-        return;
+        return !cancelled;
       }
+      onOpen();
       const decoder = new TextDecoder();
       let buffer = "";
       const drainFrames = (flushRemainder: boolean): void => {
@@ -1387,6 +1457,24 @@ export class HttpBackendClient implements BackendClient {
         }
       } catch {
         // Stream putus/abort: berhenti tanpa crash.
+        return !cancelled;
+      }
+      return !cancelled;
+    };
+
+    const run = async (): Promise<void> => {
+      let backoffMs = 500;
+      for (;;) {
+        const shouldContinue = await runOnce(() => {
+          backoffMs = 500;
+        });
+        if (!reconnect || cancelled || !shouldContinue) return;
+        await new Promise<void>((resolve) => {
+          reconnectTimer = setTimeout(resolve, backoffMs);
+        });
+        reconnectTimer = undefined;
+        backoffMs = Math.min(backoffMs * 2, 2000);
+        if (cancelled) return;
       }
     };
 
@@ -1394,7 +1482,11 @@ export class HttpBackendClient implements BackendClient {
 
     return () => {
       cancelled = true;
-      controller.abort();
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      controller?.abort();
       if (reader !== undefined) {
         void reader.cancel().catch(() => undefined);
       }
