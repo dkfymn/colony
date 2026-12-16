@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import {
   parseCliEvent,
   permissionRequestPayloadSchema,
@@ -9,6 +9,7 @@ import {
   type CheckpointSummary,
   type CompactSessionResult,
   type ImageAttachment,
+  type ListSessionArtifactsResult,
   type ListTransparentLogsResult,
   type LoopAlert,
   type PermissionDecision,
@@ -18,6 +19,8 @@ import {
   type RewindSessionResult,
   type RunSubagentInput,
   type RunSubagentResult,
+  type SessionArtifact,
+  type SessionArtifactContentResult,
   type SessionContextState,
   type SessionEventEnvelope,
   type SessionEventHandler,
@@ -183,6 +186,9 @@ export interface SessionRecord {
   forcedSkill: string | null;
   rejectedSkills: Set<string>;
   turnToolSequence: string[];
+
+  /* Per-session Artifacts (Antigravity-style: dokumen .md/.mdx yang dibuat/diedit di sesi ini) */
+  artifacts: Map<string, { path: string; title: string; updatedAt: string }>;
 }
 
 export type EngineFactory = (
@@ -262,6 +268,50 @@ const defaultEngineFactory = (
 
 function isoNow(): string {
   return new Date().toISOString();
+}
+
+function isArtifactMarkdownPath(filePath: string): boolean {
+  return /\.mdx?$/i.test(filePath.trim());
+}
+
+function prettifyArtifactTitle(filePath: string): string {
+  const base = basename(filePath).replace(/\.mdx?$/i, "");
+  if (!base) return "Artifact";
+  if (/^[A-Z0-9_-]+$/.test(base) && base.length <= 16) return base;
+  return base
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+async function resolveArtifactTitle(absPath: string): Promise<string> {
+  if (existsSync(absPath)) {
+    try {
+      const content = (await readFile(absPath, "utf8")).slice(0, 4096);
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const m = /^#{1,3}\s+(.+?)\s*#*$/.exec(line);
+        if (m && m[1]?.trim()) {
+          return m[1].trim().slice(0, 120);
+        }
+        break;
+      }
+    } catch {
+      // abaikan: pakai fallback nama berkas
+    }
+  }
+  return prettifyArtifactTitle(absPath);
+}
+
+function artifactRelativePath(cwd: string, absPath: string): string {
+  const resolvedCwd = resolve(cwd);
+  const rel = relative(resolvedCwd, absPath);
+  if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+    return rel.replace(/\\/g, "/");
+  }
+  return basename(absPath);
 }
 
 function extractToolResultText(content: unknown): string {
@@ -730,6 +780,7 @@ export class SessionManager {
       forcedSkill: null,
       rejectedSkills: new Set<string>(),
       turnToolSequence: [],
+      artifacts: new Map(),
     };
   }
 
@@ -832,6 +883,13 @@ export class SessionManager {
         lastCompactedAt: row.lastCompactedAt,
       });
       this.sessions.set(row.sessionId, record);
+      for (const art of store.listArtifacts(row.sessionId)) {
+        record.artifacts.set(art.path, {
+          path: art.path,
+          title: art.title,
+          updatedAt: art.updatedAt,
+        });
+      }
       if (canRespawn) {
         try {
           const engine = this.spawnEngineForRecord(record);
@@ -2142,6 +2200,92 @@ export class SessionManager {
     });
   }
 
+  private async recordSessionArtifact(record: SessionRecord, rawFilePath: string): Promise<void> {
+    const trimmed = rawFilePath.trim();
+    if (!trimmed || !isArtifactMarkdownPath(trimmed)) return;
+    const absPath = isAbsolute(trimmed) ? resolve(trimmed) : resolve(record.cwd, trimmed);
+    const title = await resolveArtifactTitle(absPath);
+    const updatedAt = this.now();
+    record.artifacts.set(absPath, { path: absPath, title, updatedAt });
+    this.sessionStore?.upsertArtifact({
+      sessionId: record.sessionId,
+      path: absPath,
+      title,
+      updatedAt,
+    });
+  }
+
+  private toSessionArtifact(
+    record: SessionRecord,
+    entry: { path: string; title: string; updatedAt: string },
+  ): SessionArtifact {
+    return {
+      id: entry.path,
+      sessionId: record.sessionId,
+      path: entry.path,
+      relativePath: artifactRelativePath(record.cwd, entry.path),
+      title: entry.title,
+      updatedAt: entry.updatedAt,
+      exists: existsSync(entry.path),
+    };
+  }
+
+  private resolveRegisteredArtifact(
+    record: SessionRecord,
+    targetPath: string,
+  ): { path: string; title: string; updatedAt: string } | undefined {
+    const trimmed = targetPath.trim();
+    if (!trimmed) return undefined;
+    const direct = record.artifacts.get(trimmed);
+    if (direct) return direct;
+    const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(record.cwd, trimmed);
+    return record.artifacts.get(abs);
+  }
+
+  listSessionArtifacts(sessionId: string): ListSessionArtifactsResult {
+    const record = this.getRecord(sessionId);
+    const artifacts = [...record.artifacts.values()]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((entry) => this.toSessionArtifact(record, entry));
+    return { sessionId: record.sessionId, artifacts };
+  }
+
+  async readSessionArtifact(
+    sessionId: string,
+    targetPath: string,
+  ): Promise<SessionArtifactContentResult> {
+    const record = this.getRecord(sessionId);
+    const entry = this.resolveRegisteredArtifact(record, targetPath);
+    if (!entry) {
+      throw notFoundError(`Artifact tidak ditemukan pada sesi ini: ${targetPath}`);
+    }
+    if (!existsSync(entry.path)) {
+      throw notFoundError(`Berkas artifact tidak lagi ada di disk: ${entry.path}`);
+    }
+    const st = await stat(entry.path);
+    const maxBytes = 512 * 1024;
+    const raw = await readFile(entry.path, "utf8");
+    const content = raw.length > maxBytes ? raw.slice(0, maxBytes) : raw;
+    return {
+      sessionId: record.sessionId,
+      path: entry.path,
+      relativePath: artifactRelativePath(record.cwd, entry.path),
+      title: entry.title,
+      content,
+      size: st.size,
+    };
+  }
+
+  deleteSessionArtifact(sessionId: string, targetPath: string): ListSessionArtifactsResult {
+    const record = this.getRecord(sessionId);
+    const entry = this.resolveRegisteredArtifact(record, targetPath);
+    if (entry) {
+      record.artifacts.delete(entry.path);
+      this.sessionStore?.deleteArtifact(record.sessionId, entry.path);
+    }
+    return this.listSessionArtifacts(sessionId);
+  }
+
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId);
   }
@@ -2406,7 +2550,6 @@ export class SessionManager {
           // User Hooks: after_edit dijalankan setiap kali edit/write file berhasil
           if (
             !block.is_error &&
-            existsSync(record.cwd) &&
             (toolMeta.name === "Edit" ||
               toolMeta.name === "Write" ||
               toolMeta.name === "MultiEdit" ||
@@ -2415,15 +2558,22 @@ export class SessionManager {
             const fp =
               typeof toolMeta.input["file_path"] === "string"
                 ? toolMeta.input["file_path"]
-                : undefined;
-            if (fp) record.turnEditedFiles.add(fp);
-            await this.qualityManager
-              .runHooks("after_edit", {
-                cwd: record.cwd,
-                toolName: toolMeta.name,
-                ...(fp !== undefined ? { filePath: fp } : {}),
-              })
-              .catch(() => undefined);
+                : typeof toolMeta.input["path"] === "string"
+                  ? toolMeta.input["path"]
+                  : undefined;
+            if (fp) {
+              record.turnEditedFiles.add(fp);
+              await this.recordSessionArtifact(record, fp).catch(() => undefined);
+            }
+            if (existsSync(record.cwd)) {
+              await this.qualityManager
+                .runHooks("after_edit", {
+                  cwd: record.cwd,
+                  toolName: toolMeta.name,
+                  ...(fp !== undefined ? { filePath: fp } : {}),
+                })
+                .catch(() => undefined);
+            }
           }
 
           const alert = record.loopDetector.recordToolResult({

@@ -62,7 +62,9 @@ import {
   listHooksResultSchema,
   listMemoriesResultSchema,
   listModelsResultSchema,
+  listSessionArtifactsResultSchema,
   listSessionsResultSchema,
+  sessionArtifactContentResultSchema,
   listSwarmsResultSchema,
   listTransparentLogsResultSchema,
   listUnifiedCommandsResultSchema,
@@ -1387,6 +1389,28 @@ export function createApp(deps: AppDeps): Hono {
     const sessionId = c.req.param("id");
     const entries = await deps.sessions.getSessionHistory(sessionId);
     return c.json({ sessionId, entries });
+  });
+
+  app.get("/v1/sessions/:id/artifacts", (c) => {
+    const sessionId = c.req.param("id");
+    const result = deps.sessions.listSessionArtifacts(sessionId);
+    return c.json(listSessionArtifactsResultSchema.parse(result));
+  });
+
+  app.get("/v1/sessions/:id/artifacts/content", async (c) => {
+    const sessionId = c.req.param("id");
+    const targetPath = c.req.query("path") ?? "";
+    if (!targetPath.trim()) throw validationError("Query path wajib diisi");
+    const result = await deps.sessions.readSessionArtifact(sessionId, targetPath);
+    return c.json(sessionArtifactContentResultSchema.parse(result));
+  });
+
+  app.delete("/v1/sessions/:id/artifacts", (c) => {
+    const sessionId = c.req.param("id");
+    const targetPath = c.req.query("path") ?? "";
+    if (!targetPath.trim()) throw validationError("Query path wajib diisi");
+    const result = deps.sessions.deleteSessionArtifact(sessionId, targetPath);
+    return c.json(listSessionArtifactsResultSchema.parse(result));
   });
 
   const createSseResponse = (

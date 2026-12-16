@@ -100,12 +100,46 @@ ON CONFLICT(session_id) DO UPDATE SET
   status = excluded.status,
   last_activity_at = excluded.last_activity_at`;
 
+export interface PersistedSessionArtifact {
+  sessionId: string;
+  path: string;
+  title: string;
+  updatedAt: string;
+}
+
+interface ArtifactRow {
+  session_id: string;
+  path: string;
+  title: string;
+  updated_at: string;
+}
+
+const CREATE_ARTIFACTS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS session_artifacts (
+  session_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, path)
+)`;
+
+const UPSERT_ARTIFACT_SQL = `
+INSERT INTO session_artifacts (session_id, path, title, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(session_id, path) DO UPDATE SET
+  title = excluded.title,
+  updated_at = excluded.updated_at`;
+
 export class SessionStore {
   readonly dbPath: string;
   private db: DatabaseSyncType | null = null;
   private upsertStmt: StatementSync | null = null;
   private listStmt: StatementSync | null = null;
   private deleteStmt: StatementSync | null = null;
+  private upsertArtifactStmt: StatementSync | null = null;
+  private listArtifactsStmt: StatementSync | null = null;
+  private deleteArtifactStmt: StatementSync | null = null;
+  private deleteSessionArtifactsStmt: StatementSync | null = null;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath === ":memory:" ? dbPath : resolve(dbPath);
@@ -121,6 +155,7 @@ export class SessionStore {
       };
       const db = new sqlite.DatabaseSync(this.dbPath);
       db.exec(CREATE_TABLE_SQL);
+      db.exec(CREATE_ARTIFACTS_TABLE_SQL);
       // Migrasi DB lama: tambah kolom konteks bila belum ada.
       const cols = db.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{
         name: string;
@@ -237,8 +272,58 @@ export class SessionStore {
     try {
       this.deleteStmt ??= db.prepare("DELETE FROM sessions WHERE session_id = ?");
       this.deleteStmt.run(sessionId);
+      this.deleteSessionArtifactsStmt ??= db.prepare(
+        "DELETE FROM session_artifacts WHERE session_id = ?",
+      );
+      this.deleteSessionArtifactsStmt.run(sessionId);
     } catch {
       // best-effort: baris yatim lebih baik daripada crash.
+    }
+  }
+
+  upsertArtifact(row: PersistedSessionArtifact): void {
+    const db = this.db;
+    if (db === null) return;
+    try {
+      this.upsertArtifactStmt ??= db.prepare(UPSERT_ARTIFACT_SQL);
+      this.upsertArtifactStmt.run(row.sessionId, row.path, row.title, row.updatedAt);
+    } catch {
+      // best-effort
+    }
+  }
+
+  listArtifacts(sessionId: string): PersistedSessionArtifact[] {
+    const db = this.db;
+    if (db === null) return [];
+    try {
+      this.listArtifactsStmt ??= db.prepare(
+        `SELECT session_id, path, title, updated_at
+         FROM session_artifacts
+         WHERE session_id = ?
+         ORDER BY updated_at DESC`,
+      );
+      const rows = this.listArtifactsStmt.all(sessionId) as unknown as ArtifactRow[];
+      return rows.map((r) => ({
+        sessionId: r.session_id,
+        path: r.path,
+        title: r.title,
+        updatedAt: r.updated_at,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  deleteArtifact(sessionId: string, path: string): void {
+    const db = this.db;
+    if (db === null) return;
+    try {
+      this.deleteArtifactStmt ??= db.prepare(
+        "DELETE FROM session_artifacts WHERE session_id = ? AND path = ?",
+      );
+      this.deleteArtifactStmt.run(sessionId, path);
+    } catch {
+      // best-effort
     }
   }
 
@@ -253,6 +338,10 @@ export class SessionStore {
       this.upsertStmt = null;
       this.listStmt = null;
       this.deleteStmt = null;
+      this.upsertArtifactStmt = null;
+      this.listArtifactsStmt = null;
+      this.deleteArtifactStmt = null;
+      this.deleteSessionArtifactsStmt = null;
     }
   }
 }

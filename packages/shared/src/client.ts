@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { cliEventSchema, type CliEvent } from "./events.js";
 import type {
+  ListSessionArtifactsResult,
+  SessionArtifactContentResult,
+} from "./artifacts.js";
+import type {
   ListModelsResult,
   RouterStatus,
   UpdateRouterAliasesInput,
@@ -516,4 +520,8 @@ export interface BackendClient {
   removeQuarantinedSkill?(quarantineId: string): Promise<SkillDiscoveryState>;
   toggleInstalledSkill?(id: string, enabled: boolean, cwd?: string): Promise<SkillDiscoveryState>;
   uninstallExternalSkill?(id: string, cwd?: string): Promise<SkillDiscoveryState>;
+  /** Artifact per-sesi (dokumen .md/.mdx yang dibuat atau diedit agent di sesi tersebut). */
+  listSessionArtifacts?(sessionId: string): Promise<ListSessionArtifactsResult>;
+  readSessionArtifact?(sessionId: string, path: string): Promise<SessionArtifactContentResult>;
+  deleteSessionArtifact?(sessionId: string, path: string): Promise<ListSessionArtifactsResult>;
 }
