@@ -12,13 +12,14 @@ import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
   GitFork,
   History,
-  Loader2,
+
   Paperclip,
   Play,
   RefreshCw,
@@ -103,9 +104,15 @@ function Markdown({ text }: { text: string }) {
   );
 }
 
-function formatThoughtDuration(ms: number): string {
-  const secs = Math.max(0.1, ms / 1000);
-  return `${secs.toFixed(1)}s`;
+/** Ringkasan satu baris dari teks thinking (gaya screenshot): baris bermakna pertama, maks 72 karakter. */
+export function thinkingSummary(text: string): string | null {
+  const line = text
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!line) return null;
+  const flat = line.replace(/\s+/g, " ");
+  return flat.length > 72 ? `${flat.slice(0, 72).trimEnd()}…` : flat;
 }
 
 function ThinkingBlock({ item, density }: { item: ThinkingItem; density: string }) {
@@ -136,28 +143,31 @@ function ThinkingBlock({ item, density }: { item: ThinkingItem; density: string 
         ? liveMs
         : undefined;
 
-  const label = item.done
-    ? effectiveDoneMs !== undefined
-      ? `Thought for ${formatThoughtDuration(effectiveDoneMs)}`
-      : "Thought"
-    : liveMs >= 100
-      ? `Thinking… ${formatThoughtDuration(liveMs)}`
-      : "Thinking…";
-
   const hasBody = item.text.trim().length > 0;
+  // Gaya screenshot: satu baris redup — frasa ringkasan aktivitas + durasi + chevron expand.
+  const phrase = thinkingSummary(item.text) ?? (item.done ? "Thought" : "Thinking…");
+  const durationToShow = item.done
+    ? effectiveDoneMs
+    : liveMs >= 100
+      ? liveMs
+      : undefined;
 
   return (
-    <div>
+    <div data-thinking-line="true">
       <button
         type="button"
         onClick={() => hasBody && setOpen((v) => !v)}
         aria-expanded={hasBody ? open : undefined}
-        className={`flex items-center gap-1.5 py-0.5 text-[13.5px] leading-[20px] text-ink3 transition-colors ${
+        className={`flex items-center gap-2 py-0.5 text-[13px] leading-[20px] text-ink3 transition-colors ${
           hasBody ? "hover:text-ink2" : "cursor-default"
         }`}
       >
-        {!item.done && <Loader2 size={13} strokeWidth={1.7} className="shrink-0 animate-spin text-ink3" />}
-        <span>{label}</span>
+        <span className="max-w-[560px] truncate">{phrase}</span>
+        {durationToShow !== undefined && (
+          <span data-thinking-duration="true" className="shrink-0 text-ink3/80">
+            {formatTurnDuration(durationToShow)}
+          </span>
+        )}
         {hasBody && (
           <ChevronRight
             size={14}
@@ -197,11 +207,17 @@ function PendingThinkingIndicator({ modelLabel }: { modelLabel: string }) {
           {modelLabel}
         </span>
       </div>
-      <div className="flex items-center gap-1.5 py-0.5 text-[13.5px] leading-[20px] text-ink3">
-        <Loader2 size={13} strokeWidth={1.7} className="shrink-0 animate-spin text-ink3" />
-        <span>
-          {elapsedMs >= 100 ? `Thinking… ${formatThoughtDuration(elapsedMs)}` : "Thinking…"}
-        </span>
+      {/* Gaya screenshot: baris redup frasa + durasi, tanpa spinner. */}
+      <div
+        data-pending-thinking="true"
+        className="flex items-center gap-2 py-0.5 text-[13px] leading-[20px] text-ink3"
+      >
+        <span className="truncate">Thinking…</span>
+        {elapsedMs >= 100 && (
+          <span data-thinking-duration="true" className="shrink-0 text-ink3/80">
+            {formatTurnDuration(elapsedMs)}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -266,7 +282,7 @@ export function Timeline() {
   const density = useStore((s) => s.density);
   const locale = useStore((s) => s.locale);
   const sendMessage = useStore((s) => s.sendMessage);
-  const newSession = useStore((s) => s.newSession);
+  const openDraftSession = useStore((s) => s.openDraftSession);
   const setDraft = useStore((s) => s.setDraft);
   const rewindSession = useStore((s) => s.rewindSession);
   const lastRestoreNotice = useStore((s) => s.lastRestoreNotice);
@@ -297,6 +313,7 @@ export function Timeline() {
     items.some((x) => x.kind === "text");
   const [rewindMenuId, setRewindMenuId] = useState<string | null>(null);
   const [rewinding, setRewinding] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
 
   const handleRewind = async (turnIndex: number, mode: RewindMode) => {
     setRewinding(true);
@@ -319,17 +336,50 @@ export function Timeline() {
     if (el && stickRef.current) el.scrollTop = el.scrollHeight;
   }, [items, density]);
 
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    // Pertahankan pesan terakhir saat padding/fade tumbuh bersama Composer,
+    // tanpa menarik pembaca yang sedang berada di pesan lama.
+    const content = el.firstElementChild;
+    const observer = new ResizeObserver(() => {
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    if (content) observer.observe(content, { box: "border-box" });
+    return () => observer.disconnect();
+  }, []);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    setAtBottom(stickRef.current);
+  };
+
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickRef.current = true;
+    setAtBottom(true);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
   const [copiedResult, setCopiedResult] = useState<string | null>(null);
 
   return (
-    <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-5 px-6 pb-5 pt-12 lg:pt-7">
+    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div
+      ref={scrollRef}
+      onScroll={handleScroll}
+      data-chat-scroll="true"
+      className="chat-scroll min-h-0 flex-1 overflow-y-auto"
+    >
+      <div
+        data-chat-scroll-content="true"
+        className="mx-auto flex w-full max-w-[768px] flex-col gap-5 px-6 pb-0 pt-4"
+        style={{ paddingBottom: "calc(var(--composer-h, 96px) + 16px + 24px)" }}
+      >
         {lastRestoreNotice && (
           <div
             role="status"
@@ -516,8 +566,8 @@ export function Timeline() {
                     </div>
                   )}
                   {rewindMenuId === item.id && (
-                    <div className="absolute right-0 top-full z-20 mt-1 w-[220px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
-                      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-ink3">
+                    <div className="absolute right-0 top-full z-20 mt-1 w-[220px] rounded-xl border border-line bg-surface p-1.5 pop-shadow">
+                      <div className="px-2 py-1 text-[10px] font-medium text-ink3">
                         Rewind ke sebelum pesan #{userTurnIndex + 1}
                       </div>
                       <button
@@ -693,7 +743,7 @@ export function Timeline() {
                     <button
                       type="button"
                       title="Fork ke sesi baru dengan prompt ini"
-                      onClick={async () => {
+                      onClick={() => {
                         let promptText = "";
                         for (let j = i - 1; j >= 0; j -= 1) {
                           const candidate = items[j];
@@ -702,9 +752,10 @@ export function Timeline() {
                             break;
                           }
                         }
-                        const createdId = await newSession(activeSession?.cwd);
-                        if (createdId && promptText) {
-                          setDraft(createdId, promptText);
+                        // Fork sebagai draft tertunda: sesi nyata dibuat saat prompt dikirim.
+                        openDraftSession(activeSession?.cwd ?? "");
+                        if (promptText) {
+                          setDraft("__welcome__", promptText);
                         }
                       }}
                       className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-hov hover:text-ink2"
@@ -822,7 +873,7 @@ export function Timeline() {
             {spawnedAgentResults.map((res) => (
               <div key={res.id} className="mt-2 rounded-lg border border-line bg-well p-2.5">
                 <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                  <span className="rounded bg-primary-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-primary">
+                  <span className="rounded bg-primary-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
                     {res.agent}
                   </span>
                   {res.model && (
@@ -864,7 +915,7 @@ export function Timeline() {
             {subagentResults.map((res, idx) => (
               <div key={idx} className="mt-2 rounded-lg border border-line bg-well p-2.5">
                 <div className="mb-1 flex items-center gap-2">
-                  <span className="rounded bg-primary-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-primary">
+                  <span className="rounded bg-primary-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
                     {res.role}
                   </span>
                   <span className="font-mono text-[10px] text-ink3">
@@ -884,6 +935,30 @@ export function Timeline() {
           </div>
         )}
       </div>
+    </div>
+    {/* Lompat ke pesan terbaru saat pembaca berada di atas. */}
+    {!atBottom && (
+      <button
+        type="button"
+        data-chat-scroll-bottom="true"
+        aria-label="Scroll ke pesan terbaru"
+        title="Scroll ke pesan terbaru"
+        onClick={scrollToBottom}
+        className="absolute left-1/2 z-10 grid h-8 w-8 -translate-x-1/2 place-items-center rounded-full border border-line2 bg-surface text-ink2 transition-colors pop-shadow hover:text-ink"
+        style={{ bottom: "calc(var(--composer-h, 96px) + 40px)" }}
+      >
+        <ArrowDown size={15} strokeWidth={1.8} />
+      </button>
+    )}
+    {/* Fade atas viewport chat: konten tenggelam ke latar canvas di 10px paling atas,
+        tepat di bawah header, seperti gradasi pada gambar referensi. */}
+    <div
+      data-chat-top-fade="true"
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-x-0 top-0 h-[10px]"
+      style={{ background: "linear-gradient(to bottom, var(--bg-app), transparent)" }}
+    />
+    {/* Fade bawah dipasang oleh dock composer di App, tepat di atas chatbox. */}
     </div>
   );
 }

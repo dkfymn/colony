@@ -1,6 +1,6 @@
 {
   "name": "@claude-gui/desktop",
-  "version": "0.1.0",
+  "version": "0.1.31",
   "private": true,
   "type": "module",
   "main": "./dist/main.js",
@@ -11,7 +11,8 @@
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "prepack": "npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server && npm run build --workspace=@claude-gui/web && npm run build --workspace=@claude-gui/desktop",
-    "predist": "npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server && npm run build --workspace=@claude-gui/web && npm run build --workspace=@claude-gui/desktop"
+    "predist": "node scripts/bump-patch-version.mjs && npm run build --workspace=@claude-gui/shared && npm run build --workspace=@claude-gui/server && npm run build --workspace=@claude-gui/web && npm run build --workspace=@claude-gui/desktop",
+    "postdist": "bash scripts/install-desktop-entry.sh"
   },
   "dependencies": {
     "@claude-gui/server": "*",

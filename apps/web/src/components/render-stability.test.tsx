@@ -8,7 +8,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import App from "../App";
+import App, { CommandPalette } from "../App";
 import { useStore } from "../store/useStore";
 import { Timeline } from "./Timeline";
 import { Composer } from "./Composer";
@@ -16,7 +16,6 @@ import { Sidebar } from "./Sidebar";
 import { Welcome } from "./Welcome";
 import { Inspector } from "./Inspector";
 import { SettingsModal } from "./SettingsModal";
-import { StatusBar } from "./StatusBar";
 
 const EMPTY_ID = "session-belum-ada";
 
@@ -36,6 +35,10 @@ function resetStoreToEmptySession(): void {
     toolPage: null,
     swarmBoardOpen: false,
     welcomeGreeting: { status: "ready", text: "Siap berkarya?" },
+    sessionContext: null,
+    usageSummary: null,
+    locale: "en",
+    commandPaletteOpen: false,
     pinnedSessionIds: [],
     unreadSessionIds: [],
     newSessionOptions: { cwd: "/home/dkaary/my-app" },
@@ -66,6 +69,11 @@ beforeAll(() => {
 
 beforeEach(() => {
   resetStoreToEmptySession();
+  try {
+    localStorage.removeItem("colony-model-efforts");
+  } catch {
+    // localStorage unavailable
+  }
 });
 
 afterEach(() => {
@@ -82,6 +90,40 @@ describe("render mount pertama dengan store kosong (React #185)", () => {
     expect(scrollContainer).not.toBeNull();
     // Kontainer dalam (kolom timeline) ikut ter-render: root tidak kosong.
     expect(scrollContainer?.firstElementChild).not.toBeNull();
+  });
+
+  it("Timeline tetap di pesan terakhir saat viewport mengecil, tetapi tidak menarik pembaca pesan lama", () => {
+    let notifyResize = () => {};
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { notifyResize = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      const { container, unmount } = render(<Timeline />);
+      const viewport = container.querySelector(".overflow-y-auto") as HTMLElement;
+      let height = 600;
+      Object.defineProperties(viewport, {
+        scrollHeight: { configurable: true, get: () => 1200 },
+        clientHeight: { configurable: true, get: () => height },
+      });
+      viewport.scrollTop = 600;
+      fireEvent.scroll(viewport);
+      height = 400;
+      notifyResize();
+      expect(viewport.scrollTop).toBeGreaterThanOrEqual(800);
+      // Jangan mengubah posisi pengguna yang sedang membaca pesan lama.
+      viewport.scrollTop = 200;
+      fireEvent.scroll(viewport);
+      height = 300;
+      notifyResize();
+      expect(viewport.scrollTop).toBe(200);
+      unmount();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("Composer selesai mount dan textarea utama ada", () => {
@@ -294,6 +336,29 @@ describe("clean UI layout verification", () => {
     expect(screen.getByText("Siap berkarya?")).not.toBeNull();
   });
 
+  it("startup: greeting gagal/tanpa teks tidak mengunci app selamanya (blocker lepas setelah timeout, Welcome tetap Connecting)", async () => {
+    vi.useFakeTimers();
+    try {
+      useStore.setState({
+        sessions: [],
+        activeSessionId: "",
+        timelines: {},
+        welcomeGreeting: { status: "error", text: null, error: "9Router tidak dapat dijangkau" },
+        sidebarOpen: true,
+        newSessionOptions: { cwd: "/tmp/proj-a" },
+        drafts: { "__welcome__": "" },
+      });
+      const { container } = render(<App />);
+      expect(container.querySelector('[data-startup-blocker="true"]')).not.toBeNull();
+      // Lewati batas startup: blocker harus lepas walau greeting tetap tanpa teks.
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(container.querySelector('[data-startup-blocker="true"]')).toBeNull();
+      expect(screen.getByText("Connecting to 9Router…")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("Skills dan MCP membuka halaman penuh di canvas utama, bukan Pengaturan", () => {
     useStore.setState({ sessions: [], activeSessionId: "", toolPage: null, settingsOpen: false, sidebarOpen: true });
     cleanup();
@@ -406,8 +471,10 @@ describe("clean UI layout verification", () => {
     expect(inactiveWrap?.className).toContain("group-focus-within:opacity-100");
   });
 
-  it("StatusBar: context tampil sebagai ring mini ala OpenCode (ring + persen, tanpa label/bar lebar)", () => {
+  it("bottom bar dihapus: App tanpa footer status / 9Router Ready (konteks hanya di indikator pojok kanan atas)", () => {
     useStore.setState({
+      sidebarOpen: true,
+      inspectorOpen: false,
       sessionContext: {
         sessionId: "s1",
         estimatedTokens: 12000,
@@ -417,13 +484,207 @@ describe("clean UI layout verification", () => {
         loopAlert: null,
         lastVerification: null,
       },
-      routerStatus: null,
+      routerStatus: { online: true, baseUrl: "http://127.0.0.1:20128", latencyMs: 12, tokenConfigured: true, aliases: {} },
     });
-    const { container } = render(<StatusBar />);
-    const ring = container.querySelector('[data-context-ring="true"]');
-    expect(ring).not.toBeNull();
-    expect(container.textContent).toContain("19%");
-    expect(container.textContent).not.toContain("w-14");
+    const { container } = render(<App />);
+    expect(container.querySelector("footer")).toBeNull();
+    expect(container.textContent).not.toContain("9Router Ready");
+    // Tanpa spacer bawah: footer profil sidebar menempel ke tepi bawah window
+    // (sebelumnya pita canvas 10px membuat footer tampak melayang).
+    expect(container.querySelector('[data-bottom-spacer="true"]')).toBeNull();
+    // Indikator konteks pojok kanan atas tetap ada sebagai satu-satunya permukaan konteks.
+    expect(container.querySelector('[data-context-token-indicator="true"]')).not.toBeNull();
+  });
+
+  it("New Session di sidebar hanya membuka draft: tidak membuat sesi sampai pesan pertama dikirim", async () => {
+    const { client } = await import("../store/useStore");
+    const startSpy = vi.spyOn(client, "startSession").mockResolvedValue({ sessionId: "s-baru", cwd: "/tmp/proj-a" });
+    useStore.setState({
+      sidebarOpen: true,
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi lama", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [{ kind: "user", id: "u1", text: "halo" }] },
+      newSessionOptions: { cwd: "/tmp/proj-a" },
+    });
+    render(<Sidebar hideHeader />);
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(useStore.getState().activeSessionId).toBe("");
+    expect(useStore.getState().sessions.map((s) => s.sessionId)).toEqual(["s1"]);
+    startSpy.mockRestore();
+  });
+
+  it("chat room: konten tenggelam dengan fade di 10px atas viewport chat (di bawah header)", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi fade", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: {
+        s1: [
+          { kind: "user", id: "u1", text: "halo" },
+          { kind: "text", id: "t1", text: "jawaban" },
+        ],
+      },
+    });
+    const { container } = render(<Timeline />);
+    const fade = container.querySelector('[data-chat-top-fade="true"]');
+    expect(fade).not.toBeNull();
+    expect(fade!.className).toContain("h-[10px]");
+    expect(fade!.className).toContain("top-0");
+    expect(fade!.className).not.toContain("bottom-0");
+    expect(fade!.className).toContain("pointer-events-none");
+    expect((fade as HTMLElement).style.background).toContain("linear-gradient(to bottom, var(--bg-app), transparent)");
+    // Fade bawah milik App (terpasang di atas tepi composer);
+    // Timeline hanya punya fade atas.
+    expect(container.querySelector('[data-chat-bottom-fade="true"]')).toBeNull();
+  });
+
+  it("chat room: composer melayang di atas area chat dengan fade dan padding aman", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi fade", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: {
+        s1: [
+          { kind: "user", id: "u1", text: "halo" },
+          { kind: "text", id: "t1", text: "jawaban" },
+        ],
+      },
+    });
+    const { container } = render(<App />);
+    expect(container.querySelector('[data-bottom-spacer="true"]')).toBeNull();
+    const shell = container.querySelector(".composer-shell")!;
+    const dock = shell.closest('[data-chat-composer-dock="true"]') as HTMLElement;
+    expect(dock).not.toBeNull();
+    // Composer melayang: dock tidak mengambil ruang di flex column.
+    expect(dock.classList.contains("absolute")).toBe(true);
+    expect(dock.classList.contains("bottom-0")).toBe(true);
+    expect(dock.classList.contains("pointer-events-none")).toBe(true);
+    expect(dock.classList.contains("shrink-0")).toBe(false);
+    const room = container.querySelector('[data-chat-room="true"]') as HTMLElement;
+    expect(room).not.toBeNull();
+    expect(dock.parentElement).toBe(room);
+    expect(room.classList.contains("relative")).toBe(true);
+    expect(room.classList.contains("flex-col")).toBe(true);
+    // Area scroll mengisi penuh tinggi kolom dan berada di room yang sama.
+    const viewport = container.querySelector('[data-chat-scroll="true"]') as HTMLElement;
+    expect(viewport).not.toBeNull();
+    expect(viewport.classList.contains("overflow-y-auto")).toBe(true);
+    expect(viewport.closest('[data-chat-room="true"]')).toBe(room);
+    // Padding bawah = tinggi composer + inset 16px + jarak aman 24px,
+    // supaya pesan terakhir tidak tertutup.
+    const content = container.querySelector('[data-chat-scroll-content="true"]') as HTMLElement;
+    expect(content.style.paddingBottom).toContain("calc(var(--composer-h");
+    expect(content.style.paddingBottom).toContain("16px + 24px");
+    // Overlay fade: pointer-events none, menutup composer + gap bawah, gradasi
+    // selesai tepat di dasar jarak aman supaya pesan terakhir tidak ikut pudar.
+    const fade = container.querySelector('[data-chat-bottom-fade="true"]') as HTMLElement;
+    expect(fade).not.toBeNull();
+    expect(fade.classList.contains("pointer-events-none")).toBe(true);
+    expect(fade.classList.contains("absolute")).toBe(true);
+    expect(fade.classList.contains("bottom-0")).toBe(true);
+    expect(fade.style.height).toContain("calc(var(--composer-h");
+    expect(fade.style.height).toContain("40px");
+    expect(fade.style.background).toContain("linear-gradient(to bottom, transparent 0px, var(--bg-app) 24px)");
+    // Tanpa bar solid atau garis di atas composer: hanya gradasi.
+    expect(fade.className).not.toContain("border");
+    expect(fade.style.backgroundColor).toBe("");
+    // Slot composer mendapat ref untuk mengukur tinggi ke --composer-h.
+    expect(container.querySelector('[data-chat-composer-slot="true"]')).not.toBeNull();
+  });
+
+  it("chat room: tombol bulat scroll ke bawah hanya muncul saat pembaca di atas", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi scroll", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: {
+        s1: [
+          { kind: "user", id: "u1", text: "halo" },
+          { kind: "text", id: "t1", text: "jawaban" },
+        ],
+      },
+    });
+    const { container } = render(<Timeline />);
+    const viewport = container.querySelector('[data-chat-scroll="true"]') as HTMLElement;
+    let scrollTop = 0;
+    Object.defineProperties(viewport, {
+      scrollHeight: { configurable: true, get: () => 1200 },
+      clientHeight: { configurable: true, get: () => 600 },
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = value;
+        },
+      },
+    });
+    fireEvent.scroll(viewport);
+    const button = container.querySelector('[data-chat-scroll-bottom="true"]') as HTMLElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute("aria-label")).toBeTruthy();
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { configurable: true, value: scrollTo });
+    fireEvent.click(button);
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: "smooth" }));
+    scrollTop = 600;
+    fireEvent.scroll(viewport);
+    expect(container.querySelector('[data-chat-scroll-bottom="true"]')).toBeNull();
+  });
+
+  it("room chat: top bar berisi judul sesi dengan warna menyatu background canvas", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi topbar", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: {
+        s1: [
+          { kind: "user", id: "u1", text: "halo" },
+          { kind: "text", id: "t1", text: "jawaban" },
+        ],
+      },
+    });
+    const { container } = render(<App />);
+    const topbar = container.querySelector('[data-chat-topbar="true"]');
+    expect(topbar).not.toBeNull();
+    expect(topbar!.textContent).toContain("Sesi topbar");
+    expect(topbar!.className).toContain("h-11");
+    expect((topbar as HTMLElement).style.backgroundColor).toContain("var(--bg-app)");
+    // Composer melayang di atas area chat, tidak mengambil ruang flex.
+    const composerShell = container.querySelector(".composer-shell");
+    const dock = composerShell?.closest('[data-chat-composer-dock="true"]');
+    expect(dock?.classList.contains("absolute")).toBe(true);
+    expect(dock?.classList.contains("bottom-0")).toBe(true);
+    expect(dock?.classList.contains("shrink-0")).toBe(false);
+  });
+
+  it("top bar kiri menampilkan jumlah token hari ini, bukan token konteks sesi", () => {
+    useStore.setState({
+      sessions: [{ sessionId: "s1", cwd: "/tmp/proj-a", title: "Token harian", status: "idle", updatedLabel: "now" }],
+      activeSessionId: "s1",
+      timelines: { s1: [{ kind: "user", id: "u1", text: "halo" }] },
+      usageSummary: {
+        date: "2026-12-16",
+        today: { inputTokens: 120_000, outputTokens: 42_000, requests: 12 },
+        bySession: {}, byModel: {}, byProvider: {},
+        limits: { dailySoftTokenLimit: 0, dailyHardTokenLimit: 0, dailySoftRequestLimit: 0, dailyHardRequestLimit: 0 },
+        softLimitReached: false, hardLimitReached: false,
+      },
+    });
+    const { container } = render(<App />);
+    const tokens = container.querySelector('[data-chat-topbar-tokens="true"]');
+    expect(tokens?.textContent).toContain("162k");
+    expect(tokens?.textContent).toContain("tokens");
+    expect(tokens?.getAttribute("title")).toContain("today");
+    expect(tokens?.getAttribute("title")).toContain("162,000");
+    expect(tokens?.closest('[data-chat-topbar="true"]')).not.toBeNull();
+    expect(tokens?.className).toContain("left-6");
   });
 
   it("footer turn: aksi Copy/Retry/Fork hanya tampil saat hover turn; durasi format mnt-dtk dan model ikut tampil", () => {
@@ -466,6 +727,92 @@ describe("clean UI layout verification", () => {
     // Hover menarget seluruh turn: turn membungkus pesan user sampai footer result.
     expect(turn!.contains(actions)).toBe(true);
     expect(turn!.textContent).toContain("Halo");
+  });
+
+  it("sidebar: tombol Cari membuka popup pencarian tengah (bukan filter inline)", () => {
+    useStore.setState({
+      locale: "id",
+      commandPaletteOpen: false,
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Sesi satu", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "",
+      pinnedSessionIds: [],
+      unreadSessionIds: [],
+    });
+    render(<Sidebar hideHeader />);
+    const navEl = screen.getByLabelText("Sidebar navigation");
+    const searchBtn = Array.from(navEl.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Cari"),
+    );
+    expect(searchBtn).toBeDefined();
+    fireEvent.click(searchBtn!);
+    expect(useStore.getState().commandPaletteOpen).toBe(true);
+    // Tidak ada lagi input filter inline di sidebar.
+    expect(screen.queryByPlaceholderText("Cari sesi…")).toBeNull();
+    expect(screen.queryByPlaceholderText(/Cari sesi atau proyek/)).toBeNull();
+  });
+
+  it("popup pencarian: tab Semua/Sesi/Proyek, Enter membuka sesi, klik proyek membuka halamannya", () => {
+    useStore.setState({
+      locale: "id",
+      commandPaletteOpen: true,
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Fitur AI coding agent", status: "idle", updatedLabel: "now" },
+        { sessionId: "s2", cwd: "/tmp/proj-b", title: "CapCut versi Linux Mint", status: "idle", updatedLabel: "now" },
+      ],
+      workspaces: [
+        { name: "proj-a", path: "/tmp/proj-a", isGit: false },
+        { name: "proj-b", path: "/tmp/proj-b", isGit: false },
+      ],
+      activeSessionId: "",
+      projectPagePath: null,
+      pinnedSessionIds: [],
+      unreadSessionIds: [],
+    });
+    const { container } = render(<CommandPalette />);
+    expect(container.querySelector('[data-search-palette="true"]')).not.toBeNull();
+    // Tab ala gambar: Semua / Sesi / Proyek; default Semua menampilkan sesi + proyek + aksi Sesi Baru.
+    expect(screen.getByRole("tab", { name: "Semua" })).toBeDefined();
+    expect(screen.getByRole("tab", { name: "Sesi" })).toBeDefined();
+    expect(screen.getByRole("tab", { name: "Proyek" })).toBeDefined();
+    expect(container.textContent).toContain("Fitur AI coding agent");
+    expect(container.textContent).toContain("proj-a");
+    expect(container.textContent).toContain("Sesi baru");
+
+    // Tab Proyek: hanya baris proyek.
+    fireEvent.click(screen.getByRole("tab", { name: "Proyek" }));
+    expect(container.textContent).not.toContain("Fitur AI coding agent");
+    expect(container.textContent).toContain("proj-b");
+
+    // Klik proyek membuka halaman proyek itu.
+    fireEvent.click(screen.getByText("proj-a"));
+    expect(useStore.getState().projectPagePath).toBe("/tmp/proj-a");
+    expect(useStore.getState().commandPaletteOpen).toBe(false);
+  });
+
+  it("popup pencarian: ketik memfilter, panah + Enter membuka sesi terpilih dan menutup popup", async () => {
+    useStore.setState({
+      locale: "id",
+      commandPaletteOpen: true,
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj-a", title: "Fitur AI coding agent", status: "idle", updatedLabel: "now" },
+        { sessionId: "s2", cwd: "/tmp/proj-b", title: "CapCut versi Linux Mint", status: "idle", updatedLabel: "now" },
+      ],
+      workspaces: [{ name: "proj-a", path: "/tmp/proj-a", isGit: false }],
+      activeSessionId: "",
+      projectPagePath: null,
+      pinnedSessionIds: [],
+      unreadSessionIds: [],
+    });
+    const { container } = render(<CommandPalette />);
+    const input = screen.getByPlaceholderText(/Cari sesi atau proyek/);
+    fireEvent.change(input, { target: { value: "capcut" } });
+    expect(container.textContent).toContain("CapCut versi Linux Mint");
+    expect(container.textContent).not.toContain("Fitur AI coding agent");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useStore.getState().activeSessionId).toBe("s2");
+    expect(useStore.getState().commandPaletteOpen).toBe(false);
   });
 
   it("container sesi: ikon rename/delete diganti menu titik tiga tanpa Arsipkan/Pindahkan ke bagian", () => {
@@ -523,8 +870,14 @@ describe("clean UI layout verification", () => {
       fireEvent.click(triggers[currentOrder().indexOf(title)]!);
     };
 
-    // Pin menaikkan sesi ke atas daftar.
+    // Menu rapi: wadah lebar konsisten, radius besar, dan item sejajar satu slot ikon.
     openMenuFor("Sesi kedua");
+    const menuTidy = screen.getByRole("menu");
+    expect(menuTidy.className).toContain("w-[220px]");
+    expect(menuTidy.className).toContain("rounded-[14px]");
+    expect(menuTidy.querySelectorAll('[data-menu-icon-slot="true"]').length).toBeGreaterThanOrEqual(4);
+
+    // Pin menaikkan sesi ke atas daftar (menu masih terbuka dari cek kerapian).
     fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
     expect(useStore.getState().pinnedSessionIds).toContain("s2");
     expect(currentOrder()[0]).toBe("Sesi kedua");
@@ -671,39 +1024,271 @@ describe("clean UI layout verification", () => {
     expect(useStore.getState().projectPagePath).toBe("/tmp/proj2");
   });
 
-  it("Composer menaruh hanya +, folder, dan model di dalam container serta Effort di kiri dan Ask di kanan bawah container", () => {
-    useStore.setState({ newSessionOptions: { cwd: "/home/dkaary/ai-short", model: "top-models[1m]" } });
+  it("Composer: proyek di atas, Ask di kiri tombol kirim, model hanya combo tanpa [1m] dan menu ke bawah", () => {
+    useStore.setState({
+      newSessionOptions: { cwd: "/home/dkaary/ai-short", model: "top-models[1m]" },
+      routerModels: {
+        aliases: {},
+        models: [
+          { id: "top-models[1m]", ownedBy: "combo" },
+          { id: "beta-models", ownedBy: "combo" },
+          { id: "ordinary-model", ownedBy: "gemini" },
+        ],
+        fetchedAt: "2026-12-15T00:00:00.000Z",
+      },
+    });
     const { container } = render(<Composer />);
     const shell = container.querySelector(".composer-shell");
     expect(shell).not.toBeNull();
-    expect(shell?.textContent).toContain("ai-short");
-    // Urutan di dalam container: model (top-models) sebelum folder (ai-short).
-    const modelBtn = screen.getByRole("button", { name: "top-models[1m]" });
+    // Shell berkonteks stacking z-20 (di atas chips Welcome z-auto di DOM
+    // sesudahnya) agar popover model/permission tidak pernah tertimpa chips.
+    expect(shell!.className).toContain("z-20");
+    expect(container.textContent).toContain("ai-short");
+    // Proyek di LUAR container composer: pill proyek tidak berada di dalam
+    // .composer-shell, tetapi muncul sesudah shell di dokumen (di bawah composer).
+    // Placeholder textarea disesuaikan dengan layout baru di dalam container.
+    // Teks [1m] tidak ditampilkan pada pill (id asli tetap tersimpan utuh).
+    const modelBtn = screen.getByRole("button", { name: "top-models · High" });
     const folderBtn = screen.getByRole("button", { name: "ai-short" });
     expect(modelBtn.compareDocumentPosition(folderBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(shell?.textContent).not.toContain("High");
-    expect(shell?.textContent).not.toContain("Ask");
+    // Ikon dihapus dari pill model & proyek.
+    expect(modelBtn.querySelector(".lucide-cpu")).toBeNull();
+    expect(folderBtn.querySelector(".lucide-folder")).toBeNull();
+    // Proyek asli berwarna normal (text-ink2), tidak redup seperti No Project.
+    expect(folderBtn.className).toContain("text-ink2");
+    expect(folderBtn.className).not.toContain("text-ink3");
+    // Di luar .composer-shell, tepat sesudah container di urutan dokumen.
+    expect(shell?.contains(folderBtn)).toBe(false);
+    expect(shell!.compareDocumentPosition(folderBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Placeholder disesuaikan: teks selalu di dalam container, bukan teks lama.
+    const textarea = screen.getByLabelText("Message Colony");
+    expect(textarea.getAttribute("placeholder")).toBe("Ask anything, @ to mention, / for actions");
+    expect(shell?.contains(textarea)).toBe(true);
+    expect(shell?.textContent).toContain("Ask");
     expect(shell?.textContent).not.toContain("Worktree");
-    const highBtn = screen.getByRole("button", { name: "High" });
+    // Effort tidak lagi pill terpisah di baris bawah.
+    expect(screen.queryByRole("button", { name: "High" })).toBeNull();
     const askBtn = screen.getByRole("button", { name: "Ask" });
-    expect(highBtn).not.toBeNull();
     expect(askBtn).not.toBeNull();
-    // Ask berada dalam baris justify-between di kanan bawah kontainer
-    const bottomRow = askBtn.closest("div.justify-between");
-    expect(bottomRow).not.toBeNull();
-    expect(bottomRow?.contains(highBtn)).toBe(true);
+    // Ask di dalam container, tepat di KIRI tombol kirim (Send).
+    expect(shell?.contains(askBtn)).toBe(true);
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    expect(askBtn.compareDocumentPosition(sendBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
 
-    // Dropdown Effort dan Ask terbuka ke BAWAH (top-full) secara default
-    fireEvent.click(highBtn);
-    const effortDialog = screen.getByRole("dialog", { name: /effort/i });
-    expect(effortDialog.className).toContain("top-full");
-    expect(effortDialog.className).not.toContain("bottom-full");
+    // Popover proyek: tidak nembus (solid di atas shell) dan tanpa input path absolut.
+    fireEvent.click(folderBtn);
+    const projectDialog = screen.getByRole("dialog", { name: "Pilih folder proyek" });
+    expect(projectDialog.className).toContain("z-50");
+    expect((projectDialog as HTMLElement).style.backgroundColor).not.toBe("");
+    expect(container.querySelector("#composer-cwd")).toBeNull();
+    expect(projectDialog.textContent).not.toContain("Atau ketik path absolut");
+    expect(projectDialog.textContent).toContain("No Project");
+    fireEvent.click(folderBtn);
 
+    // Klik pill model: menu dropdown SELALU terbuka ke BAWAH (top-full).
+    fireEvent.click(modelBtn);
+    const modelDialog = screen.getByRole("dialog", { name: /Pilih model/i });
+    expect(modelDialog.className).toContain("top-full");
+    expect(modelDialog.className).not.toContain("bottom-full");
+
+    // Hanya model combo yang tampil; model biasa disembunyikan.
+    expect(modelDialog.textContent).not.toContain("ordinary-model");
+    expect(modelDialog.textContent).not.toContain("[1m]");
+    // Search bar dihapus dari popup model.
+    expect(screen.queryByPlaceholderText(/Cari model/i)).toBeNull();
+    expect(screen.queryByLabelText("Cari model")).toBeNull();
+    // Header popup: 9Router Combo dengan jumlah combo yang tampil.
+    expect(modelDialog.textContent).toContain("9Router Combo (2)");
+
+    // Hover baris model: Thinking effort muncul sebagai submenu DI SEBELAH kanan menu.
+    const modelRow = Array.from(modelDialog.querySelectorAll('[role="option"]')).find((b) =>
+      b.textContent?.includes("top-models"),
+    );
+    expect(modelRow).toBeTruthy();
+    // Baris model: nama + effort + chevron. Teks combo di samping effort dihapus.
+    expect(modelRow!.textContent).not.toContain("combo");
+    expect(modelRow!.textContent).not.toContain("[1m]");
+    fireEvent.mouseEnter(modelRow!);
+    const effortMenu = screen.getByRole("listbox", { name: /Thinking effort/i });
+    expect(effortMenu.className).toContain("left-full");
+    // Ikon i di sebelah judul Thinking effort dihapus.
+    expect(effortMenu.querySelector(".lucide-info")).toBeNull();
+    expect(effortMenu.textContent).toContain("Thinking effort");
+    // Flyout sejajar dengan baris yang di-hover (top di-set dari posisi baris).
+    expect(effortMenu.style.top).not.toBe("");
+    const maxOpt = Array.from(effortMenu.querySelectorAll('[role="option"]')).find(
+      (b) => b.textContent?.trim() === "Max",
+    );
+    expect(maxOpt).toBeTruthy();
+    fireEvent.click(maxOpt!);
+    // Effort dari submenu diterapkan bersama model yang di-hover.
+    expect(useStore.getState().newSessionOptions.model).toBe("top-models[1m]");
+    expect(useStore.getState().newSessionOptions.effort).toBe("max");
+    expect(screen.getByRole("button", { name: "top-models · Max" })).not.toBeNull();
+
+    // Effort berbeda per combo (FE-only): beta-models tetap High, bukan Max milik top-models.
+    fireEvent.click(screen.getByRole("button", { name: "top-models · Max" }));
+    const dialog2 = screen.getByRole("dialog", { name: /Pilih model/i });
+    const betaRow = Array.from(dialog2.querySelectorAll('[role="option"]')).find((b) =>
+      b.textContent?.includes("beta-models"),
+    );
+    expect(betaRow).toBeTruthy();
+    expect(betaRow!.textContent).toContain("High");
+    expect(betaRow!.textContent).not.toContain("Max");
+    expect(betaRow!.textContent).not.toContain("combo");
+    fireEvent.mouseEnter(betaRow!);
+    const effortMenu2 = screen.getByRole("listbox", { name: /Thinking effort/i });
+    const lowOpt = Array.from(effortMenu2.querySelectorAll('[role="option"]')).find(
+      (b) => b.textContent?.trim() === "Low",
+    );
+    expect(lowOpt).toBeTruthy();
+    fireEvent.click(lowOpt!);
+    expect(useStore.getState().newSessionOptions.model).toBe("beta-models");
+    expect(useStore.getState().newSessionOptions.effort).toBe("low");
+    expect(screen.getByRole("button", { name: "beta-models · Low" })).not.toBeNull();
+
+    // Effort top-models tetap Max setelah pindah ke beta-models dan kembali lagi.
+    fireEvent.click(screen.getByRole("button", { name: "beta-models · Low" }));
+    const dialog3 = screen.getByRole("dialog", { name: /Pilih model/i });
+    const topRowAgain = Array.from(dialog3.querySelectorAll('[role="option"]')).find((b) =>
+      b.textContent?.includes("top-models"),
+    );
+    expect(topRowAgain).toBeTruthy();
+    expect(topRowAgain!.textContent).toContain("Max");
+    // Klik badan baris: model + effort terakhir model itu diterapkan bersama.
+    fireEvent.click(topRowAgain!);
+    expect(useStore.getState().newSessionOptions.model).toBe("top-models[1m]");
+    expect(useStore.getState().newSessionOptions.effort).toBe("max");
+    expect(screen.getByRole("button", { name: "top-models · Max" })).not.toBeNull();
+
+    // Dropdown Ask tetap terbuka ke BAWAH (top-full) secara default
     fireEvent.click(askBtn);
     const modeDialog = screen.getByRole("dialog", { name: /Mode/i });
     expect(modeDialog.className).toContain("top-full");
     expect(modeDialog.className).not.toContain("bottom-full");
+  });
+
+  it("di room chat (sesi aktif ada) popover proyek/model/Ask membuka ke ATAS; di sesi baru tetap ke bawah", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s-room", cwd: "/tmp/proj-a", title: "Room chat", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s-room",
+      timelines: { "s-room": [{ kind: "user", id: "u1", text: "halo" }] },
+      allowedRoots: ["/tmp"],
+      newSessionOptions: { cwd: "/tmp/proj-a", model: "top-models[1m]" },
+      routerModels: {
+        aliases: {},
+        models: [{ id: "top-models[1m]", ownedBy: "combo" }],
+        fetchedAt: "2026-12-15T00:00:00.000Z",
+      },
+    });
+    render(<Composer />);
+
+    fireEvent.click(screen.getByRole("button", { name: "proj-a" }));
+    const projectDialog = screen.getByRole("dialog", { name: "Pilih folder proyek" });
+    expect(projectDialog.className).toContain("bottom-full");
+    expect(projectDialog.className).not.toContain("top-full");
+    fireEvent.click(screen.getByRole("button", { name: "proj-a" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "top-models · High" }));
+    const modelDialog = screen.getByRole("dialog", { name: /Pilih model/i });
+    expect(modelDialog.className).toContain("bottom-full");
+    expect(modelDialog.className).not.toContain("top-full");
+    // Latar popover model solid eksplisit (tidak nembus).
+    expect((modelDialog as HTMLElement).style.backgroundColor).not.toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "top-models · High" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    const modeDialog = screen.getByRole("dialog", { name: /Mode/i });
+    expect(modeDialog.className).toContain("bottom-full");
+    expect(modeDialog.className).not.toContain("top-full");
+    expect((modeDialog as HTMLElement).style.backgroundColor).not.toBe("");
+  });
+
+  it("Composer Welcome tanpa folder: pill proyek No Project tanpa ikon folder", () => {
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      allowedRoots: ["/tmp"],
+      newSessionOptions: { cwd: "" },
+    });
+    const { container } = render(<Composer />);
+    const pill = screen.getByRole("button", { name: "No Project" });
+    expect(pill.querySelector(".lucide-folder")).toBeNull();
+    // No Project tampil lebih redup (text-ink3) seperti di foto, berbeda dari nama proyek asli.
+    expect(pill.className).toContain("text-ink3");
+    // No Project berada di luar container composer, di bawah .composer-shell.
+    const shell = container.querySelector(".composer-shell");
+    expect(shell).not.toBeNull();
+    expect(shell?.contains(pill)).toBe(false);
+    expect(shell!.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByLabelText("Message Colony").getAttribute("placeholder")).toBe(
+      "Ask anything, @ to mention, / for actions",
+    );
+    // Menu proyek menawarkan No Project sebagai pilihan eksplisit, terbuka ke BAWAH dari baris bawah.
+    fireEvent.click(pill);
+    const dialog = screen.getByRole("dialog", { name: /Pilih folder proyek/i });
+    expect(dialog.className).toContain("top-full");
+    expect(dialog.className).not.toContain("bottom-full");
+    expect(
+      Array.from(dialog.querySelectorAll("button")).some((b) => b.textContent?.includes("No Project")),
+    ).toBe(true);
+  });
+
+  it("App: bar konteks di atas Composer dihapus, indikator 162k di pojok kanan atas sebelah kiri toggle panel", () => {
+    useStore.setState({
+      sessions: [
+        { sessionId: "s1", cwd: "/tmp/proj", title: "Sesi konteks", status: "idle", updatedLabel: "now" },
+      ],
+      activeSessionId: "s1",
+      timelines: { s1: [{ kind: "user", id: "u1", text: "Halo" }] },
+      sessionContext: {
+        sessionId: "s1",
+        estimatedTokens: 162_000,
+        contextBudget: 200_000,
+        usagePct: 81,
+        compactionCount: 0,
+        loopAlert: null,
+        lastVerification: null,
+      },
+      usageSummary: {
+        date: "2026-12-15",
+        today: { inputTokens: 1000, outputTokens: 500, requests: 3 },
+        bySession: {},
+        byModel: {},
+        byProvider: {},
+        limits: {
+          dailySoftTokenLimit: 0,
+          dailyHardTokenLimit: 0,
+          dailySoftRequestLimit: 0,
+          dailyHardRequestLimit: 0,
+        },
+        softLimitReached: false,
+        hardLimitReached: false,
+      },
+      inspectorOpen: false,
+    });
+    const { container } = render(<App />);
+    // Indikator token compact di header kanan atas, di luar <main>, sebelum toggle panel.
+    const indicator = container.querySelector('[data-context-token-indicator="true"]');
+    expect(indicator).not.toBeNull();
+    expect(indicator?.textContent).toContain("162k");
+    expect(indicator?.closest("main")).toBeNull();
+    expect(indicator?.closest(".panel-shell")).toBeNull();
+    const toggle = container.querySelector('[data-stationary-sidepanel-toggle="true"]');
+    expect(indicator!.compareDocumentPosition(toggle!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Berada di sebelah kiri toggle panel saat panel tertutup (right: 46px).
+    expect((indicator!.parentElement as HTMLElement | null)?.style.right).toBe("46px");
+    // Bar lama di atas Composer sudah tidak ada: tanpa tombol Compact / teks Hari ini yang selalu tampil.
+    expect(screen.queryByRole("button", { name: /Compact/ })).toBeNull();
+    expect(container.textContent).not.toContain("Hari ini:");
+    // Klik indikator membuka detail konteks; Compact tetap tersedia di popover.
+    fireEvent.click(indicator!.querySelector("button")!);
+    const popover = screen.getByRole("dialog", { name: /Context/i });
+    expect(popover.textContent).toContain("81%");
+    expect(screen.getByRole("button", { name: /Compact/ })).not.toBeNull();
   });
 
   it("Side Panel (Inspector) bergaya Antigravity: tanpa tab statis Diff/Preview/Logs/Undo, dengan launcher & tab dinamis", () => {
@@ -741,7 +1326,7 @@ describe("clean UI layout verification", () => {
     expect(closeBtn.querySelector('[data-panel-filled="true"]')).not.toBeNull();
   });
 
-  it("menyelaraskan redesign Figma: ikon sidebar terisi, StatusBar tanpa model di tengah, bubble user rata kanan, header Colony, dan sesi satu baris", () => {
+  it("menyelaraskan redesign Figma: ikon sidebar terisi, tanpa bottom bar, bubble user rata kanan, header Colony, dan sesi satu baris", () => {
     useStore.setState({
       sidebarOpen: true,
       inspectorOpen: false,
@@ -827,10 +1412,8 @@ describe("clean UI layout verification", () => {
     expect(sbContainer.textContent).toContain("ai-short");
     cleanup();
 
-    // 2. StatusBar: tidak ada nama model di tengah
-    const { container: statusContainer } = render(<StatusBar />);
-    expect(statusContainer.textContent).toContain("9Router Ready");
-    expect(statusContainer.textContent).not.toContain("top-models[1m]");
+    // 2. Bottom bar dihapus: tidak ada footer status sama sekali di App.
+    expect(sbContainer.querySelector("footer")).toBeNull();
     cleanup();
 
     // 3. Timeline: bubble user pas dengan isi (w-fit) rata kanan, header Colony, dan proses tool 3 tingkat
@@ -984,7 +1567,8 @@ describe("clean UI layout verification", () => {
     expect(screen.getByText(/Thinking…/)).not.toBeNull();
     cleanup();
 
-    // 2. Thinking selesai dengan durationMs=0/undefined -> tidak menampilkan 0.0s; dengan durationMs=2400 -> Thought for 2.4s
+    // 2. Thinking selesai: gaya screenshot — frasa ringkasan + durasi + chevron expand,
+    //    tanpa spinner; durationMs=0 tidak menampilkan 0.0s, 78s tampil "1m 18s".
     useStore.setState({
       sessions: [
         {
@@ -1000,13 +1584,119 @@ describe("clean UI layout verification", () => {
         "sess-think": [
           { id: "u-think", kind: "user", text: "halo" },
           { id: "th-zero", kind: "thinking", text: "plan A", done: true, durationMs: 0 },
-          { id: "th-real", kind: "thinking", text: "plan B", done: true, durationMs: 2400 },
+          {
+            id: "th-real",
+            kind: "thinking",
+            text: "Tracing startup dan 9Router connecting latency bottlenecks yang panjang sekali melebihi batas ringkasan baris thinking",
+            done: true,
+            durationMs: 78_000,
+          },
         ],
       },
     });
-    render(<Timeline />);
+    const { container } = render(<Timeline />);
     expect(screen.queryByText(/0\.0s/)).toBeNull();
-    expect(screen.getByText("Thought")).not.toBeNull();
-    expect(screen.getByText("Thought for 2.4s")).not.toBeNull();
+    // Frasa ringkasan terpotong dari baris pertama teks thinking.
+    expect(container.textContent).toContain("Tracing startup dan 9Router connecting latency bottlenecks");
+    expect(container.textContent).not.toContain("Thought for");
+    // Durasi format menit-detik ala screenshot, di elemen durasi tersendiri, tanpa spinner.
+    const durations = Array.from(container.querySelectorAll('[data-thinking-duration="true"]')).map(
+      (el) => el.textContent,
+    );
+    expect(durations).toContain("1m 18s");
+    expect(container.querySelector('[data-thinking-line="true"] .animate-spin')).toBeNull();
+    // Chevron expand membuka isi thinking penuh.
+    const expandBtn = Array.from(
+      container.querySelectorAll('[data-thinking-line="true"] button[aria-expanded="false"]'),
+    ).find((b) => b.textContent?.includes("Tracing"));
+    expect(expandBtn).not.toBeNull();
+    fireEvent.click(expandBtn!);
+    expect(container.textContent).toContain("melebihi batas ringkasan baris thinking");
+  });
+
+  it("Composer: Enter mengirim pesan pada sesi idle (item user muncul di timeline)", async () => {
+    useStore.setState({
+      sessions: [
+        {
+          sessionId: "sess-enter",
+          title: "Sesi enter",
+          cwd: "/tmp/proj-a",
+          status: "idle",
+          updatedLabel: "now",
+        },
+      ],
+      activeSessionId: "sess-enter",
+      timelines: { "sess-enter": [] },
+      drafts: { "sess-enter": "" },
+      attachments: {},
+      imageAttachments: {},
+      resolvedReferences: {},
+    });
+    render(<Composer />);
+    const textarea = screen.getByLabelText("Message Colony");
+    fireEvent.change(textarea, { target: { value: "halo dari enter" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      const items = useStore.getState().timelines["sess-enter"] ?? [];
+      expect(items.some((i) => i.kind === "user" && i.text.includes("halo dari enter"))).toBe(true);
+    });
+  });
+
+  it("Composer: Enter dari Welcome (tanpa sesi aktif) membuat sesi lalu mengirim", async () => {
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      timelines: {},
+      drafts: { "__welcome__": "" },
+      attachments: {},
+      imageAttachments: {},
+      resolvedReferences: {},
+      newSessionOptions: { cwd: "/tmp/proj-a" },
+    });
+    render(<Composer />);
+    const textarea = screen.getByLabelText("Message Colony");
+    fireEvent.change(textarea, { target: { value: "pesan pertama dari welcome" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      const state = useStore.getState();
+      expect(state.activeSessionId).not.toBe("");
+      const items = state.timelines[state.activeSessionId] ?? [];
+      expect(items.some((i) => i.kind === "user")).toBe(true);
+    });
+  });
+});
+
+describe("SettingsModal pengaturan global vs per-proyek", () => {
+  it("tab Verify & Hooks tampil sebagai global: tanpa placeholder 'Pilih proyek' dan tanpa label 'Tambah Hook Proyek'", () => {
+    useStore.setState({ settingsOpen: true, settingsRail: "verify", verifyConfig: null, hooks: [] });
+    const { container } = render(<SettingsModal />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("Auto-Verify Setelah Edit");
+    expect(text).toContain("Global");
+    expect(text).not.toContain("Pilih proyek untuk mengatur");
+    expect(text).not.toContain("Tambah Hook Proyek");
+    expect(text).toContain("Tambah Hook");
+  });
+
+  it("tab Permissions & Safety tampil sebagai global tanpa teks per-proyek", () => {
+    useStore.setState({ settingsOpen: true, settingsRail: "permissions", projectSafetyPolicy: null });
+    const { container } = render(<SettingsModal />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("Secret Protection");
+    expect(text).toContain("Workspace Sandbox");
+    expect(text).toContain("Global");
+    expect(text).not.toContain("Pilih proyek untuk mengatur kebijakan");
+    expect(text).not.toContain("khusus untuk proyek ini");
+    expect(text).not.toContain("Aturan Persisten Proyek");
+    expect(text).not.toContain("Aturan Proyek");
+  });
+
+  it("tab Memory & Context Files tetap mempertahankan scope Proyek ini & Global", () => {
+    useStore.setState({ settingsOpen: true, settingsRail: "memory" });
+    const { container } = render(<SettingsModal />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("CLAUDE.md");
+    expect(text).toContain("Proyek ini");
+    expect(text).toContain("Global (semua proyek)");
   });
 });

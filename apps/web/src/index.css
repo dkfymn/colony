@@ -6,7 +6,7 @@
   --color-side: var(--bg-sidebar);
   --color-surface: var(--bg-surface);
   --color-elev: var(--bg-surface-2);
-  --color-hov: var(--bg-surface-2);
+  --color-hov: var(--bg-surface-hover);
   --color-well: var(--bg-inset);
   --color-line: var(--border);
   --color-line2: var(--border-strong);
@@ -32,7 +32,7 @@
   --color-add-text: var(--diff-add-fg);
   --color-del-bg: var(--diff-del-bg);
   --color-del-text: var(--diff-del-fg);
-  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-display: "Newsreader", Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 }
@@ -43,9 +43,10 @@
   --bg-app: #faf9f5;
   --bg-sidebar: #f0eee6;
   --bg-surface: #ffffff;
-  --bg-surface-2: #f5f4ed;
+  --bg-surface-2: #f6f4ec;
+  --bg-surface-hover: #f2f0e6;
   --bg-inset: #f0eee6;
-  --border: #e8e6dc;
+  --border: #e5e2d8;
   --border-strong: #d3d0c2;
 
   --text-primary: #141413;
@@ -75,6 +76,7 @@
   --diff-del-fg: #9e342e;
   --selection: rgba(198, 97, 63, 0.22);
   --focus-ring: rgba(198, 97, 63, 0.55);
+  --shadow-pop: 0 6px 18px rgba(20, 20, 19, 0.1);
 
   /* Backward-compatible aliases */
   --canvas: var(--bg-app);
@@ -101,41 +103,43 @@
 /* Dark — warm charcoal workshop (default) */
 .dark,
 :root[data-theme="dark"] {
-  --bg-app: #262624;
-  --bg-sidebar: #1f1e1d;
-  --bg-surface: #30302e;
-  --bg-surface-2: #3a3a37;
-  --bg-inset: #1b1b1a;
-  --border: #3e3e3a;
-  --border-strong: #54544f;
+  --bg-app: #141413;
+  --bg-sidebar: #1b1a18;
+  --bg-surface: #21201d;
+  --bg-surface-2: #292824;
+  --bg-surface-hover: #302f2b;
+  --bg-inset: #181715;
+  --border: #2e2d29;
+  --border-strong: #42403a;
 
-  --text-primary: #faf9f5;
-  --text-secondary: #c2c0b6;
-  --text-tertiary: #9c9a92;
+  --text-primary: #f5f3ee;
+  --text-secondary: #b0aea5;
+  --text-tertiary: #7d7b74;
   --text-disabled: #6f6e68;
 
   --accent: #d97757;
   --accent-strong: #c6613f;
   --accent-hover: #e08a6d;
-  --accent-subtle: rgba(217, 119, 87, 0.14);
+  --accent-subtle: #2e1f1a;
   --primary-border: rgba(217, 119, 87, 0.45);
   --on-accent: #ffffff;
 
-  --success: #8db26b;
-  --success-subtle: rgba(141, 178, 107, 0.15);
-  --warning: #d9a441;
-  --warning-subtle: rgba(217, 164, 65, 0.15);
-  --danger: #e5645b;
-  --danger-subtle: rgba(229, 100, 91, 0.15);
+  --success: #788c5d;
+  --success-subtle: #21271c;
+  --warning: #d99b4e;
+  --warning-subtle: #2b2216;
+  --danger: #d1605a;
+  --danger-subtle: #2d1c1b;
   --info: #6a9bcc;
-  --info-subtle: rgba(106, 155, 204, 0.15);
+  --info-subtle: #1a242e;
 
-  --diff-add-bg: rgba(120, 160, 90, 0.16);
-  --diff-add-fg: #a8cb84;
-  --diff-del-bg: rgba(229, 100, 91, 0.16);
-  --diff-del-fg: #f0968f;
+  --diff-add-bg: #1e281b;
+  --diff-add-fg: #a9c189;
+  --diff-del-bg: #2d1b1a;
+  --diff-del-fg: #e88c86;
   --selection: rgba(217, 119, 87, 0.3);
   --focus-ring: rgba(217, 119, 87, 0.55);
+  --shadow-pop: 0 6px 18px rgba(0, 0, 0, 0.32);
 
   --canvas: var(--bg-app);
   --sidebar: var(--bg-sidebar);
@@ -168,7 +172,7 @@ body {
   margin: 0;
   background: var(--bg-app);
   color: var(--text-primary);
-  font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
 }
@@ -180,6 +184,13 @@ body {
 .composer-shell {
   border: 1px solid var(--border);
   transition: border-color 150ms ease-out;
+}
+
+/* Elevation for floating surfaces (menus, popovers, modals). Depth on dark
+   themes comes from surface steps and hairlines; this shadow stays neutral
+   and small, it only separates the layer from the page. */
+.pop-shadow {
+  box-shadow: var(--shadow-pop);
 }
 
 .composer-shell:focus-within {
@@ -201,6 +212,34 @@ body {
 }
 *::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* Area scroll chat: track transparan, thumb tipis membulat hanya tampil
+   saat hover/fokus supaya pesan tetap tenang. */
+.chat-scroll {
+  overscroll-behavior: contain;
+  scrollbar-color: transparent transparent;
+}
+.chat-scroll:hover,
+.chat-scroll:focus-within {
+  scrollbar-color: var(--border-strong) transparent;
+}
+.chat-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+.chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.chat-scroll::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+.chat-scroll:hover::-webkit-scrollbar-thumb,
+.chat-scroll:focus-within::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  background-clip: padding-box;
 }
 
 @layer base {

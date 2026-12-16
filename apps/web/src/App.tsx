@@ -1,21 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  FileCode2,
-  FolderOpen,
-  GitBranch,
-  MessageSquare,
-  MessageSquarePlus,
-  Moon,
-  PanelRight,
-  Plus,
-  RefreshCw,
-  Search,
-  Settings,
-  SlidersHorizontal,
-  Sparkles,
-  Sun,
-  Terminal,
-} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Composer } from "./components/Composer";
 import { Inspector } from "./components/Inspector";
 import { PanelLeftToggleButton, PanelRightIcon } from "./components/PanelToggleIcons";
@@ -23,12 +6,19 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SwarmBoard } from "./components/SwarmBoard";
 import { McpPage, ProjectPage, ProjectsPage, SkillsPage } from "./components/ToolPages";
-import { StatusBar } from "./components/StatusBar";
+import { ContextTokenIndicator } from "./components/ContextTokenIndicator";
+import { formatCompactTokens } from "./components/ContextRing";
+import { SearchPalette } from "./components/SearchPalette";
+
+export { SearchPalette as CommandPalette };
 import { Timeline } from "./components/Timeline";
 import { Welcome } from "./components/Welcome";
 import { useStore } from "./store/useStore";
 import { getLocaleStrings } from "./lib/i18n";
 import { resolveBackendMode } from "./lib/transport/createBackendClient";
+
+/** Batas blocker startup: setelah ini app bebas dipakai walau greeting belum ready. */
+const STARTUP_BLOCKER_TIMEOUT_MS = 12_000;
 
 const LEFT_DEFAULT_WIDTH = 276;
 const LEFT_MIN_WIDTH = 220;
@@ -62,321 +52,7 @@ function useIsMobile(): boolean {
   return isMobile;
 }
 
-/* ------------------------------------------------------------------ */
-/* Command Palette (Ctrl+K)                                            */
-/* ------------------------------------------------------------------ */
-
-interface PaletteItem {
-  id: string;
-  group: "Actions" | "Sessions" | "Workspaces";
-  label: string;
-  hint?: string;
-  icon: typeof Plus;
-  run: () => void;
-}
-
-function CommandPalette() {
-  const setOpen = useStore((s) => s.setCommandPaletteOpen);
-  const sessions = useStore((s) => s.sessions);
-  const workspaces = useStore((s) => s.workspaces);
-  const theme = useStore((s) => s.theme);
-  const density = useStore((s) => s.density);
-  const [query, setQuery] = useState("");
-  const [selectedIndex, setSelectedIndex] = useState(0);
-
-  const items = useMemo<PaletteItem[]>(() => {
-    const s = useStore.getState();
-    const list: PaletteItem[] = [
-      {
-        id: "act-new",
-        group: "Actions",
-        label: "New Session",
-        hint: "Ctrl+N",
-        icon: Plus,
-        run: () => void s.newSession(),
-      },
-      {
-        id: "act-open-folder",
-        group: "Actions",
-        label: "Open Project Folder…",
-        hint: "Dialog",
-        icon: FolderOpen,
-        run: () => void s.openFolderDialog(),
-      },
-      {
-        id: "act-side-panel",
-        group: "Actions",
-        label: "Toggle Side Panel",
-        hint: "Ctrl+Shift+B",
-        icon: PanelRight,
-        run: () => s.setInspectorOpen(!s.inspectorOpen),
-      },
-      {
-        id: "act-diff",
-        group: "Actions",
-        label: "Review Changes",
-        hint: "Side Panel",
-        icon: GitBranch,
-        run: () => s.setInspectorTab("diff"),
-      },
-      {
-        id: "act-files",
-        group: "Actions",
-        label: "Open File",
-        hint: "Side Panel",
-        icon: FileCode2,
-        run: () => s.setInspectorTab("files"),
-      },
-      {
-        id: "act-terminal",
-        group: "Actions",
-        label: "Open Terminal",
-        hint: "Ctrl+J",
-        icon: Terminal,
-        run: () => s.setInspectorTab("terminal"),
-      },
-      {
-        id: "act-preview",
-        group: "Actions",
-        label: "Open Browser",
-        hint: "Side Panel",
-        icon: FileCode2,
-        run: () => s.setInspectorTab("preview"),
-      },
-      {
-        id: "act-logs",
-        group: "Actions",
-        label: "Background Tasks",
-        hint: "Side Panel",
-        icon: Terminal,
-        run: () => s.setInspectorTab("logs"),
-      },
-      {
-        id: "act-swarm-board",
-        group: "Actions",
-        label: "Toggle Swarm Board (Parallel Agents)",
-        hint: "Swarm",
-        icon: GitBranch,
-        run: () => s.setSwarmBoardOpen(!s.swarmBoardOpen),
-      },
-      {
-        id: "act-auto-learn",
-        group: "Actions",
-        label: "Open Auto-Learn Review Queue (/learn)",
-        hint: "Learn",
-        icon: Sparkles,
-        run: () => s.openSettingsRail("learn"),
-      },
-      {
-        id: "act-discover-skills",
-        group: "Actions",
-        label: "Discover & Scan GitHub Skills (/skills find)",
-        hint: "Skills",
-        icon: Search,
-        run: () => s.openSettingsRail("skills"),
-      },
-      {
-        id: "act-compact",
-        group: "Actions",
-        label: "Compact Session Context",
-        hint: "Context",
-        icon: SlidersHorizontal,
-        run: () => void s.compactActiveSession(),
-      },
-      {
-        id: "act-verify",
-        group: "Actions",
-        label: "Run Project Verification Now",
-        hint: "Verify",
-        icon: RefreshCw,
-        run: () => void s.runVerifyNow(),
-      },
-      {
-        id: "act-sub-explorer",
-        group: "Actions",
-        label: "Run Explorer Subagent (Read-Only)",
-        hint: "Subagent",
-        icon: Search,
-        run: () =>
-          void s.runSubagent(
-            "explorer",
-            "Petakan arsitektur utama dan file kunci proyek ini secara ringkas.",
-          ),
-      },
-      {
-        id: "act-sub-reviewer",
-        group: "Actions",
-        label: "Run Reviewer Subagent (Read-Only)",
-        hint: "Subagent",
-        icon: GitBranch,
-        run: () =>
-          void s.runSubagent(
-            "reviewer",
-            "Tinjau perubahan terbaru pada proyek ini dan soroti potensi bug atau edge case.",
-          ),
-      },
-      {
-        id: "act-sidechat",
-        group: "Actions",
-        label: "Open Side Chat Tab",
-        hint: "Ctrl+;",
-        icon: MessageSquarePlus,
-        run: () => s.setSideChatOpen(!(s.inspectorOpen && s.inspectorTab === "chat")),
-      },
-      {
-        id: "act-settings",
-        group: "Actions",
-        label: "Open Settings & 9Router",
-        hint: "Ctrl+,",
-        icon: Settings,
-        run: () => s.setSettingsOpen(true),
-      },
-      {
-        id: "act-theme",
-        group: "Actions",
-        label: theme === "dark" ? "Switch to Warm Light Theme" : "Switch to Warm Dark Theme",
-        icon: theme === "dark" ? Sun : Moon,
-        run: () => s.setTheme(theme === "dark" ? "light" : "dark"),
-      },
-      {
-        id: "act-density",
-        group: "Actions",
-        label: `Cycle View Density (now: ${density})`,
-        hint: "Ctrl+O",
-        icon: SlidersHorizontal,
-        run: () => s.cycleDensity(),
-      },
-      {
-        id: "act-refresh-router",
-        group: "Actions",
-        label: "Refresh 9Router Status & Models",
-        icon: RefreshCw,
-        run: () => {
-          void s.refreshRouterStatus();
-          void s.refreshModels(true);
-        },
-      },
-    ];
-
-    for (const sess of sessions) {
-      list.push({
-        id: `sess-${sess.sessionId}`,
-        group: "Sessions",
-        label: sess.title || "Untitled session",
-        hint: sess.cwd.split("/").pop() || sess.cwd,
-        icon: MessageSquare,
-        run: () => s.setActiveSession(sess.sessionId),
-      });
-    }
-
-    for (const ws of workspaces) {
-      list.push({
-        id: `ws-${ws.path}`,
-        group: "Workspaces",
-        label: ws.name,
-        hint: ws.branch ? `${ws.branch} · ${ws.path}` : ws.path,
-        icon: FolderOpen,
-        run: () => s.setNewSessionOptions({ cwd: ws.path }),
-      });
-    }
-
-    return list;
-  }, [sessions, workspaces, theme, density]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        (item.hint ?? "").toLowerCase().includes(q) ||
-        item.group.toLowerCase().includes(q),
-    );
-  }, [items, query]);
-
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
-
-  const execute = (item: PaletteItem | undefined) => {
-    if (!item) return;
-    setOpen(false);
-    item.run();
-  };
-
-  return (
-    <div
-      className="fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[12vh]"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Command Palette"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) setOpen(false);
-      }}
-    >
-      <div className="w-full max-w-[560px] overflow-hidden rounded-[14px] border border-line2 bg-surface shadow-2xl">
-        <div className="flex items-center gap-2 border-b border-line px-3.5 py-2.5">
-          <Search size={15} strokeWidth={1.6} className="shrink-0 text-ink3" />
-          <input
-            autoFocus
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                setSelectedIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setSelectedIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                execute(filtered[selectedIndex]);
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                setOpen(false);
-              }
-            }}
-            placeholder="Cari perintah, sesi, atau folder proyek…"
-            aria-label="Cari perintah"
-            className="h-7 min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink3"
-          />
-          <kbd className="rounded border border-line bg-elev px-1.5 py-0.5 font-mono text-[10px] text-ink3">Esc</kbd>
-        </div>
-
-        <div className="max-h-[360px] overflow-y-auto p-1.5">
-          {filtered.length === 0 ? (
-            <p className="px-3 py-6 text-center text-[12px] text-ink3">Tidak ada hasil cocok.</p>
-          ) : (
-            filtered.map((item, idx) => {
-              const Icon = item.icon;
-              const active = idx === selectedIndex;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={() => execute(item)}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] transition-colors ${
-                    active ? "bg-elev text-ink" : "text-ink2 hover:bg-hov"
-                  }`}
-                >
-                  <Icon size={14} strokeWidth={1.5} className={active ? "shrink-0 text-primary" : "shrink-0 text-ink3"} />
-                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                  <span className="shrink-0 rounded bg-well px-1.5 py-0.5 text-[10px] text-ink3">{item.group}</span>
-                  {item.hint && (
-                    <span className="max-w-[160px] shrink-0 truncate font-mono text-[11px] text-ink3">
-                      {item.hint}
-                    </span>
-                  )}
-                </button>
-              );
-            })
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
+/* Command Palette (Ctrl+K): lihat components/SearchPalette.tsx (re-export di bawah). */
 
 /* ------------------------------------------------------------------ */
 /* Main App                                                            */
@@ -398,8 +74,15 @@ export default function App() {
   const setSidebarOpen = useStore((s) => s.setSidebarOpen);
   const setInspectorOpen = useStore((s) => s.setInspectorOpen);
   const activeSessionId = useStore((s) => s.activeSessionId);
+  const usageSummary = useStore((s) => s.usageSummary);
+  const activeSessionTitle = useStore((s) => s.sessions.find((x) => x.sessionId === s.activeSessionId)?.title);
   const timelineLength = useStore((s) => (s.timelines[s.activeSessionId] ?? []).length);
   const t = getLocaleStrings(locale);
+  const chatTitle =
+    activeSessionTitle && activeSessionTitle !== "New session" ? activeSessionTitle : t.sidebar.newSession;
+  const todayTokens = usageSummary
+    ? usageSummary.today.inputTokens + usageSummary.today.outputTokens
+    : 0;
 
   const isMobile = useIsMobile();
 
@@ -412,6 +95,8 @@ export default function App() {
   const [resizingPanel, setResizingPanel] = useState<"left" | "right" | null>(null);
   const [inspectorMounted, setInspectorMounted] = useState(inspectorOpen);
   const [inspectorMaximized, setInspectorMaximized] = useState(false);
+  const chatRoomRef = useRef<HTMLDivElement>(null);
+  const composerSlotRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
     panel: "left" | "right";
     startX: number;
@@ -428,6 +113,23 @@ export default function App() {
         ),
       )
     : inspectorWidth;
+
+  useEffect(() => {
+    const room = chatRoomRef.current;
+    const slot = composerSlotRef.current;
+    if (!room || !slot) return;
+    // Tinggi composer dipublikasikan sebagai --composer-h: dipakai padding
+    // bawah area scroll dan tinggi fade, sehingga keduanya tumbuh bersama.
+    const apply = () => {
+      const height = Math.round(slot.getBoundingClientRect().height);
+      if (height > 0) room.style.setProperty("--composer-h", `${height}px`);
+    };
+    apply();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(apply);
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, [timelineLength === 0, activeSessionId]);
 
   useEffect(() => {
     if (inspectorOpen) {
@@ -511,10 +213,14 @@ export default function App() {
 
   // Mode http/desktop: muat sesi nyata dari backend sekali saat App
   // mount (polling status router dimulai di initializeFromBackend).
+  // Mode mock: tetap muat ringkasan token hari ini agar top bar kiri
+  // menampilkan bentuk yang sama saat dev/preview.
   useEffect(() => {
     const mode = resolveBackendMode();
     if (mode === "http" || mode === "desktop") {
       void useStore.getState().initializeFromBackend();
+    } else {
+      void useStore.getState().refreshUsageSummary();
     }
   }, []);
 
@@ -578,7 +284,8 @@ export default function App() {
           break;
         case "n":
           e.preventDefault();
-          void s.newSession();
+          // Draft tertunda: sesi server dibuat saat pesan pertama dikirim.
+          s.openDraftSession();
           break;
       }
     };
@@ -589,8 +296,17 @@ export default function App() {
   const showSidebar = sidebarOpen;
   const showInspector = inspectorOpen;
   // Startup pertama: halaman Welcome langsung tampil, tetapi seluruh klik
-  // diblokir sampai teks greeting pertama berhasil dimuat (ready).
-  const startupBlocked = !welcomeGreeting.text?.trim();
+  // diblokir sampai teks greeting pertama berhasil dimuat (ready) — dengan
+  // batas waktu. Greeting yang gagal/gantung tidak boleh mengunci app
+  // selamanya (klik New Session dan fokus Composer ikut mati di balik
+  // overlay); setelah batas lewat, overlay lepas walau Welcome tetap
+  // menampilkan Connecting sampai greeting ready.
+  const [startupTimedOut, setStartupTimedOut] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setStartupTimedOut(true), STARTUP_BLOCKER_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
+  const startupBlocked = !startupTimedOut && !welcomeGreeting.text?.trim();
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas font-sans text-ink">
@@ -611,6 +327,15 @@ export default function App() {
           <span className="translate-y-[3px] truncate font-display text-[24px] font-normal leading-[28px] tracking-[-0.01em] text-ink">
             Colony
           </span>
+        </div>
+        {/* Indikator token konteks (mis. 162k) di pojok kanan atas: sebelah kiri
+            toggle Side Panel saat panel tertutup, dan tepat di kiri tepi panel
+            saat panel terbuka di desktop. */}
+        <div
+          className="absolute top-2 z-30"
+          style={{ right: !isMobile && showInspector ? effectiveInspectorWidth + 8 : 46 }}
+        >
+          <ContextTokenIndicator />
         </div>
         {/* Stationary top-right Side Panel toggle: stays locked in place while the Side Panel glides open/closed */}
         <button
@@ -635,7 +360,7 @@ export default function App() {
               aria-hidden="true"
             />
             <div
-              className={`panel-drawer fixed inset-y-0 left-0 z-40 border-r border-line shadow-2xl ${
+              className={`panel-drawer fixed inset-y-0 left-0 z-40 border-r border-line pop-shadow ${
                 showSidebar ? "translate-x-0 opacity-100" : "-translate-x-full opacity-0 pointer-events-none"
               }`}
               style={{ width: Math.min(sidebarWidth, 320) }}
@@ -686,7 +411,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Center canvas (no top bar — clean floating toggles at corners) */}
+        {/* Center canvas: top bar chat (judul sesi) menyatu dengan background canvas;
+            toggle melayang di pojok tetap di atasnya. */}
         <main className="relative flex min-w-0 flex-1 flex-col bg-canvas" aria-label="Agent stream">
           {toolPage === "skills" ? (
             <SkillsPage />
@@ -702,10 +428,61 @@ export default function App() {
             <Welcome />
           ) : (
             <>
-              <Timeline key={activeSessionId} />
-              <div className="shrink-0 px-6 pb-4 pt-2">
-                <div className="mx-auto w-full max-w-[768px]">
-                  <Composer />
+              {/* Top bar room chat: judul sesi di tengah, warna sama dengan background
+                  canvas (--bg-app) sehingga menyatu tanpa garis pemisah. */}
+              <div
+                data-chat-topbar="true"
+                className="relative flex h-11 shrink-0 items-center justify-center px-6"
+                style={{ backgroundColor: "var(--bg-app)" }}
+              >
+                {usageSummary && (
+                  <span
+                    data-chat-topbar-tokens="true"
+                    title={`${usageSummary.today.requests} ${t.statusBar.requestsToday} · ${todayTokens.toLocaleString()} ${t.statusBar.tokensToday} ${t.sidebar.today.toLowerCase()}`}
+                    className="absolute left-6 inline-flex items-center gap-1.5 font-mono text-[11px] text-ink3"
+                  >
+                    <span className="text-ink2">{formatCompactTokens(todayTokens)}</span>
+                    <span>{t.statusBar.tokensToday}</span>
+                  </span>
+                )}
+                <span
+                  className="min-w-0 max-w-[768px] truncate text-[13px] font-medium text-ink"
+                  title={chatTitle}
+                >
+                  {chatTitle}
+                </span>
+              </div>
+              <div
+                data-chat-room="true"
+                ref={chatRoomRef}
+                className="relative flex min-h-0 flex-1 flex-col"
+              >
+                <Timeline key={activeSessionId} />
+                {/* Composer melayang di atas area chat. Timpa timeline,
+                    viewport scroll mengisi kolom penuh di belakangnya. */}
+                <div
+                  data-chat-composer-dock="true"
+                  className="pointer-events-none absolute bottom-0 inset-x-0 z-20 px-6 pb-4"
+                >
+                  {/* Fade pesan di atas composer, lalu opak sampai tepi bawah
+                      kolom supaya tidak ada teks menembus di bawah chatbox. */}
+                  <div
+                    data-chat-bottom-fade="true"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-0 left-0 right-2.5 z-0"
+                    style={{
+                      height: "calc(var(--composer-h, 96px) + 40px)",
+                      background:
+                        "linear-gradient(to bottom, transparent 0px, var(--bg-app) 24px)",
+                    }}
+                  />
+                  <div
+                    data-chat-composer-slot="true"
+                    ref={composerSlotRef}
+                    className="pointer-events-auto relative z-10 mx-auto w-full max-w-[768px]"
+                  >
+                    <Composer />
+                  </div>
                 </div>
               </div>
             </>
@@ -724,7 +501,7 @@ export default function App() {
                 aria-hidden="true"
               />
               <div
-                className={`panel-drawer fixed inset-y-0 right-0 z-40 max-w-[92vw] border-l border-line shadow-2xl ${
+                className={`panel-drawer fixed inset-y-0 right-0 z-40 max-w-[92vw] border-l border-line pop-shadow ${
                   showInspector ? "translate-x-0 opacity-100" : "translate-x-full opacity-0 pointer-events-none"
                 }`}
                 style={{ width: Math.min(inspectorWidth, 460) }}
@@ -784,10 +561,11 @@ export default function App() {
         )}
       </div>
 
-      <StatusBar />
+      {/* Tanpa spacer bawah: footer profil sidebar menempel ke tepi bawah window
+          supaya tidak terlihat melayang di atas pita canvas. */}
 
       {settingsOpen && <SettingsModal />}
-      {commandPaletteOpen && <CommandPalette />}
+      {commandPaletteOpen && <SearchPalette />}
 
       {/* Blocker startup: transparan di atas seluruh app (termasuk modal/palette)
           sampai greeting pertama ready. Halaman Welcome tetap terlihat di bawahnya. */}
