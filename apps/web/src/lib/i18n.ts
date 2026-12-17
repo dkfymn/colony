@@ -5,6 +5,14 @@ export interface LocaleStrings {
     newSession: string;
     search: string;
     searchPlaceholder: string;
+    searchAll: string;
+    searchSessions: string;
+    searchRecent: string;
+    searchActions: string;
+    searchNoResults: string;
+    searchClose: string;
+    searchSwitchTab: string;
+    searchOpenRow: string;
     projects: string;
     skills: string;
     mcp: string;
@@ -60,13 +68,13 @@ export interface LocaleStrings {
   welcome: {
     connectingRouter: string;
     subtitle: string;
-    moreProjects: string;
     openFolder: string;
   };
   composer: {
     placeholder: string;
     attach: string;
     selectFolder: string;
+    noProject: string;
     worktreeOn: string;
     worktreeOff: string;
     model: string;
@@ -106,7 +114,15 @@ const EN: LocaleStrings = {
   sidebar: {
     newSession: "New session",
     search: "Search",
-    searchPlaceholder: "Search sessions…",
+    searchPlaceholder: "Search sessions or projects…",
+    searchAll: "All",
+    searchSessions: "Sessions",
+    searchRecent: "Recent",
+    searchActions: "Actions",
+    searchNoResults: "No results match your search.",
+    searchClose: "Close",
+    searchSwitchTab: "Switch tab",
+    searchOpenRow: "Open",
     projects: "Projects",
     skills: "Skills",
     mcp: "MCP",
@@ -161,14 +177,14 @@ const EN: LocaleStrings = {
   },
   welcome: {
     connectingRouter: "Connecting to 9Router…",
-    subtitle: "Pick a project folder and describe your goal.",
-    moreProjects: "More…",
+    subtitle: "Describe your goal — pick a project folder only if you want one.",
     openFolder: "Open Folder…",
   },
   composer: {
-    placeholder: "Message, @ for context, / for commands",
+    placeholder: "Ask anything, @ to mention, / for actions",
     attach: "Attach file, image, or @ reference",
     selectFolder: "Select folder",
+    noProject: "No Project",
     worktreeOn: "Worktree isolated",
     worktreeOff: "Direct workspace",
     model: "Model",
@@ -209,7 +225,15 @@ const ID: LocaleStrings = {
   sidebar: {
     newSession: "Sesi baru",
     search: "Cari",
-    searchPlaceholder: "Cari sesi…",
+    searchPlaceholder: "Cari sesi atau proyek…",
+    searchAll: "Semua",
+    searchSessions: "Sesi",
+    searchRecent: "Terbaru",
+    searchActions: "Tindakan",
+    searchNoResults: "Tidak ada hasil yang cocok.",
+    searchClose: "Tutup",
+    searchSwitchTab: "Ganti tab",
+    searchOpenRow: "Buka",
     projects: "Proyek",
     skills: "Skills",
     mcp: "MCP",
@@ -264,14 +288,14 @@ const ID: LocaleStrings = {
   },
   welcome: {
     connectingRouter: "Menghubungkan ke 9Router…",
-    subtitle: "Pilih folder proyek lalu tulis tugas atau pertanyaan Anda.",
-    moreProjects: "Lainnya…",
+    subtitle: "Tulis tugas atau pertanyaan Anda — pilih folder proyek hanya bila perlu.",
     openFolder: "Buka Folder…",
   },
   composer: {
-    placeholder: "Tulis pesan, @ untuk konteks, / untuk perintah",
+    placeholder: "Tanya apa saja, @ untuk menyebut, / untuk aksi",
     attach: "Lampirkan file, gambar, atau @ referensi",
     selectFolder: "Pilih folder",
+    noProject: "Tanpa proyek",
     worktreeOn: "Worktree terisolasi",
     worktreeOff: "Workspace langsung",
     model: "Model",

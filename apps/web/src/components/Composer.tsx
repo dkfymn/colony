@@ -14,17 +14,15 @@ import {
   AtSign,
   Check,
   ChevronDown,
+  ChevronRight,
   Copy,
-  Cpu,
   FileCode2,
   Folder,
   FolderOpen,
-  Gauge,
   GitBranch,
   Globe,
   ImagePlus,
   Layers,
-  Minimize2,
   Paperclip,
   Plus,
   Shield,
@@ -36,6 +34,7 @@ import {
 import { client, useStore, type NewSessionOptions } from "../store/useStore";
 import { getLocaleStrings } from "../lib/i18n";
 import {
+  isNoProjectCwd,
   modelSupportsVision,
   projectLabel,
   type AtReferenceKind,
@@ -48,9 +47,26 @@ import {
   type SessionPermissionMode,
 } from "../lib/transport/types";
 import { resolveBackendMode } from "../lib/transport/createBackendClient";
-import { ContextRing } from "./ContextRing";
+import type { UiSession } from "../lib/transport/types";
 
 const EMPTY_ATTACHMENTS: string[] = [];
+
+/** Waktu aktivitas terakhir sesi untuk peringkat recency proyek. */
+function sessionTimestamp(session: UiSession): number {
+  if (session.lastActivityAt) {
+    const parsed = Date.parse(session.lastActivityAt);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  const label = session.updatedLabel.trim().toLowerCase().replace(/\s+ago$/, "");
+  if (label === "now") return Date.now();
+  const match = /^(\d+)([mhd])$/.exec(label);
+  if (match) {
+    const amount = Number(match[1]);
+    const unitMs = match[2] === "m" ? 60_000 : match[2] === "h" ? 3_600_000 : 86_400_000;
+    return Date.now() - amount * unitMs;
+  }
+  return Number.NEGATIVE_INFINITY;
+}
 const EMPTY_IMAGES: ImageAttachment[] = [];
 const EMPTY_REFS: ResolveReferenceResult[] = [];
 
@@ -120,13 +136,6 @@ async function fileToImageAttachment(file: File): Promise<ImageAttachment | null
   });
 }
 
-const ALIAS_DEFS: Array<{ key: keyof RouterAliases; label: string }> = [
-  { key: "opus", label: "Opus" },
-  { key: "sonnet", label: "Sonnet" },
-  { key: "haiku", label: "Haiku" },
-  { key: "fable", label: "Fable" },
-];
-
 const EFFORT_OPTIONS: Array<{ label: string; value: SessionEffort }> = [
   { label: "Low", value: "low" },
   { label: "Medium", value: "medium" },
@@ -147,21 +156,56 @@ const PERMISSION_OPTIONS: Array<{
   { label: "Bypass", value: "bypassPermissions", tone: "danger" },
 ];
 
-type OpenMenu = "attach" | "project" | "model" | "effort" | "permission" | null;
+type OpenMenu = "attach" | "project" | "model" | "permission" | null;
 
 const MODEL_FILTER_CAP = 40;
 const SKILL_DISCOVERY_COOLDOWN_KEY = "colony-skill-discovery-dismissed-until";
 const SKILL_DISCOVERY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+/** Label tampil model: suffix `[1m]` tidak ditampilkan (id asli tetap dipakai untuk API). */
+function displayModelId(id: string): string {
+  return id.replace(/\[1m\]$/i, "");
+}
+
+/** Model combo saja yang ditampilkan di menu model (ownedBy "combo" atau id mengandung "combo"). */
+function isComboModel(model: { id: string; ownedBy?: string }): boolean {
+  return (
+    (model.ownedBy ?? "").toLowerCase().includes("combo") ||
+    model.id.toLowerCase().includes("combo")
+  );
+}
+
+/**
+ * Effort terakhir per combo disimpan di FE (localStorage). BE hanya menerima
+ * effort sebagai sesi baru dibuat (StartSessionInput.effort), jadi effort
+ * berbeda per combo bisa diterapkan dari FE tanpa perubahan BE. Effort
+ * bawaan dari konfigurasi 9Router belum tersedia di API model.
+ */
+const MODEL_EFFORTS_STORAGE_KEY = "colony-model-efforts";
+
+function loadModelEfforts(): Record<string, SessionEffort> {
+  try {
+    const raw = localStorage.getItem(MODEL_EFFORTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const valid = new Set<string>(EFFORT_OPTIONS.map((o) => o.value));
+    const out: Record<string, SessionEffort> = {};
+    for (const [modelId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string" && valid.has(value)) out[modelId] = value as SessionEffort;
+    }
+    return out;
+  } catch {
+    return {};
   }
-  if (tokens >= 1_000) {
-    return `${Math.round(tokens / 1_000)}k`;
+}
+
+function saveModelEfforts(map: Record<string, SessionEffort>): void {
+  try {
+    localStorage.setItem(MODEL_EFFORTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage unavailable
   }
-  return String(tokens);
 }
 
 function isSkillDiscoveryInCooldown(): boolean {
@@ -192,10 +236,10 @@ function Pill({
   title,
   expanded,
 }: {
-  icon: ReactNode;
+  icon?: ReactNode;
   label: string;
   onClick?: () => void;
-  tone?: "neutral" | "warning" | "danger" | "accent";
+  tone?: "neutral" | "muted" | "warning" | "danger" | "accent";
   title?: string;
   expanded?: boolean;
 }) {
@@ -206,7 +250,9 @@ function Pill({
         ? "bg-warning-bg text-warning hover:brightness-110"
         : tone === "accent"
           ? "bg-primary-subtle text-primary hover:brightness-110"
-          : "bg-transparent text-ink2 hover:bg-hov hover:text-ink";
+          : tone === "muted"
+            ? "bg-transparent text-ink3 hover:bg-hov hover:text-ink2"
+            : "bg-transparent text-ink2 hover:bg-hov hover:text-ink";
   return (
     <button
       type="button"
@@ -216,14 +262,14 @@ function Pill({
       title={title}
       className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors ${toneCls}`}
     >
-      <span className="shrink-0 opacity-85">{icon}</span>
+      {icon && <span className="shrink-0 opacity-85">{icon}</span>}
       <span className="max-w-[160px] truncate">{label}</span>
       <ChevronDown size={12} strokeWidth={1.5} className="shrink-0 opacity-70" />
     </button>
   );
 }
 
-export function Composer() {
+export function Composer({ showProjectChips = false }: { showProjectChips?: boolean }) {
   const activeSessionId = useStore((s) => s.activeSessionId);
   const draftKey = activeSessionId || "__welcome__";
   const session = useStore((s) => s.sessions.find((x) => x.sessionId === s.activeSessionId));
@@ -263,27 +309,25 @@ export function Composer() {
   const newSessionOptions = useStore((s) => s.newSessionOptions);
   const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
   const workspaces = useStore((s) => s.workspaces);
+  const sessions = useStore((s) => s.sessions);
+  const allowedRoots = useStore((s) => s.allowedRoots);
   const routerStatus = useStore((s) => s.routerStatus);
   const routerModels = useStore((s) => s.routerModels);
   const refreshModels = useStore((s) => s.refreshModels);
   const actionError = useStore((s) => s.actionError);
   const clearActionError = useStore((s) => s.clearActionError);
   const sessionContext = useStore((s) => s.sessionContext);
-  const usageSummary = useStore((s) => s.usageSummary);
-  const compacting = useStore((s) => s.compacting);
-  const compactActiveSession = useStore((s) => s.compactActiveSession);
   const messageModelOverride = useStore((s) => s.messageModelOverride);
   const setMessageModelOverride = useStore((s) => s.setMessageModelOverride);
-  const setSettingsOpen = useStore((s) => s.setSettingsOpen);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
-  const belowRowRef = useRef<HTMLDivElement>(null);
+  const permissionRef = useRef<HTMLDivElement>(null);
+  const modelPopoverRef = useRef<HTMLDivElement>(null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
-  const [belowMenuUp, setBelowMenuUp] = useState(false);
-  const [modelQuery, setModelQuery] = useState("");
-  const [cwdDraft, setCwdDraft] = useState(newSessionOptions.cwd);
+  const [modelEfforts, setModelEfforts] = useState<Record<string, SessionEffort>>(loadModelEfforts);
+  const [effortModelId, setEffortModelId] = useState<string | null>(null);
+  const [effortRowTop, setEffortRowTop] = useState(0);
   const [dragActive, setDragActive] = useState(false);
   const [copiedError, setCopiedError] = useState(false);
   const [acIdx, setAcIdx] = useState(0);
@@ -322,7 +366,6 @@ export function Composer() {
 
   useEffect(() => {
     if (openMenu !== "model") return;
-    searchRef.current?.focus();
     if (!routerModels) void refreshModels();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openMenu]);
@@ -339,19 +382,14 @@ export function Composer() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [openMenu]);
 
+  // Arah popover: sesi baru/Welcome (belum ada sesi aktif) membuka ke BAWAH;
+  // di room chat (sesi aktif ada) membuka ke ATAS. Berlaku untuk popover
+  // proyek, model, dan Ask/permission.
+  const popoverUp = Boolean(session);
+
   const toggleMenu = (menu: Exclude<OpenMenu, null>) => {
-    if (menu === "model") setModelQuery("");
-    if (menu === "project") setCwdDraft(newSessionOptions.cwd);
-    if (menu === "effort" || menu === "permission") {
-      // Default terbuka ke BAWAH; hanya flip ke atas bila benar-benar mentok dasar layar (chat aktif)
-      const rect = belowRowRef.current?.getBoundingClientRect();
-      if (rect && typeof window !== "undefined" && window.innerHeight > 0) {
-        const spaceBelow = window.innerHeight - rect.bottom;
-        const needed = menu === "permission" ? 230 : 170;
-        setBelowMenuUp(spaceBelow < needed && rect.top > spaceBelow);
-      } else {
-        setBelowMenuUp(false);
-      }
+    if (menu === "model") {
+      setEffortModelId(null);
     }
     setOpenMenu((cur) => (cur === menu ? null : menu));
   };
@@ -372,27 +410,68 @@ export function Composer() {
     session?.model ??
     aliases.opus ??
     "Pilih model";
-  const effortLabel =
-    EFFORT_OPTIONS.find((o) => o.value === newSessionOptions.effort)?.label ?? "High";
+  // Effort per combo: ingatan FE per model, fallback effort global untuk model terpilih, lalu High.
+  const effortForModel = (modelId: string): SessionEffort =>
+    modelEfforts[modelId] ??
+    (modelId === modelLabel ? (newSessionOptions.effort ?? "high") : "high");
+  const effortLabelFor = (modelId: string): string =>
+    EFFORT_OPTIONS.find((o) => o.value === effortForModel(modelId))?.label ?? "High";
+  const effortLabel = effortLabelFor(modelLabel);
+
+  // Samakan effort global dengan ingatan model aktif agar sesi baru memakai
+  // effort per-combo yang tampil di pill. Hanya berjalan saat model aktif berubah.
+  useEffect(() => {
+    const remembered = modelEfforts[modelLabel];
+    if (remembered && remembered !== newSessionOptions.effort) {
+      setNewSessionOptions({ effort: remembered });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelLabel]);
+
+  const chooseModelEffort = (modelId: string, effort: SessionEffort) => {
+    const next = { ...modelEfforts, [modelId]: effort };
+    setModelEfforts(next);
+    saveModelEfforts(next);
+    choose({ model: modelId, effort });
+  };
   const effectivePermissionValue: SessionPermissionMode | "swarm" = composerSwarmMode
     ? "swarm"
     : (newSessionOptions.permissionMode ?? "manual");
   const activeModeDef =
     PERMISSION_OPTIONS.find((o) => o.value === effectivePermissionValue) ?? PERMISSION_OPTIONS[0]!;
   const permissionLabel = activeModeDef.label;
-  const projectPillLabel = session
-    ? projectLabel(session.cwd)
-    : (newSessionOptions.cwd ? projectLabel(newSessionOptions.cwd) : t.composer.selectFolder);
+  // No Project ditampilkan lebih redup (muted) dibanding nama proyek asli, seperti di referensi.
+  const noProjectPill = session
+    ? isNoProjectCwd(session.cwd, allowedRoots)
+    : !(newSessionOptions.cwd && !isNoProjectCwd(newSessionOptions.cwd, allowedRoots));
+  const projectPillLabel = noProjectPill
+    ? t.composer.noProject
+    : projectLabel(session?.cwd ?? newSessionOptions.cwd);
 
-  const query = modelQuery.trim().toLowerCase();
-  const filteredAliases = ALIAS_DEFS.filter((def) => {
-    if (!query) return true;
-    const resolved = aliases[def.key] ?? "";
-    return def.label.toLowerCase().includes(query) || resolved.toLowerCase().includes(query);
-  });
-  const filteredModels = (routerModels?.models ?? []).filter((m) =>
-    !query ? true : m.id.toLowerCase().includes(query),
-  );
+  // Chip proyek cepat di baris yang sama dengan pill No Project (Welcome saja).
+  // Urut recency: proyek yang punya sesi terbaru lebih dulu. Proyek yang sedang
+  // terpilih tidak diulang karena sudah tampil sebagai pill utama.
+  const selectedCwd = session?.cwd ?? newSessionOptions.cwd;
+  const latestByCwd = new Map<string, number>();
+  for (const s of sessions) {
+    const ts = sessionTimestamp(s);
+    const prev = latestByCwd.get(s.cwd);
+    if (prev === undefined || ts > prev) latestByCwd.set(s.cwd, ts);
+  }
+  const projectChips = workspaces
+    .map((ws, index) => ({ ws, index, ts: latestByCwd.get(ws.path) ?? Number.NEGATIVE_INFINITY }))
+    .sort((a, b) => {
+      if (a.ts !== b.ts) return b.ts - a.ts;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.ws)
+    .filter((ws) => ws.path !== selectedCwd);
+
+  // Hanya model combo yang tampil. Bila tidak ada yang terdeteksi combo (mis. mode mock),
+  // pakai seluruh daftar agar menu tidak kosong.
+  const allModels = routerModels?.models ?? [];
+  const comboModels = allModels.filter(isComboModel);
+  const filteredModels = comboModels.length > 0 ? comboModels : allModels;
   const visibleModels = filteredModels.slice(0, MODEL_FILTER_CAP);
   const hiddenModelCount = filteredModels.length - visibleModels.length;
 
@@ -626,71 +705,23 @@ export function Composer() {
     setTimeout(() => setCopiedError(false), 1800);
   };
 
-  const applyCwd = () => {
-    const cwd = cwdDraft.trim();
-    if (!cwd) return;
-    choose({ cwd });
-  };
-
+  // Arah popover mengikuti konteks: room chat ke atas, sesi baru ke bawah.
+  const popoverDirClass = popoverUp ? "bottom-full mb-2" : "top-full mt-2";
+  const popoverSolidStyle = { backgroundColor: "var(--bg-surface)" } as const;
+  const modelPopoverClass = `absolute left-0 z-50 ${popoverDirClass} w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 pop-shadow`;
   const popoverClass =
-    "absolute bottom-full left-0 z-30 mb-2 w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)]";
-  const belowLeftPopoverClass = `absolute left-0 z-30 w-[200px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)] ${
-    belowMenuUp ? "bottom-full mb-2" : "top-full mt-1.5"
-  }`;
-  const belowRightPopoverClass = `absolute right-0 z-30 w-[280px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 shadow-[0_16px_40px_rgba(0,0,0,0.45)] ${
-    belowMenuUp ? "bottom-full mb-2" : "top-full mt-1.5"
+    "absolute bottom-full left-0 z-50 mb-2 w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 pop-shadow";
+  // Proyek berada di luar container, di bawah shell; arah mengikuti konteks yang sama.
+  // z-50 + latar solid eksplisit agar isi shell tidak pernah nembus dari balik popover.
+  const projectPopoverClass = `absolute left-0 z-50 ${popoverDirClass} w-[340px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 pop-shadow`;
+  const belowRightPopoverClass = `absolute right-0 z-50 w-[280px] max-w-[92vw] rounded-[14px] border border-line2 bg-surface p-2 pop-shadow ${
+    popoverUp ? "bottom-full mb-2" : "top-full mt-1.5"
   }`;
   const optionClass =
     "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-ink2 transition-colors hover:bg-hov hover:text-ink disabled:cursor-not-allowed disabled:opacity-60";
 
   return (
     <div className="w-full space-y-2">
-      {/* P1 (F06/F08/F09): Context usage bar, manual Compact, dan peringatan kuota */}
-      {!isMockMode && (sessionContext || usageSummary?.softLimitReached || usageSummary?.hardLimitReached) && (
-        <div className="flex flex-wrap items-center gap-2 rounded-[12px] border border-line bg-side px-3 py-1.5 text-[11px]">
-          {sessionContext && activeSessionId && (
-            <>
-              <ContextRing pct={sessionContext.usagePct} size={15} />
-              <span className="font-mono text-ink2">
-                {sessionContext.usagePct}% ({formatCompactTokens(sessionContext.estimatedTokens)}/
-                {formatCompactTokens(sessionContext.contextBudget)})
-              </span>
-              <button
-                type="button"
-                disabled={compacting || isStreaming}
-                onClick={() => void compactActiveSession()}
-                title="Ringkas konteks sesi lama sekarang"
-                className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-0.5 text-[11px] text-ink2 transition-colors hover:border-primary-border hover:text-primary disabled:opacity-50"
-              >
-                <Minimize2 size={10} strokeWidth={1.6} />
-                {compacting ? "Compacting…" : "Compact"}
-              </button>
-            </>
-          )}
-          <div className="flex-1" />
-          {usageSummary && (
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              title="Lihat detail pemakaian kuota & token hari ini"
-              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] transition-colors ${
-                usageSummary.hardLimitReached
-                  ? "border border-danger bg-danger-bg font-semibold text-danger"
-                  : usageSummary.softLimitReached
-                    ? "border border-warning bg-warning-bg font-semibold text-warning"
-                    : "text-ink3 hover:bg-hov hover:text-ink2"
-              }`}
-            >
-              {usageSummary.hardLimitReached
-                ? "Hard limit tercapai"
-                : usageSummary.softLimitReached
-                  ? "Mendekati limit"
-                  : `Hari ini: ${usageSummary.today.requests} req · ${Math.round((usageSummary.today.inputTokens + usageSummary.today.outputTokens) / 1000)}k tok`}
-            </button>
-          )}
-        </div>
-      )}
-
       {actionError && (
         <div
           role="alert"
@@ -905,7 +936,7 @@ export function Composer() {
           onDragOver={handleDragOver}
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
-          className={`composer-shell relative w-full rounded-[18px] bg-surface px-4 pb-2.5 pt-3 ${
+          className={`composer-shell relative z-20 w-full rounded-[18px] bg-surface px-4 pb-2.5 pt-3 ${
             dragActive ? "!border-line2" : ""
           }`}
         >
@@ -914,9 +945,9 @@ export function Composer() {
           <div
             role="listbox"
             aria-label={atQuery !== null ? "Referensi @" : "Slash commands dan skills"}
-            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[260px] overflow-y-auto rounded-[14px] border border-line2 bg-surface p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
+            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[260px] overflow-y-auto rounded-[14px] border border-line2 bg-surface p-1.5"
           >
-            <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-ink3">
+            <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold text-ink3">
               <span>{atQuery !== null ? "Referensi @ (Tab / Enter)" : "Commands & Skills (Tab / Enter)"}</span>
               <span>{acCandidates.length} cocok</span>
             </div>
@@ -1100,7 +1131,7 @@ export function Composer() {
           className="max-h-[200px] min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[24px] text-ink outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none placeholder:text-ink3"
         />
 
-        {/* Inside container: ONLY +, Model, Folder (left) + Send/Stop (right) */}
+        {/* Baris bawah di dalam container: + dan Model (kiri), Ask lalu Send/Stop (kanan). Proyek di luar container, di bawah shell. */}
         <div className="relative mt-1.5 flex flex-wrap items-center justify-between gap-2">
           <div className="relative z-20 flex flex-wrap items-center gap-1">
             {/* + Attach (file, image, @ reference) */}
@@ -1166,50 +1197,24 @@ export function Composer() {
             {/* Model */}
             <div className="relative">
               <Pill
-                icon={<Cpu size={13} strokeWidth={1.5} />}
-                label={modelLabel}
-                title={`${t.composer.model}${sourceTitle}`}
+                label={`${displayModelId(modelLabel)} · ${effortLabel}`}
+                title={`${t.composer.model}${sourceTitle} · ${t.composer.effort}: ${effortLabel}`}
                 tone="neutral"
                 expanded={openMenu === "model"}
                 onClick={() => toggleMenu("model")}
               />
               {openMenu === "model" && (
-                <div className={popoverClass} role="dialog" aria-label="Pilih model">
-                  <input
-                    ref={searchRef}
-                    value={modelQuery}
-                    onChange={(e) => setModelQuery(e.target.value)}
-                    placeholder="Cari model 9Router…"
-                    aria-label="Cari model"
-                    spellCheck={false}
-                    className="h-9 w-full rounded-lg border border-line2 bg-well px-3 text-[12px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
-                  />
-                  <div className="mt-2 max-h-[320px] overflow-y-auto" role="listbox" aria-label="Daftar model">
-                    <p className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-ink3">
-                      Aliases
-                    </p>
-                    {filteredAliases.map((def) => {
-                      const resolved = aliases[def.key];
-                      return (
-                        <button
-                          key={def.key}
-                          type="button"
-                          role="option"
-                          aria-selected={Boolean(resolved) && newSessionOptions.model === resolved}
-                          disabled={!resolved}
-                          onClick={() => resolved && choose({ model: resolved })}
-                          className={optionClass}
-                          title={resolved ?? "Alias belum dikonfigurasi di server"}
-                        >
-                          <span className="w-[68px] shrink-0 font-semibold">{def.label}</span>
-                          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
-                            {resolved ?? "Belum dikonfigurasi"}
-                          </span>
-                        </button>
-                      );
-                    })}
-                    <p className="px-2.5 pb-1 pt-2.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-ink3">
-                      9Router Models{isMockMode ? " (mock)" : ` (${filteredModels.length})`}
+                <div
+                  ref={modelPopoverRef}
+                  className={modelPopoverClass}
+                  style={popoverSolidStyle}
+                  role="dialog"
+                  aria-label="Pilih model"
+                  onMouseLeave={() => setEffortModelId(null)}
+                >
+                  <div className="max-h-[320px] overflow-y-auto" role="listbox" aria-label="Daftar model">
+                    <p className="px-2.5 pb-1 pt-1 text-[10px] font-medium text-ink3">
+                      9Router Combo ({filteredModels.length})
                     </p>
                     {visibleModels.map((model) => (
                       <button
@@ -1217,107 +1222,183 @@ export function Composer() {
                         type="button"
                         role="option"
                         aria-selected={newSessionOptions.model === model.id}
-                        onClick={() => choose({ model: model.id })}
-                        className={optionClass}
+                        onMouseEnter={(e) => {
+                          setEffortModelId(model.id);
+                          const popRect = modelPopoverRef.current?.getBoundingClientRect();
+                          const rowRect = e.currentTarget.getBoundingClientRect();
+                          setEffortRowTop(
+                            popRect ? rowRect.top - popRect.top : e.currentTarget.offsetTop,
+                          );
+                        }}
+                        onFocus={(e) => {
+                          setEffortModelId(model.id);
+                          const popRect = modelPopoverRef.current?.getBoundingClientRect();
+                          const rowRect = e.currentTarget.getBoundingClientRect();
+                          setEffortRowTop(
+                            popRect ? rowRect.top - popRect.top : e.currentTarget.offsetTop,
+                          );
+                        }}
+                        onClick={() => choose({ model: model.id, effort: effortForModel(model.id) })}
+                        className={`${optionClass} ${effortModelId === model.id ? "bg-elev text-ink" : ""}`}
                       >
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{model.id}</span>
-                        {model.ownedBy && (
-                          <span className="shrink-0 text-[10px] text-ink3">{model.ownedBy}</span>
-                        )}
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{displayModelId(model.id)}</span>
+                        <span className="shrink-0 text-[11px] text-ink3">{effortLabelFor(model.id)}</span>
+                        <ChevronRight size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
                       </button>
                     ))}
                     {filteredModels.length === 0 && (
                       <p className="px-2.5 py-2 text-[12px] text-ink3">
-                        {routerModels ? "Tidak ada model cocok." : "Memuat daftar model…"}
+                        {routerModels ? "Tidak ada combo tersedia." : "Memuat daftar combo…"}
                       </p>
                     )}
                     {hiddenModelCount > 0 && (
-                      <p className="px-2.5 py-1.5 text-[11px] text-ink3">…dan {hiddenModelCount} lainnya (ketik untuk filter)</p>
+                      <p className="px-2.5 py-1.5 text-[11px] text-ink3">…dan {hiddenModelCount} lainnya</p>
                     )}
                   </div>
-                </div>
-              )}
-            </div>
-
-            {/* Project / cwd */}
-            <div className="relative">
-              <Pill
-                icon={<Folder size={13} strokeWidth={1.5} />}
-                label={projectPillLabel}
-                title={`Workspace: ${session?.cwd ?? newSessionOptions.cwd}`}
-                tone="neutral"
-                expanded={openMenu === "project"}
-                onClick={() => toggleMenu("project")}
-              />
-              {openMenu === "project" && (
-                <div className={popoverClass} role="dialog" aria-label="Pilih folder proyek">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[11px] font-medium text-ink2">Folder proyek</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        void openFolderDialog();
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-1 text-[11px] font-medium text-ink hover:border-primary-border hover:text-primary"
+                  {effortModelId && (
+                    <div
+                      role="listbox"
+                      aria-label="Thinking effort"
+                      style={{ top: effortRowTop }}
+                      className="absolute left-full z-40 pl-2"
                     >
-                      <FolderOpen size={12} strokeWidth={1.5} />
-                      Browse…
-                    </button>
-                  </div>
-                  {workspaces.length > 0 && (
-                    <div className="mb-2 max-h-[160px] space-y-0.5 overflow-y-auto border-b border-line pb-2">
-                      {workspaces.map((ws) => (
-                        <button
-                          key={ws.path}
-                          type="button"
-                          onClick={() => choose({ cwd: ws.path })}
-                          className={`${optionClass} ${newSessionOptions.cwd === ws.path ? "bg-elev text-ink" : ""}`}
-                        >
-                          <Folder size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
-                          <span className="min-w-0 flex-1 truncate">{ws.name}</span>
-                          {ws.branch && (
-                            <span className="shrink-0 font-mono text-[10px] text-info">{ws.branch}</span>
-                          )}
-                        </button>
-                      ))}
+                      <div className="w-[190px] rounded-[14px] border border-line2 bg-surface p-2 pop-shadow">
+                        <p className="px-2.5 pb-1.5 text-[12px] font-medium text-ink">Thinking effort</p>
+                        {EFFORT_OPTIONS.map((o) => (
+                          <button
+                            key={o.value}
+                            type="button"
+                            role="option"
+                            aria-selected={effortForModel(effortModelId) === o.value}
+                            onClick={() => chooseModelEffort(effortModelId, o.value)}
+                            className={`${optionClass} ${effortForModel(effortModelId) === o.value ? "text-ink" : ""}`}
+                          >
+                            <span className="flex-1">{o.label}</span>
+                            {effortForModel(effortModelId) === o.value && (
+                              <Check size={12} strokeWidth={1.6} className="shrink-0 text-primary" />
+                            )}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
-                  <label htmlFor="composer-cwd" className="mb-1 block text-[11px] text-ink3">
-                    Atau ketik path absolut
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      id="composer-cwd"
-                      value={cwdDraft}
-                      onChange={(e) => setCwdDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          applyCwd();
-                        }
-                      }}
-                      spellCheck={false}
-                      placeholder="/home/dkaary/Documents/Code/..."
-                      className="h-8 min-w-0 flex-1 rounded-lg border border-line2 bg-well px-2.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink3 focus:border-line2"
-                    />
-                    <button
-                      type="button"
-                      onClick={applyCwd}
-                      disabled={!cwdDraft.trim()}
-                      className="rounded-lg bg-primary px-2.5 text-[11px] font-medium text-on-primary disabled:bg-elev disabled:text-ink3"
-                    >
-                      OK
-                    </button>
-                  </div>
                 </div>
               )}
             </div>
 
-            {/* End of inside-container controls (+, model, folder) */}
+            {/* Subtle badge shown ONLY when user toggled /worktree on */}
+            {worktree && (
+              <button
+                type="button"
+                onClick={() => setNewSessionOptions({ worktree: false })}
+                title="Worktree mode enabled via /worktree — click to disable"
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 font-mono text-[11px] text-ink2 transition-colors hover:text-ink"
+              >
+                <GitBranch size={11} strokeWidth={1.5} />
+                <span>worktree</span>
+                <X size={10} strokeWidth={1.6} />
+              </button>
+            )}
+            {/* End of inside-container left controls (+, model, worktree) */}
           </div>
 
           <div className="relative z-20 flex items-center gap-1.5">
+            {/* Permission / Mode (Ask / Plan / Auto-accept / Swarm / Bypass) — tepat di kiri tombol kirim */}
+            <div className="relative shrink-0" ref={permissionRef}>
+              <Pill
+                icon={
+                  composerSwarmMode ? (
+                    <Layers size={13} strokeWidth={1.5} />
+                  ) : (
+                    <Shield size={13} strokeWidth={1.5} />
+                  )
+                }
+                label={permissionLabel}
+                title={`${t.composer.mode}${sourceTitle}`}
+                tone={activeModeDef.tone}
+                expanded={openMenu === "permission"}
+                onClick={() => toggleMenu("permission")}
+              />
+              {openMenu === "permission" && (
+                <div
+                  className={belowRightPopoverClass}
+                  style={popoverSolidStyle}
+                  role="dialog"
+                  aria-label={t.composer.mode}
+                >
+                  <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
+                    {PERMISSION_OPTIONS.map((o) => {
+                      const selected = effectivePermissionValue === o.value;
+                      const desc =
+                        o.value === "manual"
+                          ? t.composer.modeAskDesc
+                          : o.value === "plan"
+                            ? t.composer.modePlanDesc
+                            : o.value === "acceptEdits"
+                              ? t.composer.modeAcceptEditsDesc
+                              : o.value === "swarm"
+                                ? t.composer.modeSwarmDesc
+                                : t.composer.modeBypassDesc;
+                      return (
+                        <button
+                          key={o.value}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => {
+                            if (o.value === "swarm") {
+                              setComposerSwarmMode(true);
+                              setOpenMenu(null);
+                              setSwarmBoardOpen(true);
+                              return;
+                            }
+                            if (o.value === "bypassPermissions") {
+                              setOpenMenu(null);
+                              setBypassModalOpen(true);
+                              return;
+                            }
+                            setComposerSwarmMode(false);
+                            choose({ permissionMode: o.value });
+                            if (session?.sessionId && typeof client.setSessionPermissionMode === "function") {
+                              void client.setSessionPermissionMode(session.sessionId, o.value);
+                            }
+                          }}
+                          className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hov ${
+                            selected ? "bg-hov" : ""
+                          }`}
+                        >
+                          <span
+                            className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                              o.tone === "danger"
+                                ? "bg-danger"
+                                : o.tone === "warning"
+                                  ? "bg-warning"
+                                  : o.tone === "accent"
+                                    ? "bg-primary"
+                                    : "bg-ink3/50"
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className={`text-[13px] font-medium ${
+                                o.tone === "danger"
+                                  ? "text-danger"
+                                  : o.tone === "warning"
+                                    ? "text-warning"
+                                    : "text-ink"
+                              }`}
+                            >
+                              {o.label}
+                            </div>
+                            <div className="text-[11px] leading-snug text-ink3">{desc}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
             <input
               ref={imageInputRef}
               type="file"
@@ -1355,147 +1436,96 @@ export function Composer() {
         </div>
         </div>
 
-        {/* Below container: Effort (+ active worktree badge) on left, Permission (Ask) on right */}
-        <div ref={belowRowRef} className="relative z-20 mt-1.5 flex items-center justify-between gap-2 px-1">
-          <div className="flex flex-wrap items-center gap-1">
-            {/* Effort */}
-            <div className="relative">
-              <Pill
-                icon={<Gauge size={13} strokeWidth={1.5} />}
-                label={effortLabel}
-                title={`${t.composer.effort}${sourceTitle}`}
-                tone="neutral"
-                expanded={openMenu === "effort"}
-                onClick={() => toggleMenu("effort")}
-              />
-              {openMenu === "effort" && (
-                <div className={belowLeftPopoverClass} role="dialog" aria-label="Pilih effort reasoning">
-                  <div role="listbox" aria-label="Effort reasoning">
-                    {EFFORT_OPTIONS.map((o) => (
+        {/* Project / cwd: di luar container composer, tepat di bawah shell. */}
+        <div
+          data-welcome-project-chips={showProjectChips ? "true" : undefined}
+          className="relative z-30 isolate mt-2 flex flex-wrap items-center gap-1 px-2"
+        >
+          {/* Project / cwd */}
+          <div className="relative">
+            <Pill
+              label={projectPillLabel}
+              title={projectPillLabel}
+              tone={noProjectPill ? "muted" : "neutral"}
+              expanded={openMenu === "project"}
+              onClick={() => toggleMenu("project")}
+            />
+            {openMenu === "project" && (
+              <div
+                className={projectPopoverClass}
+                role="dialog"
+                aria-label="Pilih folder proyek"
+                style={{ backgroundColor: "var(--bg-surface)" }}
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-ink2">Folder proyek</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      void openFolderDialog();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-line2 bg-elev px-2 py-1 text-[11px] font-medium text-ink hover:border-primary-border hover:text-primary"
+                  >
+                    <FolderOpen size={12} strokeWidth={1.5} />
+                    Browse…
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  data-no-project-option="true"
+                  onClick={() => choose({ cwd: "" })}
+                  className={`${optionClass} mb-2 ${isNoProjectCwd(newSessionOptions.cwd, allowedRoots) ? "bg-elev text-ink" : ""}`}
+                >
+                  <span className="min-w-0 flex-1 truncate">{t.composer.noProject}</span>
+                  {isNoProjectCwd(newSessionOptions.cwd, allowedRoots) && (
+                    <Check size={12} strokeWidth={1.6} className="shrink-0 text-primary" />
+                  )}
+                </button>
+                {workspaces.length > 0 && (
+                  <div className="max-h-[160px] space-y-0.5 overflow-y-auto">
+                    {workspaces.map((ws) => (
                       <button
-                        key={o.value}
+                        key={ws.path}
                         type="button"
-                        role="option"
-                        aria-selected={newSessionOptions.effort === o.value}
-                        onClick={() => choose({ effort: o.value })}
-                        className={optionClass}
+                        onClick={() => choose({ cwd: ws.path })}
+                        className={`${optionClass} ${newSessionOptions.cwd === ws.path ? "bg-elev text-ink" : ""}`}
                       >
-                        <span className="flex-1">{o.label}</span>
-                        <span className="font-mono text-[10px] text-ink3">{o.value}</span>
+                        <Folder size={12} strokeWidth={1.5} className="shrink-0 text-ink3" />
+                        <span className="min-w-0 flex-1 truncate">{ws.name}</span>
+                        {ws.branch && (
+                          <span className="shrink-0 font-mono text-[10px] text-info">{ws.branch}</span>
+                        )}
                       </button>
                     ))}
                   </div>
-                </div>
-              )}
-            </div>
-
-            {/* Subtle badge shown ONLY when user toggled /worktree on */}
-            {worktree && (
-              <button
-                type="button"
-                onClick={() => setNewSessionOptions({ worktree: false })}
-                title="Worktree mode enabled via /worktree — click to disable"
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 font-mono text-[11px] text-ink2 transition-colors hover:text-ink"
-              >
-                <GitBranch size={11} strokeWidth={1.5} />
-                <span>worktree</span>
-                <X size={10} strokeWidth={1.6} />
-              </button>
-            )}
-          </div>
-
-          {/* Permission / Mode (Ask / Plan / Auto-accept / Swarm / Bypass) — right aligned */}
-          <div className="relative shrink-0">
-            <Pill
-              icon={
-                composerSwarmMode ? (
-                  <Layers size={13} strokeWidth={1.5} />
-                ) : (
-                  <Shield size={13} strokeWidth={1.5} />
-                )
-              }
-              label={permissionLabel}
-              title={`${t.composer.mode}${sourceTitle}`}
-              tone={activeModeDef.tone}
-              expanded={openMenu === "permission"}
-              onClick={() => toggleMenu("permission")}
-            />
-            {openMenu === "permission" && (
-              <div className={belowRightPopoverClass} role="dialog" aria-label={t.composer.mode}>
-                <div role="listbox" aria-label={t.composer.mode} className="space-y-0.5">
-                  {PERMISSION_OPTIONS.map((o) => {
-                    const selected = effectivePermissionValue === o.value;
-                    const desc =
-                      o.value === "manual"
-                        ? t.composer.modeAskDesc
-                        : o.value === "plan"
-                          ? t.composer.modePlanDesc
-                          : o.value === "acceptEdits"
-                            ? t.composer.modeAcceptEditsDesc
-                            : o.value === "swarm"
-                              ? t.composer.modeSwarmDesc
-                              : t.composer.modeBypassDesc;
-                    return (
-                      <button
-                        key={o.value}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        onClick={() => {
-                          if (o.value === "swarm") {
-                            setComposerSwarmMode(true);
-                            setOpenMenu(null);
-                            setSwarmBoardOpen(true);
-                            return;
-                          }
-                          if (o.value === "bypassPermissions") {
-                            setOpenMenu(null);
-                            setBypassModalOpen(true);
-                            return;
-                          }
-                          setComposerSwarmMode(false);
-                          choose({ permissionMode: o.value });
-                          if (session?.sessionId && typeof client.setSessionPermissionMode === "function") {
-                            void client.setSessionPermissionMode(session.sessionId, o.value);
-                          }
-                        }}
-                        className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hov ${
-                          selected ? "bg-hov" : ""
-                        }`}
-                      >
-                        <span
-                          className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
-                            o.tone === "danger"
-                              ? "bg-danger"
-                              : o.tone === "warning"
-                                ? "bg-warning"
-                                : o.tone === "accent"
-                                  ? "bg-primary"
-                                  : "bg-ink3/50"
-                          }`}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className={`text-[13px] font-medium ${
-                              o.tone === "danger"
-                                ? "text-danger"
-                                : o.tone === "warning"
-                                  ? "text-warning"
-                                  : "text-ink"
-                            }`}
-                          >
-                            {o.label}
-                          </div>
-                          <div className="text-[11px] leading-snug text-ink3">{desc}</div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                )}
               </div>
             )}
           </div>
+
+          {/* Chip proyek cepat: sejajar dengan pill No Project, tanpa tombol More. */}
+          {showProjectChips &&
+            projectChips.map((ws) => (
+              <button
+                key={ws.path}
+                type="button"
+                onClick={() => choose({ cwd: ws.path })}
+                title={ws.path}
+                className="inline-flex h-7 max-w-[165px] shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-2 text-[13px] text-ink2 transition-colors hover:bg-hov hover:text-ink"
+              >
+                <Folder size={13} strokeWidth={1.5} className="shrink-0" />
+                <span className="truncate">{ws.name}</span>
+                {ws.branch && (
+                  <span className="hidden shrink-0 items-center gap-0.5 font-mono text-[11px] opacity-75 sm:inline-flex">
+                    <GitBranch size={10} strokeWidth={1.5} />
+                    <span className="max-w-[54px] truncate">{ws.branch}</span>
+                  </span>
+                )}
+              </button>
+            ))}
         </div>
+
       </div>
 
       {/* Dialog konfirmasi Bypass mode */}
@@ -1506,7 +1536,7 @@ export function Composer() {
           aria-modal="true"
           aria-label={t.composer.bypassConfirmTitle}
         >
-          <div className="w-full max-w-[420px] rounded-xl border border-danger/40 bg-surface p-5 shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
+          <div className="w-full max-w-[420px] rounded-xl border border-danger/40 bg-surface p-5 pop-shadow">
             <div className="flex items-start gap-2.5">
               <AlertTriangle size={18} strokeWidth={1.6} className="mt-0.5 shrink-0 text-danger" />
               <div>

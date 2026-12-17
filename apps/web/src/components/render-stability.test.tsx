@@ -992,7 +992,7 @@ describe("clean UI layout verification", () => {
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 
-  it("Welcome: chips proyek di bawah Composer (di bawah High), hanya 3 terbaru, More membuka proyek", () => {
+  it("Welcome: chip proyek sejajar dengan No Project, urut aktivitas, tanpa tombol More", () => {
     useStore.setState({
       workspaces: [
         { name: "proj1", path: "/tmp/proj1", isGit: false },
@@ -1010,21 +1010,24 @@ describe("clean UI layout verification", () => {
       newSessionOptions: { cwd: "" },
     });
     const { container } = render(<Welcome />);
-    const chips = container.querySelector('[data-welcome-project-chips="true"]');
-    expect(chips).not.toBeNull();
-    // Chips berada setelah kerang Composer di DOM (di bawah baris High).
+    const row = container.querySelector('[data-welcome-project-chips="true"]');
+    expect(row).not.toBeNull();
+    // Baris chip berada setelah kerang Composer di DOM (di bawah baris High).
     const shell = container.querySelector(".composer-shell");
     expect(shell).not.toBeNull();
-    expect(shell!.compareDocumentPosition(chips!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const chipNames = Array.from(chips!.querySelectorAll("button"))
+    expect(shell!.compareDocumentPosition(row!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // No Project dan seluruh chip proyek berada di baris yang sama.
+    const noProject = screen.getByRole("button", { name: "No Project" });
+    expect(row!.contains(noProject)).toBe(true);
+    const chipNames = Array.from(row!.querySelectorAll("button"))
       .map((b) => b.textContent?.trim())
-      .filter((t) => t && !t.startsWith("More"));
-    expect(chipNames).toEqual(["proj3", "proj5", "proj1"]);
-    // More membuka menu; itemnya membuka halaman proyek.
-    fireEvent.click(screen.getByRole("button", { name: /More…/ }));
-    const moreItem = Array.from(chips!.querySelectorAll("button")).find((b) => b.textContent?.trim() === "proj2")!;
-    fireEvent.click(moreItem);
-    expect(useStore.getState().projectPagePath).toBe("/tmp/proj2");
+      .filter((t) => t && t !== "No Project");
+    // Semua proyek tampil tanpa More, diurut aktivitas sesi terakhir.
+    expect(chipNames).toEqual(["proj3", "proj5", "proj1", "proj2", "proj4"]);
+    expect(screen.queryByRole("button", { name: /More/ })).toBeNull();
+    // Klik chip memilih proyek itu.
+    fireEvent.click(screen.getByRole("button", { name: "proj3" }));
+    expect(useStore.getState().newSessionOptions.cwd).toBe("/tmp/proj3");
   });
 
   it("Composer: proyek di atas, Ask di kiri tombol kirim, model hanya combo tanpa [1m] dan menu ke bawah", () => {
