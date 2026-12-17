@@ -469,16 +469,13 @@ export function Composer({ showProjectChips = false }: { showProjectChips?: bool
       .map(([path]) => path)
       .filter((path) => !recentProjects.includes(path)),
   ];
-  const seenChips = new Set<string>();
-  const projectChips = openedPaths
+  const seenPaths = new Set<string>();
+  const historyProjects = openedPaths
     .filter(
-      (path) =>
-        !isNoProjectCwd(path, allowedRoots) &&
-        path !== selectedCwd &&
-        !seenChips.has(path) &&
-        seenChips.add(path),
+      (path) => !isNoProjectCwd(path, allowedRoots) && !seenPaths.has(path) && seenPaths.add(path),
     )
     .map((path) => workspaceByPath.get(path) ?? { path, name: projectLabel(path), isGit: false });
+  const projectChips = historyProjects.filter((ws) => ws.path !== selectedCwd);
 
   // Hanya model combo yang tampil. Bila tidak ada yang terdeteksi combo (mis. mode mock),
   // pakai seluruh daftar agar menu tidak kosong.
@@ -1495,9 +1492,9 @@ export function Composer({ showProjectChips = false }: { showProjectChips?: bool
                     <Check size={12} strokeWidth={1.6} className="shrink-0 text-primary" />
                   )}
                 </button>
-                {workspaces.length > 0 && (
+                {historyProjects.length > 0 && (
                   <div className="max-h-[160px] space-y-0.5 overflow-y-auto">
-                    {workspaces.map((ws) => (
+                    {historyProjects.map((ws) => (
                       <button
                         key={ws.path}
                         type="button"

@@ -1067,6 +1067,23 @@ describe("clean UI layout verification", () => {
     expect(chipNames).toEqual(["a-proj", "b-proj"]);
   });
 
+  it("Composer: menu folder proyek hanya dari riwayat buka, bukan scan disk", () => {
+    useStore.setState({
+      workspaces: [
+        { name: "opened", path: "/tmp/opened", isGit: false },
+        { name: "never-opened", path: "/tmp/never-opened", isGit: false },
+      ],
+      recentProjects: ["/tmp/opened"],
+      sessions: [],
+      newSessionOptions: { cwd: "" },
+    });
+    render(<Composer />);
+    fireEvent.click(screen.getByRole("button", { name: "No Project" }));
+    const dialog = screen.getByRole("dialog", { name: /Pilih folder proyek/i });
+    expect(dialog.textContent).toContain("opened");
+    expect(dialog.textContent).not.toContain("never-opened");
+  });
+
   it("Composer: proyek di atas, Ask di kiri tombol kirim, model hanya combo tanpa [1m] dan menu ke bawah", () => {
     useStore.setState({
       newSessionOptions: { cwd: "/home/dkaary/ai-short", model: "top-models[1m]" },
@@ -1220,6 +1237,7 @@ describe("clean UI layout verification", () => {
       activeSessionId: "s-room",
       timelines: { "s-room": [{ kind: "user", id: "u1", text: "halo" }] },
       allowedRoots: ["/tmp"],
+      recentProjects: [],
       newSessionOptions: { cwd: "/tmp/proj-a", model: "top-models[1m]" },
       routerModels: {
         aliases: {},
@@ -1229,11 +1247,12 @@ describe("clean UI layout verification", () => {
     });
     render(<Composer />);
 
-    fireEvent.click(screen.getByRole("button", { name: "proj-a" }));
+    const folderPill = screen.getByRole("button", { name: "proj-a" });
+    fireEvent.click(folderPill);
     const projectDialog = screen.getByRole("dialog", { name: "Pilih folder proyek" });
     expect(projectDialog.className).toContain("bottom-full");
     expect(projectDialog.className).not.toContain("top-full");
-    fireEvent.click(screen.getByRole("button", { name: "proj-a" }));
+    fireEvent.click(folderPill);
 
     fireEvent.click(screen.getByRole("button", { name: "top-models · High" }));
     const modelDialog = screen.getByRole("dialog", { name: /Pilih model/i });
