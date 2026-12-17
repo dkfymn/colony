@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BackendClient, PermissionDecision } from "@claude-gui/shared";
+import type { BackendClient, PermissionDecision, SessionEventHandler } from "@claude-gui/shared";
 import {
   client,
   handleEnvelope,
@@ -295,6 +295,32 @@ describe("store.initializeFromBackend", () => {
     expect(item).toMatchObject({ toolUseId: "toolu_srv", status: "pending" });
   });
 
+  it(">=8 sesi: hanya 1 koneksi global subscribeAllEvents, 0 subscribeEvents per sesi", async () => {
+    useStore.setState({ sessions: [], activeSessionId: "", timelines: {}, openTabIds: [] });
+    const summaries = Array.from({ length: 8 }, (_, i) => ({
+      sessionId: `srv-many-${i}`,
+      cwd: "/home/dkaary/my-app",
+      status: "idle" as const,
+    }));
+    vi.spyOn(client, "listSessions").mockResolvedValue({ sessions: summaries });
+    vi.spyOn(
+      client as { getSessionHistory: NonNullable<BackendClient["getSessionHistory"]> },
+      "getSessionHistory",
+    ).mockRejectedValue(new Error("404 history"));
+    const perSessionSpy = vi.spyOn(client, "subscribeEvents").mockReturnValue(() => undefined);
+    const allSpy = vi.fn<(handler: SessionEventHandler) => () => void>(() => () => undefined);
+    (client as unknown as { subscribeAllEvents: typeof allSpy }).subscribeAllEvents = allSpy;
+    try {
+      await useStore.getState().initializeFromBackend();
+      expect(useStore.getState().sessions).toHaveLength(8);
+      expect(allSpy).toHaveBeenCalledTimes(1);
+      expect(allSpy.mock.calls[0]?.[0]).toBeTypeOf("function");
+      expect(perSessionSpy).not.toHaveBeenCalled();
+    } finally {
+      delete (client as unknown as { subscribeAllEvents?: unknown }).subscribeAllEvents;
+    }
+  });
+
   it("history sesi pulih menjadi item timeline (user, teks assistant, tool + hasil)", async () => {
     vi.spyOn(client, "listSessions").mockResolvedValue({
       sessions: [{ sessionId: "srv-hist", cwd: "/home/dkaary/my-app", status: "idle" }],
@@ -569,15 +595,52 @@ describe("store router Fase 2A", () => {
     expect(Object.keys(spy.mock.calls[0]?.[0] ?? {})).toEqual(["cwd"]);
   });
 
-  it("cwd kosong tidak valid: setter mempertahankan cwd lama; newSession tidak memanggil client", async () => {
+  it("cwd kosong = No Project: setter menerima cwd kosong; newSession memakai allowedRoots[0] dan cwd opsi tetap kosong", async () => {
     useStore.getState().setNewSessionOptions({ cwd: "/tmp/keep" });
-    useStore.getState().setNewSessionOptions({ cwd: "   " });
-    expect(useStore.getState().newSessionOptions.cwd).toBe("/tmp/keep");
+    useStore.getState().setNewSessionOptions({ cwd: "" });
+    expect(useStore.getState().newSessionOptions.cwd).toBe("");
 
-    const spy = vi.spyOn(client, "startSession");
-    useStore.setState({ newSessionOptions: { cwd: "" } });
+    const spy = vi
+      .spyOn(client, "startSession")
+      .mockResolvedValue({ sessionId: "s-noproject", cwd: "/tmp" });
+    useStore.setState({
+      allowedRoots: ["/tmp"],
+      newSessionOptions: { cwd: "" },
+    });
     await useStore.getState().newSession();
-    expect(spy).not.toHaveBeenCalled();
+    expect(spy).toHaveBeenCalledWith({ cwd: "/tmp" });
+    // Opsi tetap No Project agar chat berikutnya juga tanpa folder.
+    expect(useStore.getState().newSessionOptions.cwd).toBe("");
+    expect(useStore.getState().sessions.find((s) => s.sessionId === "s-noproject")?.cwd).toBe("/tmp");
+  });
+
+  it("newSession No Project tanpa allowedRoots jatuh ke induk workspaces[0].path", async () => {
+    const spy = vi
+      .spyOn(client, "startSession")
+      .mockResolvedValue({ sessionId: "s-ws-fallback", cwd: "/tmp" });
+    useStore.setState({
+      allowedRoots: [],
+      newSessionOptions: { cwd: "" },
+      workspaces: [{ name: "ws-first", path: "/tmp/ws-first", isGit: false }],
+    });
+    await useStore.getState().newSession();
+    expect(spy).toHaveBeenCalledWith({ cwd: "/tmp" });
+  });
+
+  it("refreshWorkspaces tidak mengisi cwd pertama: default tetap No Project, allowedRoots tersimpan", async () => {
+    const fake = vi.fn(async () => ({
+      workspaces: [{ name: "p1", path: "/tmp/p1", isGit: false }],
+      allowedRoots: ["/tmp"],
+    }));
+    (client as unknown as { listWorkspaces: typeof fake }).listWorkspaces = fake;
+    useStore.setState({ activeSessionId: "", newSessionOptions: { cwd: "" } });
+    try {
+      await useStore.getState().refreshWorkspaces();
+      expect(useStore.getState().newSessionOptions.cwd).toBe("");
+      expect(useStore.getState().allowedRoots).toEqual(["/tmp"]);
+    } finally {
+      delete (client as unknown as { listWorkspaces?: unknown }).listWorkspaces;
+    }
   });
 
   it("sendMessage dari layar Welcome (tanpa sesi aktif) otomatis membuat sesi dan mengirim pesan", async () => {
@@ -608,6 +671,64 @@ describe("store router Fase 2A", () => {
     expect(useStore.getState().activeSessionId).toBe("s-auto");
     expect(useStore.getState().sessions[0]?.title).toBe("Halo Claude");
     expect(useStore.getState().attachments.__welcome__).toEqual([]);
+  });
+
+  it("openDraftSession tidak membuat sesi di server; sesi dibuat saat pesan pertama dikirim", async () => {
+    const startSpy = vi.spyOn(client, "startSession").mockResolvedValue({ sessionId: "s-draft", cwd: "/tmp/proj" });
+    vi.spyOn(client, "sendMessage").mockResolvedValue({ accepted: true });
+    vi.spyOn(client, "subscribeEvents").mockReturnValue(() => undefined);
+    useStore.setState({
+      sessions: [{ sessionId: "s-old", cwd: "/tmp/proj", title: "Lama", status: "idle", updatedLabel: "now" }],
+      activeSessionId: "s-old",
+      timelines: { "s-old": [{ kind: "user", id: "u0", text: "lama" }] },
+      newSessionOptions: { cwd: "" },
+    } as never);
+
+    useStore.getState().openDraftSession("/tmp/proj");
+
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(useStore.getState().activeSessionId).toBe("");
+    expect(useStore.getState().sessions.map((s) => s.sessionId)).toEqual(["s-old"]);
+    expect(useStore.getState().newSessionOptions.cwd).toBe("/tmp/proj");
+
+    await useStore.getState().sendMessage("halo dari draft");
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().activeSessionId).toBe("s-draft");
+  });
+
+  it("judul sesi otomatis = ringkasan singkat (bukan kalimat pertama) dan dipersist via renameSession", async () => {
+    vi.spyOn(client, "startSession").mockResolvedValue({ sessionId: "s-title", cwd: "/tmp/proj" });
+    vi.spyOn(client, "sendMessage").mockResolvedValue({ accepted: true });
+    vi.spyOn(client, "subscribeEvents").mockReturnValue(() => undefined);
+    const renameSpy = vi.fn().mockResolvedValue({ sessionId: "s-title", title: "" });
+    (client as unknown as { renameSession?: unknown }).renameSession = renameSpy;
+    try {
+      useStore.setState({
+        sessions: [],
+        activeSessionId: "",
+        timelines: {},
+        attachments: {},
+        newSessionOptions: { cwd: "/tmp/proj" },
+      } as never);
+
+      await useStore.getState().sendMessage(
+        "Tolong buatkan aplikasi kasir untuk toko kopi dengan pembayaran QRIS dan laporan harian yang lengkap sekali ya",
+      );
+
+      const title = useStore.getState().sessions[0]?.title ?? "";
+      expect(title).not.toBe("Tolong buatkan aplikasi kasir untuk toko kopi dengan");
+      expect(title.toLowerCase()).not.toContain("tolong");
+      expect(title.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(6);
+      expect(title.length).toBeLessThanOrEqual(49);
+      expect(title.toLowerCase()).toContain("kasir");
+      expect(renameSpy).toHaveBeenCalledWith({ sessionId: "s-title", title });
+      const renameOrder = renameSpy.mock.invocationCallOrder[0] ?? 0;
+      const sendOrder =
+        vi.mocked(client.sendMessage).mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER;
+      expect(renameOrder).toBeLessThan(sendOrder);
+    } finally {
+      delete (client as unknown as { renameSession?: unknown }).renameSession;
+    }
   });
 
   it("multi-turn text_delta + assistant event tidak menimpa atau menduplikasi balasan", async () => {
@@ -959,5 +1080,109 @@ describe("store toolPage & userProfile", () => {
       delete (client as { getUserProfile?: typeof profileMock }).getUserProfile;
       useStore.setState({ userProfile: null });
     }
+  });
+});
+
+describe("useStore pengaturan global bekerja tanpa proyek/cwd aktif", () => {
+  function clearActiveCwd() {
+    useStore.setState({
+      sessions: [],
+      activeSessionId: "",
+      workspaces: [],
+      newSessionOptions: { cwd: "" },
+      projectSafetyPolicy: null,
+      verifyConfig: null,
+      hooks: [],
+      hookRuns: [],
+    });
+  }
+
+  it("refresh/update/rule safety tetap memanggil backend walau cwd kosong", async () => {
+    clearActiveCwd();
+    const policy = { cwd: "*", rules: [], allowSecretFiles: true, allowOutsideWorkspace: false };
+    const getSpy = vi.fn().mockResolvedValue(policy);
+    const flagsSpy = vi.fn().mockResolvedValue(policy);
+    const addSpy = vi.fn().mockResolvedValue({
+      ...policy,
+      rules: [{ id: "r1", actionClass: "shell", pattern: "Bash:npm test", behavior: "always_allow", createdAt: "now" }],
+    });
+    const delSpy = vi.fn().mockResolvedValue(policy);
+    const c = client as unknown as Record<string, unknown>;
+    c.getProjectSafetyPolicy = getSpy;
+    c.updateProjectSafetyFlags = flagsSpy;
+    c.addProjectSafetyRule = addSpy;
+    c.deleteProjectSafetyRule = delSpy;
+    try {
+      await useStore.getState().refreshProjectSafetyPolicy();
+      expect(getSpy).toHaveBeenCalledWith(undefined);
+      await useStore.getState().updateProjectSafetyFlags({ allowSecretFiles: true });
+      expect(flagsSpy).toHaveBeenCalledWith({ allowSecretFiles: true });
+      await useStore.getState().addProjectSafetyRule("shell", "Bash:npm test", "always_allow");
+      expect(addSpy).toHaveBeenCalledWith({
+        actionClass: "shell",
+        pattern: "Bash:npm test",
+        behavior: "always_allow",
+      });
+      expect(useStore.getState().projectSafetyPolicy?.rules).toHaveLength(1);
+      await useStore.getState().deleteProjectSafetyRule("r1");
+      expect(delSpy).toHaveBeenCalledWith(undefined, "r1");
+      expect(useStore.getState().projectSafetyPolicy?.rules).toHaveLength(0);
+    } finally {
+      delete c.getProjectSafetyPolicy;
+      delete c.updateProjectSafetyFlags;
+      delete c.addProjectSafetyRule;
+      delete c.deleteProjectSafetyRule;
+    }
+  });
+
+  it("refreshVerifyConfig & updateVerifyConfig bekerja tanpa cwd aktif", async () => {
+    clearActiveCwd();
+    const cfg = { cwd: "*", enabled: true, commands: ["npm test"], detectedCommands: [], maxRetries: 2 };
+    const getSpy = vi.fn().mockResolvedValue(cfg);
+    const updSpy = vi.fn().mockResolvedValue(cfg);
+    const c = client as unknown as Record<string, unknown>;
+    c.getVerifyConfig = getSpy;
+    c.updateVerifyConfig = updSpy;
+    try {
+      await useStore.getState().refreshVerifyConfig();
+      expect(getSpy).toHaveBeenCalledWith(undefined);
+      await useStore.getState().updateVerifyConfig({ enabled: true });
+      expect(updSpy).toHaveBeenCalledWith({ enabled: true });
+      expect(useStore.getState().verifyConfig?.enabled).toBe(true);
+    } finally {
+      delete c.getVerifyConfig;
+      delete c.updateVerifyConfig;
+    }
+  });
+
+  it("saveHook mengirim hook global tanpa cwd/projectScoped walau ada cwd aktif", async () => {
+    const saveSpy = vi.fn().mockResolvedValue({ hooks: [], recentRuns: [] });
+    const c = client as unknown as Record<string, unknown>;
+    c.saveHook = saveSpy;
+    try {
+      await useStore.getState().saveHook({
+        name: "Prettier",
+        event: "after_edit",
+        command: "npx prettier --write $CLAUDE_HOOK_FILE",
+        enabled: true,
+      });
+      expect(saveSpy).toHaveBeenCalledWith({
+        name: "Prettier",
+        event: "after_edit",
+        command: "npx prettier --write $CLAUDE_HOOK_FILE",
+        enabled: true,
+      });
+    } finally {
+      delete c.saveHook;
+    }
+  });
+
+  it("recordRecentProject: dedupe, terbaru di depan, abaikan No Project", () => {
+    useStore.setState({ allowedRoots: ["/tmp"], recentProjects: [] });
+    useStore.getState().recordRecentProject("/tmp/proj-a");
+    useStore.getState().recordRecentProject("/tmp/proj-b");
+    useStore.getState().recordRecentProject("/tmp/proj-a");
+    useStore.getState().recordRecentProject("/tmp");
+    expect(useStore.getState().recentProjects).toEqual(["/tmp/proj-a", "/tmp/proj-b"]);
   });
 });

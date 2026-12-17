@@ -287,6 +287,32 @@ function initialLocale(): AppLocale {
   }
 }
 
+const RECENT_PROJECTS_KEY = "colony-opened-projects";
+const MAX_RECENT_PROJECTS = 16;
+
+function loadRecentProjects(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_PROJECTS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p): p is string => typeof p === "string" && p.trim() !== "")
+      .map((p) => p.replace(/\/+$/, ""))
+      .slice(0, MAX_RECENT_PROJECTS);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentProjects(paths: string[]): void {
+  try {
+    localStorage.setItem(RECENT_PROJECTS_KEY, JSON.stringify(paths));
+  } catch {
+    // localStorage unavailable
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Data seed mock Fase 1                                               */
 /* ------------------------------------------------------------------ */
@@ -626,6 +652,8 @@ interface StoreState {
 
   /* Data workspace nyata (workspaces, git diff, files, claude config). */
   workspaces: WorkspaceFolder[];
+  /** Riwayat buka proyek (path, terbaru di depan), dipakai chip Welcome. */
+  recentProjects: string[];
   allowedRoots: string[];
   gitStatus: GitStatusResult | null;
   gitDiffs: Record<string, GitDiffResult>;
@@ -788,6 +816,8 @@ interface StoreState {
   deleteSession(sessionId: string): Promise<void>;
   renameSession(sessionId: string, title: string): Promise<void>;
   setNewSessionOptions(patch: Partial<NewSessionOptions>): void;
+  /** Catat path proyek ke riwayat buka (diabaikan untuk No Project). */
+  recordRecentProject(cwd: string): void;
   initializeFromBackend(): Promise<void>;
   refreshWorkspaces(): Promise<void>;
   openFolderDialog(): Promise<string | null>;
@@ -1056,6 +1086,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   newSessionOptions: { ...DEFAULT_NEW_SESSION },
 
   workspaces: [],
+  recentProjects: loadRecentProjects(),
   allowedRoots: [],
   gitStatus: null,
   gitDiffs: {},
@@ -1156,7 +1187,10 @@ export const useStore = create<StoreState>()((set, get) => ({
       projectsPageOpen: path ? false : s.projectsPageOpen,
       swarmBoardOpen: path ? false : s.swarmBoardOpen,
     }));
-    if (path) void get().refreshWorkspaces();
+    if (path) {
+      get().recordRecentProject(path);
+      void get().refreshWorkspaces();
+    }
   },
 
   openProjectsPage(open) {
@@ -1189,6 +1223,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
 
   moveSessionToProject(sessionId, cwd) {
+    get().recordRecentProject(cwd);
     set((s) => ({
       sessions: s.sessions.map((x) => (x.sessionId === sessionId ? { ...x, cwd } : x)),
     }));
@@ -1987,11 +2022,24 @@ export const useStore = create<StoreState>()((set, get) => ({
   setNewSessionOptions(patch) {
     // cwd kosong VALID: berarti mode No Project (chat tanpa folder proyek).
     set((state) => ({ newSessionOptions: { ...state.newSessionOptions, ...patch } }));
+    if (patch.cwd) get().recordRecentProject(patch.cwd);
     if (patch.cwd && resolveBackendMode() !== "mock") {
       void get().refreshGitStatus(patch.cwd);
       void get().refreshFileTree(patch.cwd);
       void get().refreshProjectSafetyPolicy(patch.cwd);
     }
+  },
+
+  recordRecentProject(cwd) {
+    const clean = cwd.replace(/\/+$/, "");
+    if (!clean) return;
+    if (isNoProjectCwd(clean, get().allowedRoots)) return;
+    const next = [clean, ...get().recentProjects.filter((p) => p !== clean)].slice(
+      0,
+      MAX_RECENT_PROJECTS,
+    );
+    saveRecentProjects(next);
+    set({ recentProjects: next });
   },
 
   openDraftSession(cwdOverride) {
@@ -2049,6 +2097,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       set({ actionError: null });
       const result = await client.startSession(input);
       ensureSubscribed(result.sessionId);
+      get().recordRecentProject(result.cwd);
       set((s) => ({
         toolPage: null,
         projectPagePath: null,

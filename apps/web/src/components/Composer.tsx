@@ -309,6 +309,7 @@ export function Composer({ showProjectChips = false }: { showProjectChips?: bool
   const newSessionOptions = useStore((s) => s.newSessionOptions);
   const setNewSessionOptions = useStore((s) => s.setNewSessionOptions);
   const workspaces = useStore((s) => s.workspaces);
+  const recentProjects = useStore((s) => s.recentProjects);
   const sessions = useStore((s) => s.sessions);
   const allowedRoots = useStore((s) => s.allowedRoots);
   const routerStatus = useStore((s) => s.routerStatus);
@@ -449,8 +450,8 @@ export function Composer({ showProjectChips = false }: { showProjectChips?: bool
     : projectLabel(session?.cwd ?? newSessionOptions.cwd);
 
   // Chip proyek cepat di baris yang sama dengan pill No Project (Welcome saja).
-  // Sumber: riwayat buka = cwd unik dari sesi yang pernah dibuat, urut aktivitas
-  // terbaru. Folder yang cuma ada di disk (belum pernah dibuka) tidak tampil.
+  // Sumber: riwayat buka (localStorage) + cwd unik sesi yang pernah dibuat.
+  // Folder yang cuma ada di disk (belum pernah dibuka) tidak tampil.
   // Proyek terpilih tidak diulang karena sudah tampil sebagai pill utama.
   const selectedCwd = session?.cwd ?? newSessionOptions.cwd;
   const latestByCwd = new Map<string, number>();
@@ -461,10 +462,23 @@ export function Composer({ showProjectChips = false }: { showProjectChips?: bool
     if (prev === undefined || ts > prev) latestByCwd.set(s.cwd, ts);
   }
   const workspaceByPath = new Map(workspaces.map((ws) => [ws.path, ws]));
-  const projectChips = Array.from(latestByCwd.entries())
-    .sort((a, b) => b[1] - a[1])
-    .map(([path]) => workspaceByPath.get(path) ?? { path, name: projectLabel(path), isGit: false })
-    .filter((ws) => ws.path !== selectedCwd);
+  const openedPaths = [
+    ...recentProjects,
+    ...[...latestByCwd.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([path]) => path)
+      .filter((path) => !recentProjects.includes(path)),
+  ];
+  const seenChips = new Set<string>();
+  const projectChips = openedPaths
+    .filter(
+      (path) =>
+        !isNoProjectCwd(path, allowedRoots) &&
+        path !== selectedCwd &&
+        !seenChips.has(path) &&
+        seenChips.add(path),
+    )
+    .map((path) => workspaceByPath.get(path) ?? { path, name: projectLabel(path), isGit: false });
 
   // Hanya model combo yang tampil. Bila tidak ada yang terdeteksi combo (mis. mode mock),
   // pakai seluruh daftar agar menu tidak kosong.

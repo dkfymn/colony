@@ -1001,6 +1001,7 @@ describe("clean UI layout verification", () => {
         { name: "proj4", path: "/tmp/proj4", isGit: false },
         { name: "proj5", path: "/tmp/proj5", isGit: false },
       ],
+      recentProjects: [],
       sessions: [
         { sessionId: "w1", cwd: "/tmp/proj1", title: "S1", status: "idle", updatedLabel: "3d", lastActivityAt: "2026-12-11T00:00:00.000Z" },
         { sessionId: "w2", cwd: "/tmp/proj2", title: "S2", status: "idle", updatedLabel: "4d", lastActivityAt: "2026-12-10T00:00:00.000Z" },
@@ -1036,6 +1037,7 @@ describe("clean UI layout verification", () => {
       workspaces: [
         { name: "disk-only", path: "/tmp/disk-only", isGit: true, branch: "main" },
       ],
+      recentProjects: [],
       sessions: [],
       newSessionOptions: { cwd: "" },
     });
@@ -1045,6 +1047,24 @@ describe("clean UI layout verification", () => {
     const names = Array.from(row!.querySelectorAll("button")).map((b) => b.textContent?.trim());
     expect(names).toEqual(["No Project"]);
     expect(screen.queryByRole("button", { name: "disk-only" })).toBeNull();
+  });
+
+  it("Welcome: chip proyek ikut urutan riwayat buka meski tanpa sesi", () => {
+    useStore.setState({
+      workspaces: [
+        { name: "b-proj", path: "/tmp/b-proj", isGit: false },
+        { name: "a-proj", path: "/tmp/a-proj", isGit: false },
+      ],
+      recentProjects: ["/tmp/a-proj", "/tmp/b-proj"],
+      sessions: [],
+      newSessionOptions: { cwd: "" },
+    });
+    const { container } = render(<Welcome />);
+    const row = container.querySelector('[data-welcome-project-chips="true"]');
+    const chipNames = Array.from(row!.querySelectorAll("button"))
+      .map((b) => b.textContent?.trim())
+      .filter((t) => t && t !== "No Project");
+    expect(chipNames).toEqual(["a-proj", "b-proj"]);
   });
 
   it("Composer: proyek di atas, Ask di kiri tombol kirim, model hanya combo tanpa [1m] dan menu ke bawah", () => {
