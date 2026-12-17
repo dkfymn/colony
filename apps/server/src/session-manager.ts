@@ -92,6 +92,10 @@ import {
   type PermissionResponder,
   type SdkEngine,
 } from "./sdk-engine.js";
+import {
+  createColonyNativeEngine,
+  createRouterStreamProvider,
+} from "./colony-engine/index.js";
 import { SessionStore } from "./session-store.js";
 import {
   buildCompactRepoMap,
@@ -251,31 +255,37 @@ export interface SessionManagerDeps {
 
 const defaultEngineFactory = (
   config: ServerConfig,
-): EngineFactory => (input, hooks) =>
-  createSdkEngine(
-    {
-      cwd: input.cwd,
-      ...(config.claudeExecutable !== undefined
-        ? { claudeExecutable: config.claudeExecutable }
-        : {}),
-      ...(input.model !== undefined ? { model: input.model } : {}),
-      ...(input.effort !== undefined ? { effort: input.effort } : {}),
-      ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
-      ...(input.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
-      ...(input.forkSession !== undefined ? { forkSession: input.forkSession } : {}),
-      ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
-      ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
-    },
-    {
-      onMessage: (message) => hooks.onMessage(message),
-      onError: (error) => hooks.onError(error),
-      onDone: () => hooks.onDone(),
-      onPermissionRequest: (ctx, respond) => hooks.onPermissionRequest(ctx, respond),
-      ...(hooks.preToolUseGuard !== undefined
-        ? { preToolUseGuard: hooks.preToolUseGuard }
-        : {}),
-    },
-  );
+): EngineFactory => (input, hooks) => {
+  const engineOpts = {
+    cwd: input.cwd,
+    ...(config.claudeExecutable !== undefined
+      ? { claudeExecutable: config.claudeExecutable }
+      : {}),
+    ...(input.model !== undefined ? { model: input.model } : {}),
+    ...(input.effort !== undefined ? { effort: input.effort } : {}),
+    ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
+    ...(input.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
+    ...(input.forkSession !== undefined ? { forkSession: input.forkSession } : {}),
+    ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
+    ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+  };
+  const engineHooks = {
+    onMessage: (message: unknown) => hooks.onMessage(message),
+    onError: (error: unknown) => hooks.onError(error),
+    onDone: () => hooks.onDone(),
+    onPermissionRequest: (ctx: EnginePermissionContext, respond: PermissionResponder) =>
+      hooks.onPermissionRequest(ctx, respond),
+    ...(hooks.preToolUseGuard !== undefined
+      ? { preToolUseGuard: hooks.preToolUseGuard }
+      : {}),
+  };
+  if (config.engineMode === "native") {
+    return createColonyNativeEngine(engineOpts, engineHooks, {
+      provider: createRouterStreamProvider({ settingsFile: config.settingsFile }),
+    });
+  }
+  return createSdkEngine(engineOpts, engineHooks);
+};
 
 function formatCompactedSystemPrompt(summary: string): string {
   return summary.includes("COMPACTED SESSION CONTEXT")
