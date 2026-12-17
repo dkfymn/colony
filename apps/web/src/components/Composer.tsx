@@ -449,22 +449,21 @@ export function Composer({ showProjectChips = false }: { showProjectChips?: bool
     : projectLabel(session?.cwd ?? newSessionOptions.cwd);
 
   // Chip proyek cepat di baris yang sama dengan pill No Project (Welcome saja).
-  // Urut recency: proyek yang punya sesi terbaru lebih dulu. Proyek yang sedang
-  // terpilih tidak diulang karena sudah tampil sebagai pill utama.
+  // Sumber: riwayat buka = cwd unik dari sesi yang pernah dibuat, urut aktivitas
+  // terbaru. Folder yang cuma ada di disk (belum pernah dibuka) tidak tampil.
+  // Proyek terpilih tidak diulang karena sudah tampil sebagai pill utama.
   const selectedCwd = session?.cwd ?? newSessionOptions.cwd;
   const latestByCwd = new Map<string, number>();
   for (const s of sessions) {
+    if (!s.cwd || isNoProjectCwd(s.cwd, allowedRoots)) continue;
     const ts = sessionTimestamp(s);
     const prev = latestByCwd.get(s.cwd);
     if (prev === undefined || ts > prev) latestByCwd.set(s.cwd, ts);
   }
-  const projectChips = workspaces
-    .map((ws, index) => ({ ws, index, ts: latestByCwd.get(ws.path) ?? Number.NEGATIVE_INFINITY }))
-    .sort((a, b) => {
-      if (a.ts !== b.ts) return b.ts - a.ts;
-      return a.index - b.index;
-    })
-    .map((entry) => entry.ws)
+  const workspaceByPath = new Map(workspaces.map((ws) => [ws.path, ws]));
+  const projectChips = Array.from(latestByCwd.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([path]) => workspaceByPath.get(path) ?? { path, name: projectLabel(path), isGit: false })
     .filter((ws) => ws.path !== selectedCwd);
 
   // Hanya model combo yang tampil. Bila tidak ada yang terdeteksi combo (mis. mode mock),

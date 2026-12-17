@@ -992,7 +992,7 @@ describe("clean UI layout verification", () => {
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 
-  it("Welcome: chip proyek sejajar dengan No Project, urut aktivitas, tanpa tombol More", () => {
+  it("Welcome: chip proyek dari riwayat buka, sejajar No Project, tanpa More", () => {
     useStore.setState({
       workspaces: [
         { name: "proj1", path: "/tmp/proj1", isGit: false },
@@ -1022,12 +1022,29 @@ describe("clean UI layout verification", () => {
     const chipNames = Array.from(row!.querySelectorAll("button"))
       .map((b) => b.textContent?.trim())
       .filter((t) => t && t !== "No Project");
-    // Semua proyek tampil tanpa More, diurut aktivitas sesi terakhir.
-    expect(chipNames).toEqual(["proj3", "proj5", "proj1", "proj2", "proj4"]);
+    // Hanya proyek yang pernah dibuka (punya sesi), urut aktivitas terbaru.
+    // proj4 ada di disk tapi belum pernah dibuka, jadi tidak tampil.
+    expect(chipNames).toEqual(["proj3", "proj5", "proj1", "proj2"]);
     expect(screen.queryByRole("button", { name: /More/ })).toBeNull();
     // Klik chip memilih proyek itu.
     fireEvent.click(screen.getByRole("button", { name: "proj3" }));
     expect(useStore.getState().newSessionOptions.cwd).toBe("/tmp/proj3");
+  });
+
+  it("Welcome: tanpa riwayat buka hanya ada pill No Project, folder di disk tidak dipakai", () => {
+    useStore.setState({
+      workspaces: [
+        { name: "disk-only", path: "/tmp/disk-only", isGit: true, branch: "main" },
+      ],
+      sessions: [],
+      newSessionOptions: { cwd: "" },
+    });
+    const { container } = render(<Welcome />);
+    const row = container.querySelector('[data-welcome-project-chips="true"]');
+    expect(row).not.toBeNull();
+    const names = Array.from(row!.querySelectorAll("button")).map((b) => b.textContent?.trim());
+    expect(names).toEqual(["No Project"]);
+    expect(screen.queryByRole("button", { name: "disk-only" })).toBeNull();
   });
 
   it("Composer: proyek di atas, Ask di kiri tombol kirim, model hanya combo tanpa [1m] dan menu ke bawah", () => {
