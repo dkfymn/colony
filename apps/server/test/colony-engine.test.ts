@@ -9,6 +9,7 @@ import {
   createColonyNativeEngine,
   createRouterStreamProvider,
   ColonyLlmError,
+  shouldPromptUserForTool,
   type ColonyLlmProvider,
   type ColonyToolExecutor,
 } from "../src/colony-engine/index.js";
@@ -354,5 +355,95 @@ describe("Colony Engine Tahap 1 (100% MIT)", () => {
     });
     const resEv = errEvents.find((e) => e["type"] === "result");
     expect(resEv?.["api_error_status"]).toBe(429);
+  });
+
+  it("membedakan 3 mode permission: Request Review (manual), Auto (acceptEdits), dan Turbo (bypassPermissions)", async () => {
+    // 1. Request Review ("manual"): read-only auto, file edit ASK, Bash ASK
+    expect(shouldPromptUserForTool("manual", "Read", true)).toBe(false);
+    expect(shouldPromptUserForTool("manual", "Write", false)).toBe(true);
+    expect(shouldPromptUserForTool("manual", "Edit", false)).toBe(true);
+    expect(shouldPromptUserForTool("manual", "MultiEdit", false)).toBe(true);
+    expect(shouldPromptUserForTool("manual", "Bash", false)).toBe(true);
+
+    // 2. Auto ("acceptEdits"): read-only auto, file edit AUTO, Bash tetap ASK
+    expect(shouldPromptUserForTool("acceptEdits", "Read", true)).toBe(false);
+    expect(shouldPromptUserForTool("acceptEdits", "Write", false)).toBe(false);
+    expect(shouldPromptUserForTool("acceptEdits", "Edit", false)).toBe(false);
+    expect(shouldPromptUserForTool("acceptEdits", "MultiEdit", false)).toBe(false);
+    expect(shouldPromptUserForTool("acceptEdits", "Bash", false)).toBe(true);
+    expect(shouldPromptUserForTool("acceptEdits", "Agent", false)).toBe(true);
+
+    // 3. Turbo ("bypassPermissions"): file edit & Bash biasa AUTO, forceAsk pola berbahaya tetap ASK
+    expect(shouldPromptUserForTool("bypassPermissions", "Write", false)).toBe(false);
+    expect(shouldPromptUserForTool("bypassPermissions", "Bash", false)).toBe(false);
+    expect(shouldPromptUserForTool("bypassPermissions", "Agent", false)).toBe(false);
+    expect(
+      shouldPromptUserForTool("bypassPermissions", "Bash", false, {
+        decision: "ask",
+        actionClass: "shell",
+        forceAsk: true,
+        reason: "Perintah destruktif",
+      }),
+    ).toBe(true);
+
+    // End-to-end di native engine: mode "acceptEdits" auto-allow Edit tanpa prompt, tapi prompt untuk Bash
+    const promptedTools: string[] = [];
+    let step = 0;
+    const provider: ColonyLlmProvider = {
+      async streamTurn() {
+        step += 1;
+        if (step === 1) {
+          return {
+            model: "test-model",
+            stopReason: "tool_use",
+            contentBlocks: [
+              { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "a.ts", old_string: "a", new_string: "b" } },
+              { type: "tool_use", id: "t2", name: "Bash", input: { command: "echo hi" } },
+            ],
+            toolCalls: [
+              { id: "t1", name: "Edit", input: { file_path: "a.ts", old_string: "a", new_string: "b" } },
+              { id: "t2", name: "Bash", input: { command: "echo hi" } },
+            ],
+            usage: { input_tokens: 10, output_tokens: 10 },
+          };
+        }
+        return {
+          model: "test-model",
+          stopReason: "end_turn",
+          contentBlocks: [{ type: "text", text: "Selesai" }],
+          toolCalls: [],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        };
+      },
+    };
+    const tools: ColonyToolExecutor = {
+      definitions: () => [
+        { name: "Edit", description: "Edit", input_schema: { type: "object", properties: {} } },
+        { name: "Bash", description: "Bash", input_schema: { type: "object", properties: {} } },
+      ],
+      isReadOnly: () => false,
+      execute: async (call) => ({ content: `ok:${call.name}` }),
+    };
+
+    const doneEvents: Array<Record<string, unknown>> = [];
+    const eng = createColonyNativeEngine(
+      { cwd: "/tmp", permissionMode: "acceptEdits" },
+      {
+        onMessage: (m) => doneEvents.push(m as Record<string, unknown>),
+        onError: () => {},
+        onDone: () => {},
+        onPermissionRequest: (ctx, respond) => {
+          promptedTools.push(ctx.toolName);
+          respond({ behavior: "allow" });
+        },
+      },
+      { provider, tools },
+    );
+    eng.start();
+    eng.pushUserText("edit lalu jalankan bash");
+    await vi.waitFor(() => {
+      expect(doneEvents.some((e) => e["type"] === "result")).toBe(true);
+    });
+    expect(promptedTools).toEqual(["Bash"]);
   });
 });

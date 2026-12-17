@@ -58,8 +58,24 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-function shouldPromptUserForTool(
+const FILE_EDIT_TOOLS = new Set([
+  "Write",
+  "Edit",
+  "MultiEdit",
+  "NotebookEdit",
+  "TodoWrite",
+]);
+
+/**
+ * Evaluasi apakah tool call memerlukan persetujuan eksplisit user:
+ *  - Request Review (`manual` / `default`): minta izin untuk edit file maupun Bash/mutating tools.
+ *  - Auto (`acceptEdits` / `auto`): otomatis izinkan edit file di workspace; Bash & tool mutasi lain tetap minta izin.
+ *  - Turbo (`bypassPermissions` / `dontAsk`): otomatis izinkan edit file & Bash/mutating tools
+ *    (tetap tunduk pada hard-deny secret/sandbox & forceAsk pola destruktif).
+ */
+export function shouldPromptUserForTool(
   permissionMode: SessionPermissionMode | undefined,
+  toolName: string,
   isReadOnly: boolean,
   guardVerdict?: SafetyEvaluation,
 ): boolean {
@@ -70,10 +86,10 @@ function shouldPromptUserForTool(
   switch (permissionMode) {
     case "bypassPermissions":
     case "dontAsk":
-    case "auto":
       return false;
     case "acceptEdits":
-      return false;
+    case "auto":
+      return !FILE_EDIT_TOOLS.has(toolName);
     case "manual":
     case "default":
     case "plan":
@@ -210,7 +226,12 @@ export function createColonyNativeEngine(
     }
 
     const readOnly = tools.isReadOnly(call.name);
-    const needsUserApproval = shouldPromptUserForTool(options.permissionMode, readOnly, verdict);
+    const needsUserApproval = shouldPromptUserForTool(
+      options.permissionMode,
+      call.name,
+      readOnly,
+      verdict,
+    );
     if (needsUserApproval) {
       const decision = await requestPermission(call, signal, verdict);
       if (decision.behavior !== "allow") {
