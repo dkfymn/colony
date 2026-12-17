@@ -93,6 +93,7 @@ import {
   type SdkEngine,
 } from "./sdk-engine.js";
 import {
+  createBuiltinToolsExecutor,
   createColonyNativeEngine,
   createRouterStreamProvider,
 } from "./colony-engine/index.js";
@@ -282,6 +283,7 @@ const defaultEngineFactory = (
   if (config.engineMode === "native") {
     return createColonyNativeEngine(engineOpts, engineHooks, {
       provider: createRouterStreamProvider({ settingsFile: config.settingsFile }),
+      tools: createBuiltinToolsExecutor(),
     });
   }
   return createSdkEngine(engineOpts, engineHooks);
