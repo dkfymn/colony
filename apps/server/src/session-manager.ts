@@ -86,7 +86,6 @@ import {
   type SafetyEvaluation,
 } from "./safety-policy.js";
 import {
-  createSdkEngine,
   toJsonObject,
   type EnginePermissionContext,
   type PermissionResponder,
@@ -279,9 +278,6 @@ const defaultEngineFactory = (
 ): EngineFactory => (input, hooks, meta) => {
   const engineOpts = {
     cwd: input.cwd,
-    ...(config.claudeExecutable !== undefined
-      ? { claudeExecutable: config.claudeExecutable }
-      : {}),
     ...(input.model !== undefined ? { model: input.model } : {}),
     ...(input.effort !== undefined ? { effort: input.effort } : {}),
     ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
@@ -300,37 +296,34 @@ const defaultEngineFactory = (
       ? { preToolUseGuard: hooks.preToolUseGuard }
       : {}),
   };
-  if (config.engineMode === "native") {
-    const toolExecutors: ColonyToolExecutor[] = [
-      createBuiltinToolsExecutor(),
-      createSkillToolExecutor(
-        ctx?.globalSkillDirs !== undefined ? { skillDirs: ctx.globalSkillDirs } : {},
-      ),
-    ];
-    if (meta?.sessionId && !meta.isSubagent && ctx?.runSubagent) {
-      const parentSessionId = meta.sessionId;
-      const runSub = ctx.runSubagent;
-      toolExecutors.push(
-        createAgentToolExecutor({
-          runAgent: (req) => runSub(parentSessionId, req),
-        }),
-      );
-    }
+  const toolExecutors: ColonyToolExecutor[] = [
+    createBuiltinToolsExecutor(),
+    createSkillToolExecutor(
+      ctx?.globalSkillDirs !== undefined ? { skillDirs: ctx.globalSkillDirs } : {},
+    ),
+  ];
+  if (meta?.sessionId && !meta.isSubagent && ctx?.runSubagent) {
+    const parentSessionId = meta.sessionId;
+    const runSub = ctx.runSubagent;
     toolExecutors.push(
-      createMcpBridge({
-        cwd: input.cwd,
-        settingsFile: config.settingsFile,
+      createAgentToolExecutor({
+        runAgent: (req) => runSub(parentSessionId, req),
       }),
     );
-    const transcriptStore = !meta?.isSubagent ? ctx?.getTranscriptStore() : undefined;
-    return createColonyNativeEngine(engineOpts, engineHooks, {
-      provider: createRouterStreamProvider({ settingsFile: config.settingsFile }),
-      tools: createCompositeToolExecutor(toolExecutors),
-      ...(transcriptStore !== undefined ? { transcriptStore } : {}),
-      ...(meta?.sessionId && !meta.isSubagent ? { transcriptSessionId: meta.sessionId } : {}),
-    });
   }
-  return createSdkEngine(engineOpts, engineHooks);
+  toolExecutors.push(
+    createMcpBridge({
+      cwd: input.cwd,
+      settingsFile: config.settingsFile,
+    }),
+  );
+  const transcriptStore = !meta?.isSubagent ? ctx?.getTranscriptStore() : undefined;
+  return createColonyNativeEngine(engineOpts, engineHooks, {
+    provider: createRouterStreamProvider({ settingsFile: config.settingsFile }),
+    tools: createCompositeToolExecutor(toolExecutors),
+    ...(transcriptStore !== undefined ? { transcriptStore } : {}),
+    ...(meta?.sessionId && !meta.isSubagent ? { transcriptSessionId: meta.sessionId } : {}),
+  });
 };
 
 function formatCompactedSystemPrompt(summary: string): string {
@@ -3129,7 +3122,7 @@ export class SessionManager {
     this.emit(record, {
       type: "system",
       subtype: "permission_denied",
-      tool_name: "claude-sdk",
+      tool_name: "colony-engine",
       tool_use_id: "engine-error",
       message: safeMsg,
     });

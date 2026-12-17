@@ -141,16 +141,13 @@ describe("B1-3: models parse-kosong tidak di-cache", () => {
   });
 });
 
-describe("B2: claudeExecutable dari config diteruskan ke engine factory", () => {
-  it("factory menerima claudeExecutable persis dari config", async () => {
-    const config = loadConfig(
-      {
-        CLAUDE_GUI_TOKEN: "uji-token",
-        CLAUDE_GUI_ALLOWED_ROOTS: "/fixture",
-      } as NodeJS.ProcessEnv,
-      { claudeExecutable: "/home/pengguna/.local/bin/claude" },
-    );
-    expect(config.claudeExecutable).toBe("/home/pengguna/.local/bin/claude");
+describe("B2: Colony Native Engine aktif default tanpa binary claude eksternal", () => {
+  it("loadConfig default memilih engineMode native dan factory berjalan tanpa claudeExecutable", async () => {
+    const config = loadConfig({
+      CLAUDE_GUI_TOKEN: "uji-token",
+      CLAUDE_GUI_ALLOWED_ROOTS: "/fixture",
+    } as NodeJS.ProcessEnv);
+    expect(config.engineMode).toBe("native");
 
     const seen: SdkEngineOptions[] = [];
     const fake = createFakeHarness();
@@ -163,11 +160,7 @@ describe("B2: claudeExecutable dari config diteruskan ke engine factory", () => 
       cwdExists: async () => true,
     });
     await sessions.startSession({ cwd: "/fixture/project" });
-    // Factory menerima StartSessionInput&{cwd}; claudeExecutable hidup di
-    // config dan diteruskan defaultEngineFactory ke createSdkEngine —
-    // kontrak B2 diverifikasi pada level config + sdk-engine options di
-    // atas (input factory tidak membawa field ini secara desain).
     expect(seen.length).toBe(1);
-    expect(config.claudeExecutable).toContain("claude");
+    expect(seen[0]?.cwd).toBe("/fixture/project");
   });
 });

@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 import {
   isAllowedNavigation,
   isExternalHttpUrl,
-  resolveClaudeExecutable,
   resolveIconPath,
   resolvePreloadPath,
   resolveWebDistDir,
@@ -44,16 +43,11 @@ describe("paths: dev vs packaged (fixture)", () => {
     expect(resolvePreloadPath(moduleDir)).toBe("/repo/apps/desktop/dist/preload.cjs");
   });
 
-  it("claudeExecutable hanya packaged dan hanya bila file ada", () => {
-    expect(
-      resolveClaudeExecutable({ isPackaged: false, homeDir: "/home/u" }),
-    ).toBeUndefined();
-    expect(
-      resolveClaudeExecutable({ isPackaged: true, homeDir: "/home/u", exists: () => false }),
-    ).toBeUndefined();
-    expect(
-      resolveClaudeExecutable({ isPackaged: true, homeDir: "/home/u", exists: () => true }),
-    ).toBe("/home/u/.local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+  it("bebas dependensi proprietary @anthropic-ai/claude-agent-sdk (100% MIT Colony Engine)", () => {
+    const serverPkg = JSON.parse(
+      readFileSync(join(desktopRoot, "..", "server", "package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    expect(serverPkg.dependencies?.["@anthropic-ai/claude-agent-sdk"]).toBeUndefined();
   });
 
   it("navigasi: origin sendiri diizinkan, eksternal http ditandai", () => {

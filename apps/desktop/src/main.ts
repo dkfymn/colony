@@ -102,9 +102,6 @@ async function bootInProcess(paths: DesktopPaths, token: string): Promise<BootRe
     token,
     webDistDir: paths.webDistDir,
     ...(allowedRoots !== undefined ? { allowedRoots } : {}),
-    ...(paths.claudeExecutable !== undefined
-      ? { claudeExecutable: paths.claudeExecutable }
-      : {}),
   });
   return { port: started.port, token };
 }

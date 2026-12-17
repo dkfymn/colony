@@ -56,9 +56,9 @@ describe("Colony Engine Tahap 1 (100% MIT)", () => {
     }
   });
 
-  it("loadConfig membaca COLONY_ENGINE=native dan default tetap claude-sdk selama transisi", () => {
+  it("loadConfig memakai Colony Engine native 100% MIT sebagai default", () => {
     const def = loadConfig({} as NodeJS.ProcessEnv);
-    expect(def.engineMode).toBe("claude-sdk");
+    expect(def.engineMode).toBe("native");
 
     const nativeCfg = loadConfig({ COLONY_ENGINE: "native" } as NodeJS.ProcessEnv);
     expect(nativeCfg.engineMode).toBe("native");

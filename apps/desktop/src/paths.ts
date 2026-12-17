@@ -1,5 +1,3 @@
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,7 +10,6 @@ export interface DesktopPaths {
   webDistDir: string;
   iconPath: string;
   preloadPath: string;
-  claudeExecutable: string | undefined;
 }
 
 /**
@@ -44,25 +41,6 @@ export function resolvePreloadPath(moduleDir: string): string {
   return join(moduleDir, "preload.cjs");
 }
 
-/**
- * Binary claude instalasi pengguna untuk SDK di dalam AppImage
- * (PATH tidak dapat diandalkan di sana). Hanya packaged yang mengisinya;
- * dev membiarkan undefined (SDK default PATH). File absen -> undefined.
- */
-export function resolveClaudeExecutable(args: {
-  isPackaged: boolean;
-  homeDir: string;
-  exists?: (path: string) => boolean;
-}): string | undefined {
-  if (!args.isPackaged) return undefined;
-  const candidate = join(
-    args.homeDir,
-    ".local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
-  );
-  const exists = args.exists ?? existsSync;
-  return exists(candidate) ? candidate : undefined;
-}
-
 export function defaultDesktopPaths(args: {
   isPackaged: boolean;
   resourcesPath: string;
@@ -80,10 +58,6 @@ export function defaultDesktopPaths(args: {
       moduleDir,
     }),
     preloadPath: resolvePreloadPath(moduleDir),
-    claudeExecutable: resolveClaudeExecutable({
-      isPackaged: args.isPackaged,
-      homeDir: homedir(),
-    }),
   };
 }
 

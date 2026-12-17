@@ -45,14 +45,8 @@ export interface ServerConfig {
   sessionDbFile: string;
   settingsFile: string;
   webDistDir: string;
-  /**
-   * Path binary `claude` untuk SDK (Fase 2B: di dalam AppImage PATH tidak
-   * dapat diandalkan; launcher desktop mengisinya dari lokasi instalasi
-   * pengguna). Bila undefined, SDK memakai default (PATH).
-   */
-  claudeExecutable?: string;
-  /** Mode engine: "claude-sdk" (default selama transisi) atau "native" (Colony Engine 100% MIT). */
-  engineMode: "claude-sdk" | "native";
+  /** Mode engine: Colony Engine 100% MIT ("native"). */
+  engineMode: "native";
   eventLogCap: number;
   liveSdk: boolean;
 }
@@ -67,8 +61,7 @@ export interface LoadConfigOverrides {
   settingsFile?: string;
   tokenFile?: string;
   sessionDbFile?: string;
-  claudeExecutable?: string;
-  engineMode?: "claude-sdk" | "native";
+  engineMode?: "native";
 }
 
 export function isTokenFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -154,9 +147,7 @@ export function loadConfig(
         : defaultWebDistDir()),
   );
 
-  const envEngineMode = env["COLONY_ENGINE"]?.trim().toLowerCase();
-  const engineMode: "claude-sdk" | "native" =
-    overrides?.engineMode ?? (envEngineMode === "native" ? "native" : "claude-sdk");
+  const engineMode: "native" = overrides?.engineMode ?? "native";
 
   return {
     host: "127.0.0.1",
@@ -169,9 +160,6 @@ export function loadConfig(
     sessionDbFile: resolve(overrides?.sessionDbFile ?? defaultSessionDbFile(env)),
     settingsFile: resolve(overrides?.settingsFile ?? defaultSettingsFile(env)),
     webDistDir,
-    ...(overrides?.claudeExecutable !== undefined
-      ? { claudeExecutable: overrides.claudeExecutable }
-      : {}),
     engineMode,
     eventLogCap: 5000,
     liveSdk: env["CLAUDE_GUI_LIVE_SDK"] === "1",

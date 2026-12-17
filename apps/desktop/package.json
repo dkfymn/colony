@@ -67,6 +67,6 @@
     "electronVersion": "43.9.2",
     "executableName": "claude-code-gui"
   },
-  "description": "Colony desktop (Electron) — launcher lokal server SDK 9Router",
+  "description": "Colony desktop (Electron) — 100% MIT Colony Engine + 9Router",
   "author": "Colony"
 }
