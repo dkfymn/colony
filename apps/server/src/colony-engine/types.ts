@@ -122,4 +122,8 @@ export interface ColonyToolExecutor {
     call: ColonyToolCall,
     ctx: ColonyToolExecutionContext,
   ): Promise<ColonyToolExecutionResult>;
+  /** Opsional: inisialisasi lazy (mis. koneksi MCP servers sebelum turn pertama). */
+  prepare?(): Promise<void>;
+  /** Opsional: bersihkan resource (mis. tutup child process MCP stdio saat engine berhenti). */
+  dispose?(): Promise<void>;
 }

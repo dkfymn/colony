@@ -93,9 +93,18 @@ import {
   type SdkEngine,
 } from "./sdk-engine.js";
 import {
+  createAgentToolExecutor,
   createBuiltinToolsExecutor,
   createColonyNativeEngine,
+  createCompositeToolExecutor,
+  createMcpBridge,
   createRouterStreamProvider,
+  createSkillToolExecutor,
+  createSqliteTranscriptStore,
+  extractTextFromColonyBlocks,
+  persistedMessagesToHistoryEntries,
+  type ColonyToolExecutor,
+  type ColonyTranscriptStore,
 } from "./colony-engine/index.js";
 import { SessionStore } from "./session-store.js";
 import {
@@ -211,6 +220,10 @@ export type EngineFactory = (
       input: Record<string, unknown>,
     ): Promise<SafetyEvaluation>;
   },
+  meta?: {
+    sessionId?: string;
+    isSubagent?: boolean;
+  },
 ) => SdkEngine;
 
 export type CompactionSummarizer = (input: {
@@ -254,9 +267,16 @@ export interface SessionManagerDeps {
   sessionDbFile?: string;
 }
 
+interface DefaultEngineFactoryContext {
+  getTranscriptStore: () => ColonyTranscriptStore | undefined;
+  runSubagent?: (sessionId: string, input: SpawnAgentInput) => Promise<SpawnAgentResult>;
+  globalSkillDirs?: string[];
+}
+
 const defaultEngineFactory = (
   config: ServerConfig,
-): EngineFactory => (input, hooks) => {
+  ctx?: DefaultEngineFactoryContext,
+): EngineFactory => (input, hooks, meta) => {
   const engineOpts = {
     cwd: input.cwd,
     ...(config.claudeExecutable !== undefined
@@ -274,16 +294,40 @@ const defaultEngineFactory = (
     onMessage: (message: unknown) => hooks.onMessage(message),
     onError: (error: unknown) => hooks.onError(error),
     onDone: () => hooks.onDone(),
-    onPermissionRequest: (ctx: EnginePermissionContext, respond: PermissionResponder) =>
-      hooks.onPermissionRequest(ctx, respond),
+    onPermissionRequest: (permCtx: EnginePermissionContext, respond: PermissionResponder) =>
+      hooks.onPermissionRequest(permCtx, respond),
     ...(hooks.preToolUseGuard !== undefined
       ? { preToolUseGuard: hooks.preToolUseGuard }
       : {}),
   };
   if (config.engineMode === "native") {
+    const toolExecutors: ColonyToolExecutor[] = [
+      createBuiltinToolsExecutor(),
+      createSkillToolExecutor(
+        ctx?.globalSkillDirs !== undefined ? { skillDirs: ctx.globalSkillDirs } : {},
+      ),
+    ];
+    if (meta?.sessionId && !meta.isSubagent && ctx?.runSubagent) {
+      const parentSessionId = meta.sessionId;
+      const runSub = ctx.runSubagent;
+      toolExecutors.push(
+        createAgentToolExecutor({
+          runAgent: (req) => runSub(parentSessionId, req),
+        }),
+      );
+    }
+    toolExecutors.push(
+      createMcpBridge({
+        cwd: input.cwd,
+        settingsFile: config.settingsFile,
+      }),
+    );
+    const transcriptStore = !meta?.isSubagent ? ctx?.getTranscriptStore() : undefined;
     return createColonyNativeEngine(engineOpts, engineHooks, {
       provider: createRouterStreamProvider({ settingsFile: config.settingsFile }),
-      tools: createBuiltinToolsExecutor(),
+      tools: createCompositeToolExecutor(toolExecutors),
+      ...(transcriptStore !== undefined ? { transcriptStore } : {}),
+      ...(meta?.sessionId && !meta.isSubagent ? { transcriptSessionId: meta.sessionId } : {}),
     });
   }
   return createSdkEngine(engineOpts, engineHooks);
@@ -386,11 +430,30 @@ export class SessionManager {
   private readonly globalSkillDirs?: string[];
   private readonly compactionSummarizer?: CompactionSummarizer;
   private readonly sessionStore: SessionStore | undefined;
+  private readonly transcriptStore: ColonyTranscriptStore | undefined;
   private readonly lastPersistAt = new Map<string, number>();
 
   constructor(deps: SessionManagerDeps) {
     this.config = deps.config;
-    this.createEngine = deps.createEngine ?? defaultEngineFactory(deps.config);
+    this.now = deps.now ?? isoNow;
+    this.sessionStore =
+      deps.sessionStore ??
+      (deps.sessionDbFile !== undefined
+        ? new SessionStore(deps.sessionDbFile)
+        : deps.createEngine
+          ? undefined
+          : new SessionStore(this.config.sessionDbFile));
+    this.transcriptStore =
+      this.sessionStore !== undefined
+        ? createSqliteTranscriptStore(this.sessionStore, this.now)
+        : undefined;
+    this.createEngine =
+      deps.createEngine ??
+      defaultEngineFactory(deps.config, {
+        getTranscriptStore: () => this.transcriptStore,
+        runSubagent: (sid, req) => this.spawnAgent(sid, req),
+        ...(deps.globalSkillDirs !== undefined ? { globalSkillDirs: deps.globalSkillDirs } : {}),
+      });
     this.cwdExists =
       deps.cwdExists ??
       (async (cwd) => {
@@ -400,7 +463,6 @@ export class SessionManager {
           return false;
         }
       });
-    this.now = deps.now ?? isoNow;
     this.checkpoints = deps.checkpoints ?? new CheckpointManager();
     this.safetyPolicies = deps.safetyPolicies ?? new SafetyPolicyStore();
     this.usageTracker = deps.usageTracker ?? new UsageTracker();
@@ -460,13 +522,6 @@ export class SessionManager {
     if (deps.compactionSummarizer !== undefined) {
       this.compactionSummarizer = deps.compactionSummarizer;
     }
-    this.sessionStore =
-      deps.sessionStore ??
-      (deps.sessionDbFile !== undefined
-        ? new SessionStore(deps.sessionDbFile)
-        : deps.createEngine
-          ? undefined
-          : new SessionStore(this.config.sessionDbFile));
     if (this.sessionStore !== undefined) {
       this.restorePersistedSessions();
     }
@@ -603,6 +658,7 @@ export class SessionManager {
           return verdict;
         },
       },
+      { sessionId: record.sessionId },
     );
     engineRef = engine;
     return engine;
@@ -1269,27 +1325,35 @@ export class SessionManager {
     }
     if (
       record.estimatedContextTokens === 0 &&
-      record.sdkSessionId !== undefined &&
       !this.backfilledContextSessions.has(sessionId)
     ) {
       this.backfilledContextSessions.add(sessionId);
-      try {
-        const entries = await readSessionHistory({
-          projectsDir: this.config.projectsDir,
-          cwd: record.cwd,
-          sessionId: record.sessionId,
-          sdkSessionId: record.sdkSessionId,
-          priorSdkSessionIds: record.priorSdkSessionIds,
-        });
-        if (entries.length > 0) {
-          const estimated = estimateTokens(JSON.stringify(entries));
-          if (estimated > 0) {
-            record.estimatedContextTokens = estimated;
-            dirty = true;
-          }
+      const nativeRows = this.sessionStore?.listMessages(record.sessionId, { activeOnly: true }) ?? [];
+      if (nativeRows.length > 0) {
+        const estimated = estimateTokens(JSON.stringify(nativeRows));
+        if (estimated > 0) {
+          record.estimatedContextTokens = estimated;
+          dirty = true;
         }
-      } catch {
-        // Transkrip belum/tidak ada di disk: biarkan 0.
+      } else if (record.sdkSessionId !== undefined) {
+        try {
+          const entries = await readSessionHistory({
+            projectsDir: this.config.projectsDir,
+            cwd: record.cwd,
+            sessionId: record.sessionId,
+            sdkSessionId: record.sdkSessionId,
+            priorSdkSessionIds: record.priorSdkSessionIds,
+          });
+          if (entries.length > 0) {
+            const estimated = estimateTokens(JSON.stringify(entries));
+            if (estimated > 0) {
+              record.estimatedContextTokens = estimated;
+              dirty = true;
+            }
+          }
+        } catch {
+          // Transkrip belum/tidak ada di disk: biarkan 0.
+        }
       }
     }
     if (dirty) {
@@ -1558,6 +1622,7 @@ export class SessionManager {
             return verdict;
           },
         },
+        { sessionId: record.sessionId, isSubagent: true },
       );
 
       record.activeSubagentEngines.add(subEngine);
@@ -1649,22 +1714,16 @@ export class SessionManager {
     const keepLast = Math.max(1, cfg.compactKeepLastTurns);
 
     // Bila turnDigests kosong (mis. sesi baru dipulihkan setelah restart),
-    // baca transkrip JSONL dari disk agar compact tetap merangkum percakapan nyata.
+    // baca transkrip SQLite native lebih dulu lalu fallback ke JSONL disk.
     let allDigests = [...record.turnDigests];
     if (allDigests.length === 0) {
-      try {
-        const histEntries = await readSessionHistory({
-          projectsDir: this.config.projectsDir,
-          cwd: record.cwd,
-          sessionId: record.sessionId,
-          sdkSessionId: record.sdkSessionId,
-          priorSdkSessionIds: record.priorSdkSessionIds,
-        });
+      const nativeMessages = this.sessionStore?.listMessages(record.sessionId, { activeOnly: true }) ?? [];
+      if (nativeMessages.length > 0) {
         let currentPrompt = "";
         let currentReply = "";
-        for (const entry of histEntries) {
-          const entryText = extractToolResultText(entry.message["content"]).trim();
-          if (entry.kind === "user" && entryText) {
+        for (const msg of nativeMessages) {
+          const entryText = extractTextFromColonyBlocks(msg.content);
+          if (msg.role === "user" && entryText) {
             if (currentPrompt) {
               allDigests.push({
                 prompt: currentPrompt,
@@ -1674,7 +1733,7 @@ export class SessionManager {
             }
             currentPrompt = entryText;
             currentReply = "";
-          } else if (entry.kind === "assistant" && entryText) {
+          } else if (msg.role === "assistant" && entryText) {
             currentReply = `${currentReply} ${entryText}`.trim();
           }
         }
@@ -1685,8 +1744,43 @@ export class SessionManager {
             files: [],
           });
         }
-      } catch {
-        // transkrip belum tersedia di disk
+      } else {
+        try {
+          const histEntries = await readSessionHistory({
+            projectsDir: this.config.projectsDir,
+            cwd: record.cwd,
+            sessionId: record.sessionId,
+            sdkSessionId: record.sdkSessionId,
+            priorSdkSessionIds: record.priorSdkSessionIds,
+          });
+          let currentPrompt = "";
+          let currentReply = "";
+          for (const entry of histEntries) {
+            const entryText = extractToolResultText(entry.message["content"]).trim();
+            if (entry.kind === "user" && entryText) {
+              if (currentPrompt) {
+                allDigests.push({
+                  prompt: currentPrompt,
+                  assistantSnippet: currentReply.slice(0, 600),
+                  files: [],
+                });
+              }
+              currentPrompt = entryText;
+              currentReply = "";
+            } else if (entry.kind === "assistant" && entryText) {
+              currentReply = `${currentReply} ${entryText}`.trim();
+            }
+          }
+          if (currentPrompt) {
+            allDigests.push({
+              prompt: currentPrompt,
+              assistantSnippet: currentReply.slice(0, 600),
+              files: [],
+            });
+          }
+        } catch {
+          // transkrip belum tersedia di disk
+        }
       }
     }
 
@@ -1800,29 +1894,46 @@ export class SessionManager {
     }
     this.sessionStore?.insertCompaction(record.sessionId, compactionEntry);
 
-    // Restart engine dengan systemPrompt ringkas agar konteks window benar-benar bersih!
-    // Hasil compact TIDAK disuntikkan sebagai bubble chat (tampil khusus di panel Compact kanan).
     const nextModel = record.activeModel ?? record.startInput.model;
-    const baseInput: StartSessionInput = {
-      ...record.startInput,
-      resumeSessionId: undefined,
-      ...(nextModel !== undefined ? { model: nextModel } : {}),
-      systemPrompt: formatCompactedSystemPrompt(summaryText),
-    };
-    try {
-      record.engine.stop();
-    } catch {
-      // abaikan
+    const compactedPrompt = formatCompactedSystemPrompt(summaryText);
+
+    if (typeof record.engine.applyCompaction === "function") {
+      // Colony Native Engine: compaction gaya OpenCode langsung in-place
+      // (SQLite markMessagesCompacted + anchored summary, tanpa restart engine).
+      const effectiveKeep = older.length > 0 ? keepLast : 0;
+      record.engine.applyCompaction(compactedPrompt, effectiveKeep);
+      record.startInput = {
+        ...record.startInput,
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
+        systemPrompt: compactedPrompt,
+      };
+      record.hasActiveTurn = false;
+      if (record.status !== "stopped") record.status = "idle";
+      this.persistRecord(record, true);
+    } else {
+      // Legacy Claude SDK: restart engine dengan systemPrompt ringkas agar konteks
+      // window benar-benar bersih (hasil compact tampil khusus di panel Compact kanan).
+      const baseInput: StartSessionInput = {
+        ...record.startInput,
+        resumeSessionId: undefined,
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
+        systemPrompt: compactedPrompt,
+      };
+      try {
+        record.engine.stop();
+      } catch {
+        // abaikan
+      }
+      delete record.sdkSessionId;
+      this.persistRecord(record, true);
+      record.startInput = baseInput;
+      record.engine = this.spawnEngineForRecord(record, baseInput);
+      record.engine.start();
+      record.running = true;
+      record.hasActiveTurn = false;
+      if (record.status !== "stopped") record.status = "idle";
+      this.persistRecord(record, true);
     }
-    delete record.sdkSessionId;
-    this.persistRecord(record, true);
-    record.startInput = baseInput;
-    record.engine = this.spawnEngineForRecord(record, baseInput);
-    record.engine.start();
-    record.running = true;
-    record.hasActiveTurn = false;
-    if (record.status !== "stopped") record.status = "idle";
-    this.persistRecord(record, true);
 
     return {
       ok: true,
@@ -2367,6 +2478,10 @@ export class SessionManager {
 
   async getSessionHistory(sessionId: string): Promise<SessionHistoryEntry[]> {
     const record = this.getRecord(sessionId);
+    const nativeMessages = this.sessionStore?.listMessages(record.sessionId) ?? [];
+    if (nativeMessages.length > 0) {
+      return persistedMessagesToHistoryEntries(nativeMessages);
+    }
     return readSessionHistory({
       projectsDir: this.config.projectsDir,
       cwd: record.cwd,

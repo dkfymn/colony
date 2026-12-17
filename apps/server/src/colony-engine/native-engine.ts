@@ -10,6 +10,10 @@ import type { SafetyEvaluation } from "../safety-policy.js";
 import { validateAndRepairToolCall } from "../tool-reliability.js";
 import { buildColonySystemPrompt } from "./system-prompt.js";
 import {
+  trimMessagesToLastUserTurns,
+  type ColonyTranscriptStore,
+} from "./transcript-store.js";
+import {
   ColonyLlmError,
   type ColonyContentBlock,
   type ColonyLlmProvider,
@@ -33,6 +37,9 @@ export interface ColonyNativeEngineHooks {
 export interface ColonyNativeEngineDeps {
   provider: ColonyLlmProvider;
   tools?: ColonyToolExecutor;
+  transcriptStore?: ColonyTranscriptStore;
+  /** ID sesi publik Colony untuk persistensi transkrip SQLite lintas restart. */
+  transcriptSessionId?: string;
   maxSteps?: number;
 }
 
@@ -80,15 +87,44 @@ export function createColonyNativeEngine(
   hooks: ColonyNativeEngineHooks,
   deps: ColonyNativeEngineDeps,
 ): SdkEngine {
-  const sessionId = options.resumeSessionId?.trim() || randomUUID();
+  const sessionId =
+    options.resumeSessionId?.trim() || deps.transcriptSessionId?.trim() || randomUUID();
+  const transcriptKey = deps.transcriptSessionId?.trim() || sessionId;
   const tools = deps.tools ?? EMPTY_TOOL_EXECUTOR;
   const maxSteps = Math.max(1, Math.min(80, Math.round(deps.maxSteps ?? 40)));
-  const systemPrompt = buildColonySystemPrompt({
-    cwd: options.cwd,
-    ...(options.systemPrompt !== undefined ? { extraSystemPrompt: options.systemPrompt } : {}),
-  });
+  let extraSystemPrompt = options.systemPrompt;
+  const currentSystemPrompt = () =>
+    buildColonySystemPrompt({
+      cwd: options.cwd,
+      ...(extraSystemPrompt !== undefined ? { extraSystemPrompt } : {}),
+    });
 
   const messages: ColonyMessage[] = [];
+  if (deps.transcriptStore !== undefined) {
+    if (options.forkSession && options.resumeSessionId?.trim()) {
+      const sourceId = options.resumeSessionId.trim();
+      const loaded = deps.transcriptStore.loadActiveMessages(sourceId);
+      for (const m of loaded) {
+        messages.push(m);
+        if (transcriptKey !== sourceId) {
+          deps.transcriptStore.appendMessage(transcriptKey, m);
+        }
+      }
+    } else {
+      let loaded = deps.transcriptStore.loadActiveMessages(transcriptKey);
+      if (loaded.length === 0 && options.resumeSessionId?.trim() && options.resumeSessionId.trim() !== transcriptKey) {
+        loaded = deps.transcriptStore.loadActiveMessages(options.resumeSessionId.trim());
+      }
+      messages.push(...loaded);
+    }
+  }
+
+  let toolsPreparePromise: Promise<void> | null = null;
+  const ensureToolsPrepared = async (): Promise<void> => {
+    if (!tools.prepare) return;
+    toolsPreparePromise ??= tools.prepare().catch(() => undefined);
+    await toolsPreparePromise;
+  };
   const pendingTurns: Array<{ text: string; images?: ImageAttachment[] }> = [];
   let started = false;
   let stopped = false;
@@ -290,7 +326,9 @@ export function createColonyNativeEngine(
       }
     }
     userBlocks.push({ type: "text", text });
-    messages.push({ role: "user", content: userBlocks });
+    const userMsg: ColonyMessage = { role: "user", content: userBlocks };
+    messages.push(userMsg);
+    deps.transcriptStore?.appendMessage(transcriptKey, userMsg);
 
     const totalUsage: ColonyUsage = { input_tokens: 0, output_tokens: 0 };
     let stepsExecuted = 0;
@@ -299,6 +337,9 @@ export function createColonyNativeEngine(
     let finalAssistantText = "";
 
     try {
+      await ensureToolsPrepared();
+      if (stopped || controller.signal.aborted) return;
+
       while (stepsExecuted < maxSteps && !controller.signal.aborted && !stopped) {
         stepsExecuted += 1;
         let streamIdx = 0;
@@ -306,7 +347,7 @@ export function createColonyNativeEngine(
         const turnRes = await deps.provider.streamTurn(
           {
             ...(options.model !== undefined ? { model: options.model } : {}),
-            system: systemPrompt,
+            system: currentSystemPrompt(),
             messages,
             tools: tools.definitions(),
             ...(options.effort !== undefined ? { effort: options.effort } : {}),
@@ -357,11 +398,17 @@ export function createColonyNativeEngine(
           .join("");
         if (assistantText) finalAssistantText = assistantText;
 
-        messages.push({ role: "assistant", content: turnRes.contentBlocks });
+        const assistantMsgId = `msg_${randomUUID().slice(0, 12)}`;
+        const assistantMsg: ColonyMessage = { role: "assistant", content: turnRes.contentBlocks };
+        messages.push(assistantMsg);
+        deps.transcriptStore?.appendMessage(transcriptKey, assistantMsg, {
+          id: assistantMsgId,
+          model: lastModel,
+        });
         hooks.onMessage({
           type: "assistant",
           message: {
-            id: `msg_${randomUUID().slice(0, 12)}`,
+            id: assistantMsgId,
             type: "message",
             role: "assistant",
             model: lastModel,
@@ -377,7 +424,9 @@ export function createColonyNativeEngine(
         const toolResults = await executeToolCalls(turnRes.toolCalls, controller.signal);
         if (stopped || controller.signal.aborted) return;
 
-        messages.push({ role: "user", content: toolResults });
+        const toolResultMsg: ColonyMessage = { role: "user", content: toolResults };
+        messages.push(toolResultMsg);
+        deps.transcriptStore?.appendMessage(transcriptKey, toolResultMsg);
         hooks.onMessage({
           type: "user",
           message: {
@@ -470,6 +519,15 @@ export function createColonyNativeEngine(
         void drainQueue();
       }
     },
+    applyCompaction(summary: string, keepLastUserTurns: number) {
+      extraSystemPrompt = summary.includes("COMPACTED SESSION CONTEXT")
+        ? summary
+        : `=== COMPACTED SESSION CONTEXT ===\n\n${summary}`;
+      deps.transcriptStore?.compact(transcriptKey, keepLastUserTurns);
+      const trimmed = trimMessagesToLastUserTurns(messages, keepLastUserTurns);
+      messages.length = 0;
+      messages.push(...trimmed);
+    },
     stop() {
       if (stopped) return;
       stopped = true;
@@ -477,6 +535,9 @@ export function createColonyNativeEngine(
       if (currentTurnAbort !== null) {
         currentTurnAbort.abort();
         currentTurnAbort = null;
+      }
+      if (tools.dispose) {
+        void tools.dispose().catch(() => undefined);
       }
       notifyDoneOnce();
     },

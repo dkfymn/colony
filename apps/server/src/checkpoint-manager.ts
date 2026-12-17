@@ -85,11 +85,13 @@ export class CheckpointManager {
     const prev = this.lockByWorkspace.get(key) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(fn);
     this.lockByWorkspace.set(key, next);
-    void next.finally(() => {
-      if (this.lockByWorkspace.get(key) === next) {
-        this.lockByWorkspace.delete(key);
-      }
-    });
+    void next
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.lockByWorkspace.get(key) === next) {
+          this.lockByWorkspace.delete(key);
+        }
+      });
     return next;
   }
 

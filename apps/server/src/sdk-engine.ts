@@ -83,6 +83,8 @@ export interface SdkEngine {
   pushUserText(text: string, images?: ImageAttachment[]): void;
   /** Abort proses + matikan child process + tutup stream (< 1s). Idempoten di sisi engine. */
   stop(): void;
+  /** Opsional (Colony Native Engine): terapkan hasil compaction langsung di memori & SQLite tanpa restart proses. */
+  applyCompaction?(summary: string, keepLastUserTurns: number): void;
 }
 
 /** Async iterable push-stream: pesan diantre, generator menunggu saat kosong. */

@@ -12,6 +12,7 @@ import type {
   SessionPermissionMode,
   SessionStatus,
 } from "@claude-gui/shared";
+import type { ColonyContentBlock } from "./colony-engine/types.js";
 
 /**
  * Registry sesi persisten berbasis SQLite (node:sqlite bawaan Node —
@@ -172,6 +173,65 @@ INSERT OR REPLACE INTO session_compactions (
   id, session_id, summary, before_tokens, after_tokens, kept_turns, method, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
+export interface PersistedSessionMessage {
+  id: string;
+  sessionId: string;
+  seq: number;
+  role: "user" | "assistant";
+  content: ColonyContentBlock[];
+  model?: string;
+  compacted: boolean;
+  createdAt: string;
+}
+
+interface MessageRow {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: string;
+  content_json: string;
+  model: string | null;
+  compacted: number;
+  created_at: string;
+}
+
+const CREATE_MESSAGES_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS session_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content_json TEXT NOT NULL,
+  model TEXT,
+  compacted INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_messages_session_seq
+  ON session_messages (session_id, seq)`;
+
+const INSERT_MESSAGE_SQL = `
+INSERT OR REPLACE INTO session_messages (
+  id, session_id, seq, role, content_json, model, compacted, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function isRealUserPromptBlocks(blocks: readonly ColonyContentBlock[]): boolean {
+  if (blocks.length === 0) return false;
+  return blocks.some((b) => b.type !== "tool_result");
+}
+
+function parseContentBlocksJson(raw: string): ColonyContentBlock[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (b): b is ColonyContentBlock =>
+        typeof b === "object" && b !== null && typeof (b as { type?: unknown }).type === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
 function parseStringArrayJson(raw: string | null): string[] | undefined {
   if (!raw) return undefined;
   try {
@@ -197,6 +257,13 @@ export class SessionStore {
   private insertCompactionStmt: StatementSync | null = null;
   private listCompactionsStmt: StatementSync | null = null;
   private deleteSessionCompactionsStmt: StatementSync | null = null;
+  private insertMessageStmt: StatementSync | null = null;
+  private nextMessageSeqStmt: StatementSync | null = null;
+  private listMessagesStmt: StatementSync | null = null;
+  private listActiveMessagesStmt: StatementSync | null = null;
+  private markMessagesCompactedStmt: StatementSync | null = null;
+  private markAllMessagesCompactedStmt: StatementSync | null = null;
+  private deleteSessionMessagesStmt: StatementSync | null = null;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath === ":memory:" ? dbPath : resolve(dbPath);
@@ -214,6 +281,7 @@ export class SessionStore {
       db.exec(CREATE_TABLE_SQL);
       db.exec(CREATE_ARTIFACTS_TABLE_SQL);
       db.exec(CREATE_COMPACTIONS_TABLE_SQL);
+      db.exec(CREATE_MESSAGES_TABLE_SQL);
       // Migrasi DB lama: tambah kolom konteks bila belum ada.
       const cols = db.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{
         name: string;
@@ -354,6 +422,10 @@ export class SessionStore {
         "DELETE FROM session_compactions WHERE session_id = ?",
       );
       this.deleteSessionCompactionsStmt.run(sessionId);
+      this.deleteSessionMessagesStmt ??= db.prepare(
+        "DELETE FROM session_messages WHERE session_id = ?",
+      );
+      this.deleteSessionMessagesStmt.run(sessionId);
     } catch {
       // best-effort: baris yatim lebih baik daripada crash.
     }
@@ -450,6 +522,159 @@ export class SessionStore {
     }
   }
 
+  appendMessage(input: {
+    id: string;
+    sessionId: string;
+    role: "user" | "assistant";
+    content: ColonyContentBlock[];
+    model?: string;
+    compacted?: boolean;
+    createdAt: string;
+    seq?: number;
+  }): PersistedSessionMessage {
+    const db = this.db;
+    let seq = input.seq;
+    if (db !== null && seq === undefined) {
+      try {
+        this.nextMessageSeqStmt ??= db.prepare(
+          "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_messages WHERE session_id = ?",
+        );
+        const row = this.nextMessageSeqStmt.get(input.sessionId) as { max_seq?: number } | undefined;
+        seq = (row?.max_seq ?? 0) + 1;
+      } catch {
+        seq = 1;
+      }
+    }
+    const finalSeq = seq ?? 1;
+    const compacted = Boolean(input.compacted);
+    const saved: PersistedSessionMessage = {
+      id: input.id,
+      sessionId: input.sessionId,
+      seq: finalSeq,
+      role: input.role,
+      content: input.content,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      compacted,
+      createdAt: input.createdAt,
+    };
+    if (db === null) return saved;
+    try {
+      this.insertMessageStmt ??= db.prepare(INSERT_MESSAGE_SQL);
+      this.insertMessageStmt.run(
+        saved.id,
+        saved.sessionId,
+        saved.seq,
+        saved.role,
+        JSON.stringify(saved.content),
+        saved.model ?? null,
+        saved.compacted ? 1 : 0,
+        saved.createdAt,
+      );
+    } catch (err) {
+      console.warn(
+        `[session-store] appendMessage gagal untuk sesi ${input.sessionId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+    return saved;
+  }
+
+  listMessages(
+    sessionId: string,
+    opts?: { activeOnly?: boolean },
+  ): PersistedSessionMessage[] {
+    const db = this.db;
+    if (db === null) return [];
+    try {
+      let rows: MessageRow[];
+      if (opts?.activeOnly) {
+        this.listActiveMessagesStmt ??= db.prepare(
+          `SELECT id, session_id, seq, role, content_json, model, compacted, created_at
+           FROM session_messages
+           WHERE session_id = ? AND compacted = 0
+           ORDER BY seq ASC`,
+        );
+        rows = this.listActiveMessagesStmt.all(sessionId) as unknown as MessageRow[];
+      } else {
+        this.listMessagesStmt ??= db.prepare(
+          `SELECT id, session_id, seq, role, content_json, model, compacted, created_at
+           FROM session_messages
+           WHERE session_id = ?
+           ORDER BY seq ASC`,
+        );
+        rows = this.listMessagesStmt.all(sessionId) as unknown as MessageRow[];
+      }
+      return rows.map((r) => ({
+        id: r.id,
+        sessionId: r.session_id,
+        seq: r.seq,
+        role: r.role === "assistant" ? "assistant" : "user",
+        content: parseContentBlocksJson(r.content_json),
+        ...(r.model ? { model: r.model } : {}),
+        compacted: r.compacted === 1,
+        createdAt: r.created_at,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Tandai pesan lama sebagai `compacted = 1` sambil menyisakan paling banyak
+   * `keepLastUserTurns` giliran user nyata terakhir (`compacted = 0`).
+   * Seluruh pesan tetap tersimpan agar riwayat UI tidak hilang (gaya OpenCode).
+   */
+  markMessagesCompacted(
+    sessionId: string,
+    keepLastUserTurns: number,
+  ): { compactedCount: number; keptCount: number } {
+    const db = this.db;
+    if (db === null) return { compactedCount: 0, keptCount: 0 };
+    const active = this.listMessages(sessionId, { activeOnly: true });
+    if (active.length === 0) return { compactedCount: 0, keptCount: 0 };
+
+    const keep = Math.max(0, Math.floor(keepLastUserTurns));
+    if (keep === 0) {
+      try {
+        this.markAllMessagesCompactedStmt ??= db.prepare(
+          "UPDATE session_messages SET compacted = 1 WHERE session_id = ? AND compacted = 0",
+        );
+        this.markAllMessagesCompactedStmt.run(sessionId);
+      } catch {
+        // best-effort
+      }
+      return { compactedCount: active.length, keptCount: 0 };
+    }
+
+    const userTurnStartIndices: number[] = [];
+    for (let i = 0; i < active.length; i++) {
+      const m = active[i]!;
+      if (m.role === "user" && isRealUserPromptBlocks(m.content)) {
+        userTurnStartIndices.push(i);
+      }
+    }
+
+    if (userTurnStartIndices.length <= keep) {
+      return { compactedCount: 0, keptCount: active.length };
+    }
+
+    const cutoffIndex = userTurnStartIndices[userTurnStartIndices.length - keep]!;
+    const cutoffSeq = active[cutoffIndex]!.seq;
+    try {
+      this.markMessagesCompactedStmt ??= db.prepare(
+        "UPDATE session_messages SET compacted = 1 WHERE session_id = ? AND compacted = 0 AND seq < ?",
+      );
+      this.markMessagesCompactedStmt.run(sessionId, cutoffSeq);
+    } catch {
+      // best-effort
+    }
+    return {
+      compactedCount: cutoffIndex,
+      keptCount: active.length - cutoffIndex,
+    };
+  }
+
   close(): void {
     if (this.db !== null) {
       try {
@@ -468,6 +693,13 @@ export class SessionStore {
       this.insertCompactionStmt = null;
       this.listCompactionsStmt = null;
       this.deleteSessionCompactionsStmt = null;
+      this.insertMessageStmt = null;
+      this.nextMessageSeqStmt = null;
+      this.listMessagesStmt = null;
+      this.listActiveMessagesStmt = null;
+      this.markMessagesCompactedStmt = null;
+      this.markAllMessagesCompactedStmt = null;
+      this.deleteSessionMessagesStmt = null;
     }
   }
 }
